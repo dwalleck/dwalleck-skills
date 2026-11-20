@@ -40,7 +40,7 @@ $script:ConfigSchema = [ordered]@{
     ExtraChecks = 'table[]?'
     Toolchain = 'table?'
 }
-$script:TestProjectSchema = [ordered]@{ Name = 'string'; Path = 'string'; Kind = 'string'; NeedsSql = 'bool'; AllowEmpty = 'bool'; Assembly = 'string?'; AdapterPath = 'string?' }
+$script:TestProjectSchema = [ordered]@{ Name = 'string'; Path = 'string'; Kind = 'string'; NeedsSql = 'bool'; AllowEmpty = 'bool'; Assembly = 'string?'; AdapterPath = 'string?'; Filter = 'string?' }
 $script:SqlSchema = [ordered]@{ EnvVar = 'string'; ConnectionFile = 'string'; Server = 'string'; StartCommand = 'string[]+'; LeakedDatabasePattern = 'string' }
 $script:FormatExclusionSchema = [ordered]@{ Path = 'string'; Code = 'string' }
 $script:WarningsSchema = [ordered]@{ Script = 'string'; Baseline = 'string'; Enabled = 'bool?' }
@@ -578,6 +578,11 @@ function Import-IpeConfig
                     throw (New-IpeErrorRecord -ErrorId 'Ipe.ConfigInvalid' -Message "config ${label}: missing key 'TestProjects[$index].$key' required when Toolchain.TestMode is vstest" -Category InvalidData)
                 }
             }
+        }
+
+        if ($project.ContainsKey('Filter') -and $toolchain.TestMode -ne 'vstest')
+        {
+            throw (New-IpeErrorRecord -ErrorId 'Ipe.ConfigInvalid' -Message "config ${label}: key 'TestProjects[$index].Filter' is supported only when Toolchain.TestMode is vstest" -Category InvalidData)
         }
 
         if ($project.Kind -notin @('xunit', 'tunit'))
@@ -2479,6 +2484,63 @@ function Resolve-IpeTestFilter
     return $null
 }
 
+function Join-IpeTestFilter
+{
+    # A project's Filter narrows every run of that project, so it is ANDed with the command or record filter rather
+    # than replaced by it. Filter is VSTest syntax; Import-IpeConfig rejects it outside Toolchain.TestMode vstest.
+    param([Parameter(Mandatory)][hashtable]$Project, [string]$Filter)
+
+    $projectFilter = if ($Project.ContainsKey('Filter')) { $Project.Filter } else { $null }
+    if ($projectFilter -and $Filter)
+    {
+        return "($projectFilter)&($Filter)"
+    }
+
+    if ($projectFilter)
+    {
+        return $projectFilter
+    }
+
+    if ($Filter)
+    {
+        return $Filter
+    }
+
+    return $null
+}
+
+function Get-IpeFilterExclusionNote
+{
+    param([Parameter(Mandatory)][hashtable]$Project)
+
+    if (-not $Project.ContainsKey('Filter'))
+    {
+        return $null
+    }
+
+    return "project '$($Project.Name)' Filter '$($Project.Filter)' may have excluded the requested tests"
+}
+
+function Test-IpeFilterMatchedNothing
+{
+    # VSTest prints this line and exits 0 without a test summary when a filter matches nothing. Only projects with a
+    # Filter read it, so runs of other projects keep their existing verdicts.
+    param([Parameter(Mandatory)][hashtable]$Project, [Parameter(Mandatory)][object]$Run)
+
+    if (-not $Project.ContainsKey('Filter') -or $Run.TimedOut -or $Run.ExitCode -ne 0 -or $Run.Summary.Found)
+    {
+        return $false
+    }
+
+    if (-not $Run.LogPath -or -not (Test-Path -LiteralPath $Run.LogPath -PathType Leaf))
+    {
+        return $false
+    }
+
+    $text = [System.IO.File]::ReadAllText($Run.LogPath)
+    return $text.Contains('No test matches the given testcase filter', [System.StringComparison]::Ordinal)
+}
+
 function Get-IpeHead
 {
     param([Parameter(Mandatory)][string]$Worktree, [switch]$Short)
@@ -2537,7 +2599,8 @@ function Invoke-IpeSqlScope
 function Get-IpeProjectVerdict
 {
     # Pass/fail of one test run: timeouts, crashes, failures and zero tests fail; AllowEmpty accepts zero tests (TUnit
-    # exit 8); skipped tests fail a project that needs SQL unless AllowSkip.
+    # exit 8); skipped tests fail a project that needs SQL unless AllowSkip. For a project with a Filter, VSTest's
+    # no-match line also counts as zero tests, and the reason names the Filter.
     param(
         [Parameter(Mandatory)][hashtable]$Project,
         [Parameter(Mandatory)][object]$Run,
@@ -2546,7 +2609,7 @@ function Get-IpeProjectVerdict
     )
 
     $summary = $Run.Summary
-    $zero = $summary.ZeroTests -or ($summary.Found -and $summary.Total -eq 0)
+    $zero = $summary.ZeroTests -or ($summary.Found -and $summary.Total -eq 0) -or (Test-IpeFilterMatchedNothing -Project $Project -Run $Run)
     $reason = $null
     if ($Run.TimedOut)
     {
@@ -2562,7 +2625,8 @@ function Get-IpeProjectVerdict
     }
     elseif ($zero)
     {
-        $reason = 'zero tests ran'
+        $note = Get-IpeFilterExclusionNote -Project $Project
+        $reason = if ($note) { "zero tests ran; $note" } else { 'zero tests ran' }
     }
     elseif (-not $summary.Found)
     {
@@ -3387,9 +3451,10 @@ function Invoke-IpeMutation
                 Root = $State.Root; Project = $Record.Project; Config = $cfg; LogPath = $logPath; NoBuild = $true
                 TimeoutSeconds = $State.HangSeconds + 60; InnerTimeout = "$($State.HangSeconds)s"
             }
-            if ($Record.Filter)
+            $testFilter = Join-IpeTestFilter -Project $Record.Project -Filter $Record.Filter
+            if ($testFilter)
             {
-                $testArguments.Filter = $Record.Filter
+                $testArguments.Filter = $testFilter
             }
 
             $run = Invoke-IpeTestProject @testArguments
@@ -3410,9 +3475,14 @@ function Invoke-IpeMutation
             {
                 $verdict = 'red'
             }
-            elseif ($summary.ZeroTests -or ($summary.Found -and $summary.Total -eq 0))
+            elseif ($summary.ZeroTests -or ($summary.Found -and $summary.Total -eq 0) -or (Test-IpeFilterMatchedNothing -Project $Record.Project -Run $run))
             {
                 $verdict = 'no-tests'
+                $note = Get-IpeFilterExclusionNote -Project $Record.Project
+                if ($note)
+                {
+                    $detail = $note
+                }
             }
             elseif ($run.ExitCode -eq 0 -and $summary.Found)
             {
@@ -3587,7 +3657,14 @@ function Invoke-IpeFullCheckSteps
     foreach ($project in $cfg.TestProjects)
     {
         $log = Join-Path $State.LogDirectory "$($State.Tag)-$($project.Name).log"
-        $run = Invoke-IpeTestProject -Root $State.Root -Project $project -Config $cfg -LogPath $log -NoBuild
+        $testArguments = @{ Root = $State.Root; Project = $project; Config = $cfg; LogPath = $log; NoBuild = $true }
+        $projectFilter = Join-IpeTestFilter -Project $project
+        if ($projectFilter)
+        {
+            $testArguments.Filter = $projectFilter
+        }
+
+        $run = Invoke-IpeTestProject @testArguments
         $verdict = Get-IpeProjectVerdict -Project $project -Run $run -AllowEmpty $project.AllowEmpty
         $State.Projects[$project.Name] = [pscustomobject]@{ Run = $run; Verdict = $verdict }
         if (-not $verdict.Passed)
@@ -3679,6 +3756,11 @@ function Get-IpeFullCheckSummary
         $summary = $entry.Run.Summary
         $verdict = if ($entry.Verdict.Passed) { $entry.Verdict.Reason } else { "FAIL ($($entry.Verdict.Reason))" }
         $lines.Add("project $($project.Name) ($($project.Kind)): passed $($summary.Succeeded), failed $($summary.Failed), skipped $($summary.Skipped), total $($summary.Total), exit $($entry.Run.ExitCode), $($entry.Run.ElapsedSeconds) s - $verdict")
+        if ($project.ContainsKey('Filter'))
+        {
+            $lines.Add("  filter: $($project.Filter)")
+        }
+
         foreach ($name in $summary.FailedNames)
         {
             $lines.Add("  failed: $name")
@@ -3760,7 +3842,7 @@ function Invoke-Focused
     $tree = Get-IpeNormalPath $Worktree
     $config = Resolve-IpeConfig -Worktree $tree -ConfigPath $ConfigPath
     $row = Get-IpeTestProjectConfig -Config $config -Name $Project
-    $testFilter = Resolve-IpeTestFilter -Kind $row.Kind -Classes $Classes -Filter $Filter
+    $testFilter = Join-IpeTestFilter -Project $row -Filter (Resolve-IpeTestFilter -Kind $row.Kind -Classes $Classes -Filter $Filter)
     if (-not $Tag)
     {
         $Tag = "focused-$($row.Name)"
@@ -3861,7 +3943,7 @@ function Repeat-Tests
     $tree = Get-IpeNormalPath $Worktree
     $config = Resolve-IpeConfig -Worktree $tree -ConfigPath $ConfigPath
     $row = Get-IpeTestProjectConfig -Config $config -Name $Project
-    $testFilter = Resolve-IpeTestFilter -Kind $row.Kind -Classes $Classes -Filter $Filter
+    $testFilter = Join-IpeTestFilter -Project $row -Filter (Resolve-IpeTestFilter -Kind $row.Kind -Classes $Classes -Filter $Filter)
     if (-not $Tag)
     {
         $Tag = "repeat-$($row.Name)"

@@ -220,6 +220,23 @@ function Get-CalcBytes
     return , [System.IO.File]::ReadAllBytes((Join-Path $Fixture.Repo 'src\Calc.cs'))
 }
 
+function Get-VstestToolchainLiteral
+{
+    return "@{ BuildMode = 'msbuild'; BuildCommand = 'MSBuild.exe'; RestoreMode = 'nuget'; RestoreCommand = 'nuget.exe'; TestMode = 'vstest'; TestCommand = 'vstest.console.exe'; FormatMode = 'disabled'; Configuration = 'Release'; Platform = 'Any CPU'; RestoreConfig = 'NuGet.config' }"
+}
+
+function Get-SlowExclusionFilter
+{
+    return 'FullyQualifiedName!~Contoso.Slow.'
+}
+
+function Get-FilteredProjectsLiteral
+{
+    # Alpha carries the project Filter; Beta has none.
+    return "@(@{ Name = 'Alpha'; Path = 'tests\Alpha\Alpha.csproj'; Kind = 'xunit'; NeedsSql = `$false; AllowEmpty = `$false; Assembly = 'tests\Alpha\bin\Release\Alpha.dll'; AdapterPath = 'packages\xunit.runner.visualstudio\build\_common'; Filter = '$(Get-SlowExclusionFilter)' }, " +
+    "@{ Name = 'Beta'; Path = 'tests\Beta\Beta.csproj'; Kind = 'xunit'; NeedsSql = `$false; AllowEmpty = `$false; Assembly = 'tests\Beta\bin\Release\Beta.dll'; AdapterPath = 'packages\xunit.runner.visualstudio\build\_common' })"
+}
+
 function Test-RunnerClassicBuildUsesNugetThenMsbuildArguments
 {
     Import-IpeForTest
@@ -441,6 +458,51 @@ function Test-TestFilterForOneAndTwoClasses
     Assert-Equal @('/*/*/CalcTests/*', '/*/*/(CalcTests|MathTests)/*', 'FullyQualifiedName~CalcTests', 'FullyQualifiedName~CalcTests|FullyQualifiedName~Contoso.MathTests') $filters
     Assert-Throws { Invoke-IpePrivate -ScriptBlock { New-IpeTestFilter -Kind tunit -Classes @('Calc*') } } -ErrorId 'Ipe.BadArguments' | Out-Null
     Assert-Throws { Invoke-IpePrivate -ScriptBlock { Resolve-IpeTestFilter -Kind tunit -Classes @('A') -Filter '/*/*/B/*' } } -ErrorId 'Ipe.BadArguments' | Out-Null
+}
+
+function Test-JoinTestFilterAndsProjectAndCommandFilters
+{
+    Import-IpeForTest
+    $plain = @{ Name = 'Unit' }
+    $filtered = @{ Name = 'Unit'; Filter = 'FullyQualifiedName!~Contoso.Slow.' }
+    $join = { param($project, $filter) Join-IpeTestFilter -Project $project -Filter $filter }
+    Assert-Equal $null (Invoke-IpePrivate -ScriptBlock $join -ArgumentList @($plain, $null))
+    Assert-Equal 'FullyQualifiedName~CalcTests' (Invoke-IpePrivate -ScriptBlock $join -ArgumentList @($plain, 'FullyQualifiedName~CalcTests'))
+    Assert-Equal 'FullyQualifiedName!~Contoso.Slow.' (Invoke-IpePrivate -ScriptBlock $join -ArgumentList @($filtered, $null))
+    Assert-Equal '(FullyQualifiedName!~Contoso.Slow.)&(FullyQualifiedName~A|FullyQualifiedName~B)' (Invoke-IpePrivate -ScriptBlock $join -ArgumentList @($filtered, 'FullyQualifiedName~A|FullyQualifiedName~B'))
+}
+
+function Test-ProjectVerdictNamesTheProjectFilterOnZeroTests
+{
+    Import-IpeForTest
+    $dir = New-TempDir
+    try
+    {
+        $log = Join-Path $dir 'test.log'
+        Write-TestBytes -Path $log -Text "No test matches the given testcase filter ``x`` in C:\t\Unit.dll`r`n"
+        $verdicts = Invoke-IpePrivate -ScriptBlock {
+            param($log)
+            $plain = @{ Name = 'Unit'; Kind = 'xunit'; NeedsSql = $false }
+            $filtered = @{ Name = 'Unit'; Kind = 'xunit'; NeedsSql = $false; Filter = 'FullyQualifiedName!~Contoso.Slow.' }
+            $noMatch = [pscustomobject]@{ ExitCode = 0; TimedOut = $false; LogPath = $log; Summary = [pscustomobject]@{ Found = $false; Total = 0; Failed = 0; Skipped = 0; ZeroTests = $false } }
+            $empty = [pscustomobject]@{ ExitCode = 0; TimedOut = $false; LogPath = $log; Summary = [pscustomobject]@{ Found = $true; Total = 0; Failed = 0; Skipped = 0; ZeroTests = $false } }
+            @(
+                (Get-IpeProjectVerdict -Project $filtered -Run $noMatch)
+                (Get-IpeProjectVerdict -Project $plain -Run $noMatch)
+                (Get-IpeProjectVerdict -Project $filtered -Run $empty)
+                (Get-IpeProjectVerdict -Project $filtered -Run $noMatch -AllowEmpty $true)
+            )
+        } -ArgumentList @($log)
+        $note = "zero tests ran; project 'Unit' Filter 'FullyQualifiedName!~Contoso.Slow.' may have excluded the requested tests"
+        Assert-Equal @($false, $note) @($verdicts[0].Passed, $verdicts[0].Reason)
+        Assert-Equal @($false, 'no test summary in the log (exit 0)') @($verdicts[1].Passed, $verdicts[1].Reason)
+        Assert-Equal @($false, $note) @($verdicts[2].Passed, $verdicts[2].Reason)
+        Assert-Equal @($true, 'zero tests (AllowEmpty)') @($verdicts[3].Passed, $verdicts[3].Reason)
+    }
+    finally
+    {
+        Remove-TempDir $dir
+    }
 }
 
 function Test-MutationsRefuseADirtySourceTree
@@ -1120,6 +1182,156 @@ function Test-RepeatTestsCapsThreadsAndListsTheSlowest
         Assert-Contains $result.Report 'run 2/2 exit 2 wall 0.2s total 3 failed 1 skipped 0 [C]'
         Assert-Equal @('slowest: 2.000 s  A (run 2)', 'slowest: 1.500 s  B (run 1)') @($result.Report | Where-Object { $_.StartsWith('slowest:') })
         Assert-Equal 'repeat: FAIL (1 of 2 runs failed)' $result.Report[-1]
+    }
+    finally
+    {
+        Remove-RunnerTree $fixture
+    }
+}
+
+function Test-FullCheckAppliesTheProjectFilterInVstestMode
+{
+    Import-IpeForTest
+    Install-RunnerSeams
+    $fixture = $null
+    try
+    {
+        $fixture = New-RunnerTree -FullCheck -ConfigOverrides @{ Toolchain = Get-VstestToolchainLiteral; TestProjects = Get-FilteredProjectsLiteral }
+        $state = New-RunnerState -TestAction (Get-FullCheckAction)
+        $result = Invoke-TestFullCheck $fixture
+        Assert-Equal 0 $result.ExitCode
+        Assert-Equal @('Alpha', 'Beta') @($state.Tests | ForEach-Object { $_.Project })
+        Assert-Equal (Get-SlowExclusionFilter) $state.Tests[0].Filter
+        Assert-True ([string]::IsNullOrEmpty($state.Tests[1].Filter)) "Beta ran with filter '$($state.Tests[1].Filter)'"
+        $summary = [System.IO.File]::ReadAllLines($result.SummaryPath)
+        $alpha = [array]::IndexOf($summary, 'project Alpha (xunit): passed 5, failed 0, skipped 0, total 5, exit 0, 0.2 s - pass')
+        Assert-True ($alpha -ge 0) 'the Alpha project line is missing'
+        Assert-Equal "  filter: $(Get-SlowExclusionFilter)" $summary[$alpha + 1]
+        Assert-Equal 1 @($summary | Where-Object { $_ -like '  filter: *' }).Count
+        Assert-Contains $summary 'project Beta (xunit): passed 3, failed 0, skipped 0, total 3, exit 0, 0.2 s - pass'
+    }
+    finally
+    {
+        Remove-RunnerTree $fixture
+    }
+}
+
+function Test-FocusedAndRepeatAndTheProjectFilterWithTheCommandFilter
+{
+    Import-IpeForTest
+    Install-RunnerSeams
+    $fixture = $null
+    try
+    {
+        $fixture = New-RunnerTree -FullCheck -ConfigOverrides @{ Toolchain = Get-VstestToolchainLiteral; TestProjects = Get-FilteredProjectsLiteral }
+        $state = New-RunnerState -TestAction (Get-FullCheckAction)
+        $slow = Get-SlowExclusionFilter
+        Use-TestEnvironment -Variables @{ IPE_SELFTEST_SQL = $null; IPE_CONFIG = $null } -ScriptBlock {
+            $focused = Invoke-Focused -Worktree $fixture.Repo -Project Alpha -Filter 'FullyQualifiedName~CalcTests' -ConfigPath $fixture.Config
+            Assert-Equal 0 $focused.ExitCode
+            Assert-Equal "($slow)&(FullyQualifiedName~CalcTests)" $focused.Filter
+            Assert-Contains $focused.Report[0] "focused Alpha (xunit) filter ($slow)&(FullyQualifiedName~CalcTests): total 5"
+            [void](Invoke-Focused -Worktree $fixture.Repo -Project Alpha -Classes @('CalcTests', 'MathTests') -ConfigPath $fixture.Config)
+            [void](Invoke-Focused -Worktree $fixture.Repo -Project Alpha -ConfigPath $fixture.Config)
+            [void](Invoke-Focused -Worktree $fixture.Repo -Project Beta -Filter 'FullyQualifiedName~CalcTests' -ConfigPath $fixture.Config)
+            $repeat = Repeat-Tests -Worktree $fixture.Repo -Project Alpha -Runs 2 -Filter 'FullyQualifiedName~CalcTests' -ConfigPath $fixture.Config
+            Assert-Equal 0 $repeat.ExitCode
+            Assert-Contains $repeat.Report "repeat Alpha (xunit) filter ($slow)&(FullyQualifiedName~CalcTests): 2 run(s)"
+        }
+
+        Assert-Equal @(
+            "($slow)&(FullyQualifiedName~CalcTests)"
+            "($slow)&(FullyQualifiedName~CalcTests|FullyQualifiedName~MathTests)"
+            $slow
+            'FullyQualifiedName~CalcTests'
+            "($slow)&(FullyQualifiedName~CalcTests)"
+            "($slow)&(FullyQualifiedName~CalcTests)"
+        ) @($state.Tests | ForEach-Object { $_.Filter })
+    }
+    finally
+    {
+        Remove-RunnerTree $fixture
+    }
+}
+
+function Test-FocusedZeroTestsNamesTheProjectFilter
+{
+    Import-IpeForTest
+    Install-RunnerSeams
+    $fixture = $null
+    try
+    {
+        $fixture = New-RunnerTree -FullCheck -ConfigOverrides @{ Toolchain = Get-VstestToolchainLiteral; TestProjects = Get-FilteredProjectsLiteral }
+        [void](New-RunnerState -TestAction (Get-FullCheckAction -Overrides @{ Alpha = @{ Total = 0; ZeroTests = $true } }))
+        $result = Use-TestEnvironment -Variables @{ IPE_SELFTEST_SQL = $null; IPE_CONFIG = $null } -ScriptBlock {
+            Invoke-Focused -Worktree $fixture.Repo -Project Alpha -Filter 'FullyQualifiedName~Missing' -ConfigPath $fixture.Config
+        }
+        Assert-Equal 1 $result.ExitCode
+        Assert-Equal "focused: FAIL (zero tests ran; project 'Alpha' Filter '$(Get-SlowExclusionFilter)' may have excluded the requested tests)" $result.Report[-1]
+    }
+    finally
+    {
+        Remove-RunnerTree $fixture
+    }
+}
+
+function Test-FocusedPassesTheCombinedFilterToVstestAsOneArgument
+{
+    Import-IpeForTest
+    Install-ProcessSeam
+    $root = New-TempDir
+    $configDir = New-TempDir
+    try
+    {
+        $configPath = New-TestConfig -Directory $configDir -FileName 'classic.psd1' -Overrides @{
+            UseSubst = '$false'
+            Toolchain = Get-VstestToolchainLiteral
+            TestProjects = "@(@{ Name = 'Unit'; Path = 'tests\Unit\Unit.csproj'; Kind = 'xunit'; NeedsSql = `$false; AllowEmpty = `$false; Assembly = 'tests\Unit\bin\Release\Unit.dll'; AdapterPath = 'src\packages\xunit.runner.visualstudio\build\_common'; Filter = '$(Get-SlowExclusionFilter)' })"
+        }
+        $global:IpeProcessTest = @{ Calls = [System.Collections.Generic.List[object]]::new() }
+        $result = Use-TestEnvironment -Variables @{ IPE_SELFTEST_SQL = $null; IPE_CONFIG = $null } -ScriptBlock {
+            Invoke-Focused -Worktree $root -Project Unit -NoBuild -Filter 'FullyQualifiedName~CalcTests' -ConfigPath $configPath
+        }
+        Assert-Equal 0 $result.ExitCode
+        Assert-Equal 1 $global:IpeProcessTest.Calls.Count
+        Assert-Equal 'vstest.console.exe' $global:IpeProcessTest.Calls[0].FilePath
+        Assert-Contains $global:IpeProcessTest.Calls[0].Arguments "/TestCaseFilter:($(Get-SlowExclusionFilter))&(FullyQualifiedName~CalcTests)"
+    }
+    finally
+    {
+        Remove-Variable -Name IpeProcessTest -Scope Global -ErrorAction SilentlyContinue
+        Remove-TempDir $root
+        Remove-TempDir $configDir
+    }
+}
+
+function Test-MutationsAndTheProjectFilterAndNameItOnNoTests
+{
+    Import-IpeForTest
+    Install-RunnerSeams
+    $fixture = $null
+    try
+    {
+        $fixture = New-RunnerTree -ConfigOverrides @{
+            Toolchain = Get-VstestToolchainLiteral
+            TestProjects = "@(@{ Name = 'Unit'; Path = 'tests\Contoso.Tests\Contoso.Tests.csproj'; Kind = 'xunit'; NeedsSql = `$false; AllowEmpty = `$false; Assembly = 'tests\Contoso.Tests\bin\Release\Contoso.Tests.dll'; AdapterPath = 'packages\xunit.runner.visualstudio\build\_common'; Filter = '$(Get-SlowExclusionFilter)' })"
+        }
+        $state = New-RunnerState -TestAction (Get-RedWhenMutated)
+        [void](Write-MutationRecord -Directory $fixture.Records -Name 'm1' -FrontMatter (Get-CalcRecord))
+        $before = Get-CalcBytes $fixture
+        $red = Invoke-Mutations -Worktree $fixture.Repo -Feature demo -ConfigPath $fixture.Config
+        Assert-Equal 0 $red.ExitCode
+        Assert-Equal 'red' $red.Results[0].Verdict
+        Assert-Equal "($(Get-SlowExclusionFilter))&(/*/*/CalcTests/*)" $state.Tests[0].Filter
+        Assert-Equal $before (Get-CalcBytes $fixture)
+
+        $state.TestAction = { param($Root, $Project, $Filter) @{ Total = 0; ZeroTests = $true } }
+        $none = Invoke-Mutations -Worktree $fixture.Repo -Feature demo -ConfigPath $fixture.Config
+        $note = "project 'Unit' Filter '$(Get-SlowExclusionFilter)' may have excluded the requested tests"
+        Assert-Equal 'no-tests' $none.Results[0].Verdict
+        Assert-Equal $note $none.Results[0].Detail
+        Assert-Contains $none.Report "  $note"
+        Assert-Equal $before (Get-CalcBytes $fixture)
     }
     finally
     {

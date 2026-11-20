@@ -4,12 +4,18 @@
 
 function New-WorkflowConfig
 {
-    param([Parameter(Mandatory)][string]$Directory, [string]$Letter = 'Z')
+    param([Parameter(Mandatory)][string]$Directory, [string]$Letter = 'Z', [hashtable]$ConfigOverrides = @{})
 
-    return New-TestConfig -Directory $Directory -Overrides @{
+    $overrides = @{
         DrivePool = "@('$Letter')"
         Commit = "@{ Types = @('feat', 'fix', 'chore'); DenyNames = @('HANDOFF.md', 'CODE-REVIEW.md'); DenySegments = @('.vs') }"
     }
+    foreach ($key in $ConfigOverrides.Keys)
+    {
+        $overrides[$key] = $ConfigOverrides[$key]
+    }
+
+    return New-TestConfig -Directory $Directory -Overrides $overrides
 }
 
 function Get-TestRevision
@@ -187,12 +193,12 @@ function New-MergeFixture
 {
     # main holds src/Calc.cs, src/Other.cs and two mutation records; branch ticket/01 (a worktree outside the repo)
     # changes Calc.cs. -IntegrationMoves commits a change to Other.cs on main afterwards; -Conflict commits a
-    # conflicting change to the same Calc.cs line.
-    param([switch]$IntegrationMoves, [switch]$Conflict)
+    # conflicting change to the same Calc.cs line. ConfigOverrides replace top-level config keys (data-file literals).
+    param([switch]$IntegrationMoves, [switch]$Conflict, [hashtable]$ConfigOverrides = @{})
 
     $fixture = @{ Repo = (New-TempRepo); ConfigDir = (New-TempDir); SourceParent = (New-TempDir); Letter = @(Get-FreeTestDriveLetter)[0] }
     $fixture.Source = Join-Path $fixture.SourceParent 'wt'
-    $fixture.Config = New-WorkflowConfig -Directory $fixture.ConfigDir -Letter $fixture.Letter
+    $fixture.Config = New-WorkflowConfig -Directory $fixture.ConfigDir -Letter $fixture.Letter -ConfigOverrides $ConfigOverrides
     $repo = $fixture.Repo
     Write-TestBytes -Path (Join-Path $repo 'src\Calc.cs') -Text "class Calc`r`n{`r`n    int Add(int a, int b) => a + b;`r`n}`r`n"
     Write-TestBytes -Path (Join-Path $repo 'src\Other.cs') -Text "class Other`r`n{`r`n    int Twice(int a) => a * 2;`r`n}`r`n"
@@ -336,6 +342,42 @@ function Test-MergeTicketDifferentTreeRunsTheCheckAndOnlyTheAffectedMutation
     }
     finally
     {
+        Remove-MergeFixture $fixture
+    }
+}
+
+function Test-MergeTicketGateAppliesTheProjectFilter
+{
+    Import-IpeForTest
+    Install-RunnerSeams
+    $fixture = $null
+    try
+    {
+        $fixture = New-MergeFixture -IntegrationMoves -ConfigOverrides @{
+            Toolchain = Get-VstestToolchainLiteral
+            Warnings = "@{ Script = 'eng\check-warnings.ps1'; Baseline = 'eng\warnings-baseline.txt'; Enabled = `$false }"
+            TestProjects = "@(@{ Name = 'Unit'; Path = 'tests\Unit\Unit.csproj'; Kind = 'xunit'; NeedsSql = `$false; AllowEmpty = `$false; Assembly = 'tests\Unit\bin\Release\Unit.dll'; AdapterPath = 'packages\xunit.runner.visualstudio\build\_common'; Filter = '$(Get-SlowExclusionFilter)' })"
+        }
+        $state = New-RunnerState -TestAction {
+            param($Root, $Project, $Filter)
+            $text = [System.IO.File]::ReadAllText((Join-Path $Root 'src\Other.cs'))
+            if ($text.Contains('a * 2'))
+            {
+                return @{ Total = 3 }
+            }
+
+            return @{ Total = 3; Failed = 1; FailedNames = @('OtherTests.Twice') }
+        }
+        [void](Write-ImplementerRecord -Fixture $fixture -Head $fixture.SourceHead)
+        $result = Invoke-TestMerge -Fixture $fixture
+        Assert-Equal 0 $result.ExitCode
+        Assert-Equal 2 $state.Tests.Count ' (test runs: full check, then mutation m-other)'
+        Assert-Equal @((Get-SlowExclusionFilter), (Get-SlowExclusionFilter)) @($state.Tests | ForEach-Object { $_.Filter })
+        Assert-Contains (Get-TestCommitMessage $fixture.Repo) 'mutations m-other as expected'
+    }
+    finally
+    {
+        Remove-Variable -Name IpeRunnerTest -Scope Global -ErrorAction SilentlyContinue
         Remove-MergeFixture $fixture
     }
 }

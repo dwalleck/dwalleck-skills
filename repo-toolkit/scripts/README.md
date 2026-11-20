@@ -127,6 +127,18 @@ Example: a repo's committed config has `UseSubst = $false` for a clone at `C:\sr
 - `Kind` is `xunit` (run with `dotnet test`) or `tunit` (run with `dotnet run --project ... -- --no-ansi --no-progress
   --timeout <TunitInner>`). When `Toolchain.TestMode` is `vstest`, each project also requires `Assembly` and `AdapterPath`; the
   toolkit runs the configured assembly with `vstest.console.exe` and does not invoke `dotnet test`.
+- `Filter` (optional, per project) is a VSTest `/TestCaseFilter` expression that excludes or selects tests on every run
+  of that project, for example `Filter = 'FullyQualifiedName!~Contoso.Legacy.&FullyQualifiedName!=Contoso.Api.Tests.Old'`.
+  It is allowed only when `Toolchain.TestMode` is `vstest`; anywhere else the config fails with `Ipe.ConfigInvalid`
+  (`dotnet test` and TUnit tree-node filters use other syntaxes and are not supported). Invoke-FullCheck applies it, and
+  so do Merge-Ticket's full check (plain and `-FastForwardOnly`), Invoke-Focused, Repeat-Tests and Invoke-Mutations.
+  A command filter (`-Filter`, `-Classes`, or a mutation record's `filter`) is combined with it as
+  `(<Filter>)&(<command filter>)`; either one is used alone when only one is set. There is no bypass: excluded tests
+  never run and are not counted. The full-check summary prints `  filter: <Filter>` under the project line, and the
+  focused and repeat reports print the combined filter. When a filtered run ends with zero tests (including VSTest's
+  `No test matches the given testcase filter` line), the reason reads
+  `zero tests ran; project '<Name>' Filter '<Filter>' may have excluded the requested tests`, and a mutation's
+  `no-tests` verdict carries the same note.
 - `Toolchain` is optional. Its modes are `BuildMode = dotnet|msbuild`, `RestoreMode = none|nuget`, `TestMode = dotnet|vstest`,
   and `FormatMode = dotnet|disabled`. `BuildCommand`, `RestoreCommand`, `TestCommand`, `Configuration`, `Platform`, and
   `RestoreConfig` are required when the table is present. Classic mode runs NuGet restore, full MSBuild, and VSTest in that
@@ -166,10 +178,10 @@ Every command also takes `-ConfigPath`.
 
 | Command | Behaviour |
 |---|---|
-| `Invoke-Focused -Worktree -Project [-Classes] [-Filter] [-NoBuild] [-TimeoutSeconds] [-Trx] [-Tag] [-AllowSkip]` | Builds and runs one configured project, filtered by class: TUnit `/*/*/(A\|B)/*`, xUnit `FullyQualifiedName~A\|...`. It fails on a test failure, zero tests, or a skip in a `NeedsSql` project. |
-| `Repeat-Tests -Worktree -Project -Runs [-Classes] [-Filter] [-MaxThreads] [-MinThreads] [-Slowest] [-Trx] [-NoBuild]` | Builds once, then runs n times and prints one line per run. Thread caps apply to the child process only. `-Slowest n` prints the slowest tests, read from the TRX files. |
-| `Invoke-FullCheck -Worktree -Base [-Tag] [-Drive]` | Runs a non-incremental solution build, then Compare-Warnings, then every configured project in order with SQL, then Invoke-Format, Test-LineEndings, then each `ExtraChecks` script, and a leaked-database list. Writes `<LogDir>\<tag>-summary.txt` and the full-check record. It never commits. |
-| `Invoke-Mutations -Worktree (-Feature \| -SpecDir) [-Only] [-HangSeconds] [-AppendVerdicts] [-RestoreOnly] [-ValidateOnly] [-NoFinalRebuild]` | Runs the checked-in mutation records. It journals each file, applies the edits, builds, runs the filter under a hang limit and restores the bytes. It refuses a dirty tree and ends with a clean-tree check and a rebuild. `-ValidateOnly` checks match counts only. `-RestoreOnly` restores the journal of a killed run. |
+| `Invoke-Focused -Worktree -Project [-Classes] [-Filter] [-NoBuild] [-TimeoutSeconds] [-Trx] [-Tag] [-AllowSkip]` | Builds and runs one configured project, filtered by class: TUnit `/*/*/(A\|B)/*`, xUnit `FullyQualifiedName~A\|...`. A project `Filter` is ANDed with it. It fails on a test failure, zero tests, or a skip in a `NeedsSql` project. |
+| `Repeat-Tests -Worktree -Project -Runs [-Classes] [-Filter] [-MaxThreads] [-MinThreads] [-Slowest] [-Trx] [-NoBuild]` | Builds once, then runs n times and prints one line per run. A project `Filter` is ANDed with the command filter. Thread caps apply to the child process only. `-Slowest n` prints the slowest tests, read from the TRX files. |
+| `Invoke-FullCheck -Worktree -Base [-Tag] [-Drive]` | Runs a non-incremental solution build, then Compare-Warnings, then every configured project in order with SQL (each with its `Filter`, if set), then Invoke-Format, Test-LineEndings, then each `ExtraChecks` script, and a leaked-database list. Writes `<LogDir>\<tag>-summary.txt` and the full-check record. It never commits. |
+| `Invoke-Mutations -Worktree (-Feature \| -SpecDir) [-Only] [-HangSeconds] [-AppendVerdicts] [-RestoreOnly] [-ValidateOnly] [-NoFinalRebuild]` | Runs the checked-in mutation records. It journals each file, applies the edits, builds, runs the filter (ANDed with the project `Filter`, if set) under a hang limit and restores the bytes. It refuses a dirty tree and ends with a clean-tree check and a rebuild. `-ValidateOnly` checks match counts only. `-RestoreOnly` restores the journal of a killed run. |
 
 ### Workflow
 
@@ -247,7 +259,7 @@ edits:
 A `stale` record needs `staleReason: <why the mutated logic no longer exists>`, and the run skips it. Verdicts are
 `red`, `survived`, `build-failed`, `apply-failed`, `hang-killed`, `no-tests` and `error`. `-AppendVerdicts` appends
 `- Verified <yyyy-MM-dd> at <short sha>: <verdict>, <failed> failed of <total> (<project>, filter <filter>); restored.`
-to each record.
+to each record. `<filter>` there is the record's own filter; the project's `Filter`, when set, also applied to the run.
 
 ## Full-check record
 

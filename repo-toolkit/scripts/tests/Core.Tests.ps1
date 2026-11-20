@@ -373,6 +373,39 @@ function Test-ConfigClassicToolchainDefaultsAndValidation
     }
 }
 
+function Test-ConfigProjectFilterIsVstestOnly
+{
+    Import-IpeForTest
+    $dir = New-TempDir
+    try
+    {
+        $vstest = "@{ BuildMode = 'msbuild'; BuildCommand = 'MSBuild.exe'; RestoreMode = 'nuget'; RestoreCommand = 'nuget.exe'; TestMode = 'vstest'; TestCommand = 'vstest.console.exe'; FormatMode = 'disabled'; Configuration = 'Release'; Platform = 'Any CPU'; RestoreConfig = 'NuGet.config' }"
+        $filtered = New-TestConfig -Directory $dir -FileName 'filtered.psd1' -Overrides @{
+            Toolchain = $vstest
+            TestProjects = "@(@{ Name = 'Unit'; Path = 'tests\Unit\Unit.csproj'; Kind = 'xunit'; NeedsSql = `$false; AllowEmpty = `$false; Assembly = 'tests\Unit\bin\Release\Unit.dll'; AdapterPath = 'src\packages\xunit.runner.visualstudio\build\_common'; Filter = 'FullyQualifiedName!~Contoso.Slow.' }, " +
+            "@{ Name = 'Other'; Path = 'tests\Other\Other.csproj'; Kind = 'xunit'; NeedsSql = `$false; AllowEmpty = `$false; Assembly = 'tests\Other\bin\Release\Other.dll'; AdapterPath = 'src\packages\xunit.runner.visualstudio\build\_common' })"
+        }
+        $loaded = Invoke-IpePrivate -ScriptBlock { param($p) Import-IpeConfig -ConfigPath $p } -ArgumentList @($filtered)
+        Assert-Equal 'FullyQualifiedName!~Contoso.Slow.' $loaded.TestProjects[0].Filter
+        Assert-Equal $false $loaded.TestProjects[1].ContainsKey('Filter')
+
+        $sdk = New-TestConfig -Directory $dir -FileName 'sdk-filter.psd1' -Overrides @{
+            TestProjects = "@(@{ Name = 'Unit'; Path = 'tests\Unit\Unit.csproj'; Kind = 'xunit'; NeedsSql = `$false; AllowEmpty = `$false; Filter = 'FullyQualifiedName!~Contoso.Slow.' })"
+        }
+        Assert-Throws { Invoke-IpePrivate -ScriptBlock { param($p) Import-IpeConfig -ConfigPath $p } -ArgumentList @($sdk) } -ErrorId 'Ipe.ConfigInvalid' -MessageLike '*key ''TestProjects[[]0[]].Filter'' is supported only when Toolchain.TestMode is vstest*' | Out-Null
+
+        $blank = New-TestConfig -Directory $dir -FileName 'blank-filter.psd1' -Overrides @{
+            Toolchain = $vstest
+            TestProjects = "@(@{ Name = 'Unit'; Path = 'tests\Unit\Unit.csproj'; Kind = 'xunit'; NeedsSql = `$false; AllowEmpty = `$false; Assembly = 'tests\Unit\bin\Release\Unit.dll'; AdapterPath = 'src\packages\xunit.runner.visualstudio\build\_common'; Filter = '  ' })"
+        }
+        Assert-Throws { Invoke-IpePrivate -ScriptBlock { param($p) Import-IpeConfig -ConfigPath $p } -ArgumentList @($blank) } -ErrorId 'Ipe.ConfigInvalid' -MessageLike '*key ''TestProjects[[]0[]].Filter'' must be string*' | Out-Null
+    }
+    finally
+    {
+        Remove-TempDir $dir
+    }
+}
+
 function Test-ConfigExtraChecksIsOptionalAndValidated
 {
     Import-IpeForTest
