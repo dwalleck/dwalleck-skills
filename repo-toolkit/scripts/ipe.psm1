@@ -987,6 +987,9 @@ function Invoke-IpeBuild
             $restoreArguments.Add((Join-IpeTreePath -Root $Root -Relative $toolchain.RestoreConfig))
         }
 
+        $restoreArguments.Add('-SolutionDirectory')
+        $restoreArguments.Add([System.IO.Path]::GetDirectoryName((Join-IpeTreePath -Root $Root -Relative $Config.Solution)))
+
         $restore = Invoke-IpeProcess -FilePath $toolchain.RestoreCommand -ArgumentList $restoreArguments.ToArray() -WorkingDirectory $Root -TimeoutSeconds $TimeoutSeconds -LogPath $restoreLogPath
         if ($restore.TimedOut -or $restore.ExitCode -ne 0)
         {
@@ -1002,7 +1005,8 @@ function Invoke-IpeBuild
     {
         $arguments = [System.Collections.Generic.List[string]]@($targetPath, '/nologo', '/nodeReuse:false')
         $arguments.Add("/p:Configuration=$($toolchain.Configuration)")
-        $arguments.Add("/p:Platform=$($toolchain.Platform)")
+        $buildPlatform = if ($toolchain.Platform -eq 'Any CPU' -and $targetPath.EndsWith('.csproj', [System.StringComparison]::OrdinalIgnoreCase)) { 'AnyCPU' } else { $toolchain.Platform }
+        $arguments.Add("/p:Platform=$buildPlatform")
         if ($NoIncremental)
         {
             $arguments.Add('/t:Rebuild')
@@ -1575,7 +1579,7 @@ function Get-RunSummary
     $text = [regex]::Replace([System.IO.File]::ReadAllText($Path), $script:AnsiPattern, '')
     $lines = Split-IpeLines $text
     $xunitPattern = '(Passed|Failed)!\s+-\s+Failed:\s+(\d+),\s+Passed:\s+(\d+),\s+Skipped:\s+(\d+),\s+Total:\s+(\d+)'
-    $xunitVstestPattern = 'Total tests:\s*(\d+),\s*Passed:\s*(\d+),\s*Failed:\s*(\d+),\s*Skipped:\s*(\d+)'
+    $xunitVstestPattern = 'Total tests:\s*(\d+)(?:,\s*|\s+)Passed:\s*(\d+)(?:,\s*|\s+)Failed:\s*(\d+)(?:,\s*|\s+)Skipped:\s*(\d+)'
     if ($Kind -eq 'auto')
     {
         $Kind = if ($text -match '(?m)^Test run summary:' -or $text.Contains('Zero tests ran')) { 'tunit' }
@@ -1657,6 +1661,19 @@ function Get-RunSummary
                 {
                     $names.Add($Matches[1])
                 }
+            }
+
+            $totalMatch = [regex]::Match($text, '(?m)^\s*Total tests:\s*(\d+)\s*$')
+            $passedMatch = [regex]::Match($text, '(?m)^\s*Passed:\s*(\d+)\s*$')
+            if (-not $summary.Found -and $totalMatch.Success -and $passedMatch.Success)
+            {
+                $failedMatch = [regex]::Match($text, '(?m)^\s*Failed:\s*(\d+)\s*$')
+                $skippedMatch = [regex]::Match($text, '(?m)^\s*Skipped:\s*(\d+)\s*$')
+                $summary.Found = $true
+                $summary.Total = [int]$totalMatch.Groups[1].Value
+                $summary.Succeeded = [int]$passedMatch.Groups[1].Value
+                $summary.Failed = if ($failedMatch.Success) { [int]$failedMatch.Groups[1].Value } else { 0 }
+                $summary.Skipped = if ($skippedMatch.Success) { [int]$skippedMatch.Groups[1].Value } else { 0 }
             }
 
             if ($text.Contains('No test is available'))
@@ -3770,7 +3787,7 @@ function Invoke-Focused
         if (-not $NoBuild)
         {
             $buildLog = Join-Path $logDirectory "$Tag-build.log"
-            $build = Invoke-IpeBuild -Root $mapping.Root -Target $row.Path -LogPath $buildLog -TimeoutSeconds $config.Timeouts.BuildSeconds
+            $build = Invoke-IpeBuild -Root $mapping.Root -Target $row.Path -LogPath $buildLog -TimeoutSeconds $config.Timeouts.BuildSeconds -Config $config
             if ($build.TimedOut -or $build.ExitCode -ne 0)
             {
                 $report.Add("build $($row.Path): FAIL (exit $($build.ExitCode), $($build.Summary.Errors) error(s)); log $buildLog")
@@ -3884,7 +3901,7 @@ function Repeat-Tests
         if (-not $NoBuild)
         {
             $buildLog = Join-Path $logDirectory "$Tag-build.log"
-            $build = Invoke-IpeBuild -Root $mapping.Root -Target $row.Path -LogPath $buildLog -TimeoutSeconds $config.Timeouts.BuildSeconds
+            $build = Invoke-IpeBuild -Root $mapping.Root -Target $row.Path -LogPath $buildLog -TimeoutSeconds $config.Timeouts.BuildSeconds -Config $config
             if ($build.TimedOut -or $build.ExitCode -ne 0)
             {
                 $report.Add("build $($row.Path): FAIL (exit $($build.ExitCode), $($build.Summary.Errors) error(s)); log $buildLog")
