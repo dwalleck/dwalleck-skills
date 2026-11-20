@@ -1,0 +1,7 @@
+Test run for C:\tests\Unit.dll (.NETFramework,Version=v4.8)
+  Passed UnitTests.Add [12 ms]
+  Skipped UnitTests.Pending [1 ms]
+  Passed UnitTests.Subtract [3 ms]
+
+Total tests: 3, Passed: 2, Failed: 0, Skipped: 1
+Test Run Successful.

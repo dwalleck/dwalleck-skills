@@ -266,6 +266,12 @@ function Test-RunSummaryXunitPass
     Assert-Summary -Fixture 'xunit-pass.txt' -Expected @{ Kind = 'xunit'; Found = $true; Total = 123; Failed = 0; Succeeded = 120; Skipped = 3; FailedNames = @(); ZeroTests = $false }
 }
 
+function Test-RunSummaryXunitVstestPass
+{
+    Import-IpeForTest
+    Assert-Summary -Fixture 'xunit-vstest-pass.txt' -Expected @{ Kind = 'xunit'; Found = $true; Total = 3; Failed = 0; Succeeded = 2; Skipped = 1; FailedNames = @(); ZeroTests = $false }
+}
+
 function Test-RunSummaryXunitFail
 {
     Import-IpeForTest
@@ -324,6 +330,42 @@ function Test-ConfigValidationNamesTheBadKey
         Assert-Throws { Invoke-IpePrivate -ScriptBlock { param($p) Import-IpeConfig -ConfigPath $p } -ArgumentList @($wrongType) } -ErrorId 'Ipe.ConfigInvalid' -MessageLike "*'SchemaVersion' must be int*" | Out-Null
         $unknown = New-TestConfig -Directory $dir -Overrides @{ Typo = "'x'" }
         Assert-Throws { Invoke-IpePrivate -ScriptBlock { param($p) Import-IpeConfig -ConfigPath $p } -ArgumentList @($unknown) } -ErrorId 'Ipe.ConfigInvalid' -MessageLike "*unknown key 'Typo'*" | Out-Null
+    }
+    finally
+    {
+        Remove-TempDir $dir
+    }
+}
+
+function Test-ConfigClassicToolchainDefaultsAndValidation
+{
+    Import-IpeForTest
+    $dir = New-TempDir
+    try
+    {
+        $defaultPath = New-TestConfig -Directory $dir
+        $default = Invoke-IpePrivate -ScriptBlock { param($p) Import-IpeConfig -ConfigPath $p } -ArgumentList @($defaultPath)
+        Assert-Equal 'dotnet' $default.Toolchain.BuildMode
+        Assert-Equal 'none' $default.Toolchain.RestoreMode
+        Assert-Equal 'dotnet' $default.Toolchain.TestCommand
+        Assert-Equal 'dotnet' $default.Toolchain.FormatMode
+        Assert-Equal $true $default.Warnings.Enabled
+
+        $classic = New-TestConfig -Directory $dir -FileName 'classic.psd1' -Overrides @{
+            Toolchain = "@{ BuildMode = 'msbuild'; BuildCommand = 'MSBuild.exe'; RestoreMode = 'nuget'; RestoreCommand = 'nuget.exe'; TestMode = 'vstest'; TestCommand = 'vstest.console.exe'; FormatMode = 'disabled'; Configuration = 'Release'; Platform = 'Any CPU'; RestoreConfig = 'NuGet.config' }"
+            TestProjects = "@(@{ Name = 'Unit'; Path = 'tests\Unit\Unit.csproj'; Kind = 'xunit'; NeedsSql = `$false; AllowEmpty = `$false; Assembly = 'tests\Unit\bin\Release\Unit.dll'; AdapterPath = 'src\packages\xunit.runner.visualstudio\build\_common' })"
+            Warnings = "@{ Script = 'eng\check-warnings.ps1'; Baseline = 'eng\warnings-baseline.txt'; Enabled = `$false }"
+        }
+        $loaded = Invoke-IpePrivate -ScriptBlock { param($p) Import-IpeConfig -ConfigPath $p } -ArgumentList @($classic)
+        Assert-Equal 'msbuild' $loaded.Toolchain.BuildMode
+        Assert-Equal 'vstest' $loaded.Toolchain.TestMode
+        Assert-Equal 'disabled' $loaded.Toolchain.FormatMode
+        Assert-Equal $false $loaded.Warnings.Enabled
+
+        $missing = New-TestConfig -Directory $dir -FileName 'missing-classic.psd1' -Overrides @{
+            Toolchain = "@{ BuildMode = 'msbuild'; BuildCommand = 'MSBuild.exe'; RestoreMode = 'nuget'; RestoreCommand = 'nuget.exe'; TestMode = 'vstest'; TestCommand = 'vstest.console.exe'; FormatMode = 'disabled'; Configuration = 'Release'; Platform = 'Any CPU'; RestoreConfig = 'NuGet.config' }"
+        }
+        Assert-Throws { Invoke-IpePrivate -ScriptBlock { param($p) Import-IpeConfig -ConfigPath $p } -ArgumentList @($missing) } -ErrorId 'Ipe.ConfigInvalid' -MessageLike '*missing key ''TestProjects[[]0[]].Assembly'' required when Toolchain.TestMode is vstest*' | Out-Null
     }
     finally
     {

@@ -102,6 +102,11 @@ Example: a repo's committed config has `UseSubst = $false` for a clone at `C:\sr
         @{ Name = '<Short>'; Path = 'tests\<Project>\<Project>.csproj'; Kind = 'xunit'; NeedsSql = $false; AllowEmpty = $false }
         @{ Name = '<Short2>'; Path = 'tests\<Project2>\<Project2>.csproj'; Kind = 'tunit'; NeedsSql = $true; AllowEmpty = $false }
     )
+    Toolchain = @{                              # optional; absent means the SDK-style defaults below
+        BuildMode = 'dotnet'; BuildCommand = 'dotnet'; RestoreMode = 'none'; RestoreCommand = 'nuget'
+        TestMode = 'dotnet'; TestCommand = 'dotnet'; FormatMode = 'dotnet'; Configuration = 'Debug'
+        Platform = 'Any CPU'; RestoreConfig = 'NuGet.config'
+    }
     Sql = @{
         EnvVar                = '<CONNECTION_ENV_VAR>'
         ConnectionFile        = '%LOCALAPPDATA%\<path>\<connection>.txt'   # the PATH of a private file
@@ -120,7 +125,14 @@ Example: a repo's committed config has `UseSubst = $false` for a clone at `C:\sr
 ```
 
 - `Kind` is `xunit` (run with `dotnet test`) or `tunit` (run with `dotnet run --project ... -- --no-ansi --no-progress
-  --timeout <TunitInner>`).
+  --timeout <TunitInner>`). When `Toolchain.TestMode` is `vstest`, each project also requires `Assembly` and `AdapterPath`; the
+  toolkit runs the configured assembly with `vstest.console.exe` and does not invoke `dotnet test`.
+- `Toolchain` is optional. Its modes are `BuildMode = dotnet|msbuild`, `RestoreMode = none|nuget`, `TestMode = dotnet|vstest`,
+  and `FormatMode = dotnet|disabled`. `BuildCommand`, `RestoreCommand`, `TestCommand`, `Configuration`, `Platform`, and
+  `RestoreConfig` are required when the table is present. Classic mode runs NuGet restore, full MSBuild, and VSTest in that
+  order. `RestoreConfig` is passed to NuGet as `-ConfigFile`; `Configuration` and `Platform` are passed to MSBuild.
+- `Warnings.Enabled` is optional and defaults to `$true`. Set it to `$false` for a legacy repository whose warning baseline
+  check is not available; full-check reports the warning step as skipped.
 - `NeedsSql` runs the project inside `Use-Sql`. With `NeedsSql` set, a skipped test fails the project unless the
   command takes `-AllowSkip`.
 - `AllowEmpty` lets the project pass with zero tests.
@@ -146,7 +158,7 @@ Every command also takes `-ConfigPath`.
 | `Use-Sql (-ScriptBlock \| -Check) [-Worktree]` | Runs `Sql.StartCommand`, probes `Sql.Server` over TCP, and sets `Sql.EnvVar` from `ConnectionFile` for the block only. A missing file fails closed. The value is never printed. |
 | `Stop-TestHosts (-Drive \| -Path) [-ListOnly]` | Lists or kills processes whose command line or executable is under the drive or path, with their child processes. |
 | `Test-LineEndings -Worktree -Base [-Path] [-Fix]` | Checks changed and untracked text files against `-Base`. A BOM change fails, and so do mixed CRLF/LF endings. A whole-file rewrite is a warning. `-Fix` normalises mixed files and keeps each file's BOM. |
-| `Invoke-Format -Worktree -Base [-Paths] [-Drive]` | Runs `dotnet format whitespace` and then `style` with `--verify-no-changes` on the changed `*.cs` files, or on `-Paths`, filtered through `FormatExclusions`. An empty file set passes. |
+| `Invoke-Format -Worktree -Base [-Paths] [-Drive]` | Runs `dotnet format whitespace` and then `style` with `--verify-no-changes` on the changed `*.cs` files, or on `-Paths`, filtered through `FormatExclusions`. An empty file set passes. With `Toolchain.FormatMode = disabled`, reports `format: skipped` and starts no formatter. |
 | `Compare-Warnings -Worktree -BuildLog [-RepoRoot]` | Runs `Warnings.Script` on a build log. A missing script throws `Ipe.WarningsScriptMissing`. |
 | `Remove-LeakedTestDatabases [-List] [-Drop] [-Worktree]` | Lists the databases that match `LeakedDatabasePattern` on the configured loopback server, or drops them with `-Drop`. Lists by default. |
 

@@ -38,11 +38,16 @@ $script:ConfigSchema = [ordered]@{
     Commit = 'table'
     Timeouts = 'table'
     ExtraChecks = 'table[]?'
+    Toolchain = 'table?'
 }
-$script:TestProjectSchema = [ordered]@{ Name = 'string'; Path = 'string'; Kind = 'string'; NeedsSql = 'bool'; AllowEmpty = 'bool' }
+$script:TestProjectSchema = [ordered]@{ Name = 'string'; Path = 'string'; Kind = 'string'; NeedsSql = 'bool'; AllowEmpty = 'bool'; Assembly = 'string?'; AdapterPath = 'string?' }
 $script:SqlSchema = [ordered]@{ EnvVar = 'string'; ConnectionFile = 'string'; Server = 'string'; StartCommand = 'string[]+'; LeakedDatabasePattern = 'string' }
 $script:FormatExclusionSchema = [ordered]@{ Path = 'string'; Code = 'string' }
-$script:WarningsSchema = [ordered]@{ Script = 'string'; Baseline = 'string' }
+$script:WarningsSchema = [ordered]@{ Script = 'string'; Baseline = 'string'; Enabled = 'bool?' }
+$script:ToolchainSchema = [ordered]@{
+    BuildMode = 'string'; BuildCommand = 'string'; RestoreMode = 'string'; RestoreCommand = 'string'
+    TestMode = 'string'; TestCommand = 'string'; FormatMode = 'string'; Configuration = 'string'; Platform = 'string'; RestoreConfig = 'string'
+}
 $script:CommitSchema = [ordered]@{ Types = 'string[]+'; DenyNames = 'string[]'; DenySegments = 'string[]' }
 $script:ExtraCheckSchema = [ordered]@{ Name = 'string'; Script = 'string'; TimeoutSeconds = 'int?' }
 $script:DefaultExtraCheckSeconds = 300
@@ -537,11 +542,44 @@ function Import-IpeConfig
         throw (New-IpeErrorRecord -ErrorId 'Ipe.ConfigInvalid' -Message "config ${label}: key 'SchemaVersion' must be 1, found $($data.SchemaVersion)" -Category InvalidData)
     }
 
+    $toolchain = if ($data.ContainsKey('Toolchain')) {
+        Assert-IpeConfigSection -Table $data.Toolchain -Schema $script:ToolchainSchema -Prefix 'Toolchain.' -ConfigPath $label
+        @{} + $data.Toolchain
+    } else {
+        @{
+            BuildMode = 'dotnet'; BuildCommand = 'dotnet'; RestoreMode = 'none'; RestoreCommand = 'nuget'
+            TestMode = 'dotnet'; TestCommand = 'dotnet'; FormatMode = 'dotnet'; Configuration = 'Debug'; Platform = 'Any CPU'; RestoreConfig = 'NuGet.config'
+        }
+    }
+
+    foreach ($choice in @(
+            @{ Key = 'BuildMode'; Values = @('dotnet', 'msbuild') }
+            @{ Key = 'RestoreMode'; Values = @('none', 'nuget') }
+            @{ Key = 'TestMode'; Values = @('dotnet', 'vstest') }
+            @{ Key = 'FormatMode'; Values = @('dotnet', 'disabled') }))
+    {
+        if ($toolchain[$choice.Key] -notin $choice.Values)
+        {
+            throw (New-IpeErrorRecord -ErrorId 'Ipe.ConfigInvalid' -Message "config ${label}: key 'Toolchain.$($choice.Key)' must be one of '$($choice.Values -join "', '")', found '$($toolchain[$choice.Key])'" -Category InvalidData)
+        }
+    }
+
     $names = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
     $index = 0
     foreach ($project in @($data.TestProjects))
     {
         Assert-IpeConfigSection -Table $project -Schema $script:TestProjectSchema -Prefix "TestProjects[$index]." -ConfigPath $label
+        if ($toolchain.TestMode -eq 'vstest')
+        {
+            foreach ($key in @('Assembly', 'AdapterPath'))
+            {
+                if (-not $project.ContainsKey($key))
+                {
+                    throw (New-IpeErrorRecord -ErrorId 'Ipe.ConfigInvalid' -Message "config ${label}: missing key 'TestProjects[$index].$key' required when Toolchain.TestMode is vstest" -Category InvalidData)
+                }
+            }
+        }
+
         if ($project.Kind -notin @('xunit', 'tunit'))
         {
             throw (New-IpeErrorRecord -ErrorId 'Ipe.ConfigInvalid' -Message "config ${label}: key 'TestProjects[$index].Kind' must be 'xunit' or 'tunit', found '$($project.Kind)'" -Category InvalidData)
@@ -586,6 +624,8 @@ function Import-IpeConfig
     }
 
     Assert-IpeConfigSection -Table $data.Warnings -Schema $script:WarningsSchema -Prefix 'Warnings.' -ConfigPath $label
+    $warnings = @{} + $data.Warnings
+    $warnings.Enabled = if ($data.Warnings.ContainsKey('Enabled')) { $data.Warnings.Enabled } else { $true }
     Assert-IpeConfigSection -Table $data.Commit -Schema $script:CommitSchema -Prefix 'Commit.' -ConfigPath $label
     Assert-IpeConfigSection -Table $data.Timeouts -Schema $script:TimeoutsSchema -Prefix 'Timeouts.' -ConfigPath $label
 
@@ -629,6 +669,8 @@ function Import-IpeConfig
     $config.FormatExclusions = @($data.FormatExclusions)
     $config.ExtraChecks = $extraChecks.ToArray()
     $config.Sql = $sql
+    $config.Warnings = $warnings
+    $config.Toolchain = $toolchain
     $config.ConfigPath = Get-IpeNormalPath $ConfigPath
     $config.ConfigDirectory = $configDirectory
     $config.OverlayPath = $overlayPath
@@ -923,29 +965,80 @@ function Invoke-IpeBuild
         [Parameter(Mandatory)][int]$TimeoutSeconds,
         [switch]$NoIncremental,
         [string]$FileLogPath,
-        [string[]]$ExtraArguments = @()
+        [string[]]$ExtraArguments = @(),
+        [hashtable]$Config
     )
 
-    # -nodeReuse:false so a killed build leaves no MSBuild node processes behind.
-    $arguments = [System.Collections.Generic.List[string]]@('build', (Join-IpeTreePath -Root $Root -Relative $Target), '-nodeReuse:false')
-    if ($NoIncremental)
+    if (-not $Config)
     {
-        $arguments.Add('--no-incremental')
+        $Config = Resolve-IpeConfig -Worktree $Root
     }
 
-    if ($FileLogPath)
+    $toolchain = $Config.Toolchain
+    $targetPath = Join-IpeTreePath -Root $Root -Relative $Target
+    $restoreLogPath = $null
+    if ($toolchain.RestoreMode -eq 'nuget')
     {
-        [void][System.IO.Directory]::CreateDirectory([System.IO.Path]::GetDirectoryName($FileLogPath))
-        $arguments.Add("-flp:LogFile=$FileLogPath;Verbosity=minimal")
+        $restoreLogPath = "$LogPath.restore"
+        $restoreArguments = [System.Collections.Generic.List[string]]@('restore', $targetPath)
+        if ($toolchain.RestoreConfig)
+        {
+            $restoreArguments.Add('-ConfigFile')
+            $restoreArguments.Add((Join-IpeTreePath -Root $Root -Relative $toolchain.RestoreConfig))
+        }
+
+        $restore = Invoke-IpeProcess -FilePath $toolchain.RestoreCommand -ArgumentList $restoreArguments.ToArray() -WorkingDirectory $Root -TimeoutSeconds $TimeoutSeconds -LogPath $restoreLogPath
+        if ($restore.TimedOut -or $restore.ExitCode -ne 0)
+        {
+            return [pscustomobject]@{
+                ExitCode = $restore.ExitCode; TimedOut = $restore.TimedOut; ElapsedSeconds = $restore.ElapsedSeconds
+                LogPath = $LogPath; RestoreLogPath = $restoreLogPath; FileLogPath = if ($FileLogPath) { $FileLogPath } else { $null }
+                RestoreExitCode = $restore.ExitCode; Summary = Get-RunSummary -Path $restoreLogPath -Kind msbuild
+            }
+        }
+    }
+
+    if ($toolchain.BuildMode -eq 'msbuild')
+    {
+        $arguments = [System.Collections.Generic.List[string]]@($targetPath, '/nologo', '/nodeReuse:false')
+        $arguments.Add("/p:Configuration=$($toolchain.Configuration)")
+        $arguments.Add("/p:Platform=$($toolchain.Platform)")
+        if ($NoIncremental)
+        {
+            $arguments.Add('/t:Rebuild')
+        }
+
+        if ($FileLogPath)
+        {
+            [void][System.IO.Directory]::CreateDirectory([System.IO.Path]::GetDirectoryName($FileLogPath))
+            $arguments.Add("/flp:LogFile=$FileLogPath;Verbosity=minimal")
+        }
+    }
+    else
+    {
+        # -nodeReuse:false so a killed build leaves no MSBuild node processes behind.
+        $arguments = [System.Collections.Generic.List[string]]@('build', $targetPath, '-nodeReuse:false')
+        if ($NoIncremental)
+        {
+            $arguments.Add('--no-incremental')
+        }
+
+        if ($FileLogPath)
+        {
+            [void][System.IO.Directory]::CreateDirectory([System.IO.Path]::GetDirectoryName($FileLogPath))
+            $arguments.Add("-flp:LogFile=$FileLogPath;Verbosity=minimal")
+        }
     }
 
     $arguments.AddRange([string[]]$ExtraArguments)
-    $process = Invoke-IpeProcess -FilePath 'dotnet' -ArgumentList $arguments.ToArray() -WorkingDirectory $Root -TimeoutSeconds $TimeoutSeconds -LogPath $LogPath
+    $process = Invoke-IpeProcess -FilePath $toolchain.BuildCommand -ArgumentList $arguments.ToArray() -WorkingDirectory $Root -TimeoutSeconds $TimeoutSeconds -LogPath $LogPath
     return [pscustomobject]@{
         ExitCode = $process.ExitCode
         TimedOut = $process.TimedOut
         ElapsedSeconds = $process.ElapsedSeconds
         LogPath = $LogPath
+        RestoreLogPath = $restoreLogPath
+        RestoreExitCode = if ($restoreLogPath) { 0 } else { $null }
         FileLogPath = if ($FileLogPath) { $FileLogPath } else { $null }
         Summary = Get-RunSummary -Path $LogPath -Kind msbuild
     }
@@ -969,10 +1062,32 @@ function Invoke-IpeTestProject
         [hashtable]$Environment
     )
 
+    $toolchain = $Config.Toolchain
     $projectPath = Join-IpeTreePath -Root $Root -Relative $Project.Path
     $trxDirectory = if ($TrxPath) { [System.IO.Path]::GetDirectoryName($TrxPath) } else { $null }
     $trxName = if ($TrxPath) { [System.IO.Path]::GetFileName($TrxPath) } else { $null }
-    if ($Project.Kind -eq 'xunit')
+    if ($toolchain.TestMode -eq 'vstest')
+    {
+        $assemblyPath = Join-IpeTreePath -Root $Root -Relative $Project.Assembly
+        $adapterPath = Join-IpeTreePath -Root $Root -Relative $Project.AdapterPath
+        $arguments = [System.Collections.Generic.List[string]]@($assemblyPath, "/TestAdapterPath:$adapterPath")
+        if ($Filter)
+        {
+            $arguments.Add("/TestCaseFilter:$Filter")
+        }
+
+        if ($TrxPath)
+        {
+            $arguments.Add("/Logger:trx;LogFileName=$trxName")
+            $arguments.Add("/ResultsDirectory:$trxDirectory")
+        }
+
+        if (-not $TimeoutSeconds)
+        {
+            $TimeoutSeconds = $Config.Timeouts.XunitSeconds
+        }
+    }
+    elseif ($Project.Kind -eq 'xunit')
     {
         $arguments = [System.Collections.Generic.List[string]]@('test', $projectPath)
         if ($NoBuild)
@@ -1021,7 +1136,8 @@ function Invoke-IpeTestProject
         }
     }
 
-    $process = Invoke-IpeProcess -FilePath 'dotnet' -ArgumentList $arguments.ToArray() -WorkingDirectory $Root -TimeoutSeconds $TimeoutSeconds -LogPath $LogPath -Environment $Environment
+    $command = $toolchain.TestCommand
+    $process = Invoke-IpeProcess -FilePath $command -ArgumentList $arguments.ToArray() -WorkingDirectory $Root -TimeoutSeconds $TimeoutSeconds -LogPath $LogPath -Environment $Environment
     $summary = Get-RunSummary -Path $LogPath -Kind $Project.Kind
     return [pscustomobject]@{
         Project = $Project.Name
@@ -1459,10 +1575,11 @@ function Get-RunSummary
     $text = [regex]::Replace([System.IO.File]::ReadAllText($Path), $script:AnsiPattern, '')
     $lines = Split-IpeLines $text
     $xunitPattern = '(Passed|Failed)!\s+-\s+Failed:\s+(\d+),\s+Passed:\s+(\d+),\s+Skipped:\s+(\d+),\s+Total:\s+(\d+)'
+    $xunitVstestPattern = 'Total tests:\s*(\d+),\s*Passed:\s*(\d+),\s*Failed:\s*(\d+),\s*Skipped:\s*(\d+)'
     if ($Kind -eq 'auto')
     {
         $Kind = if ($text -match '(?m)^Test run summary:' -or $text.Contains('Zero tests ran')) { 'tunit' }
-        elseif ($text -match $xunitPattern -or $text.Contains('No test is available')) { 'xunit' }
+        elseif ($text -match $xunitPattern -or $text -match $xunitVstestPattern -or $text.Contains('No test is available')) { 'xunit' }
         elseif ($text -match '(?m)^\s*\d+ (Warning|Error)\(s\)' -or $text -match '(?m)^\s*Build (FAILED|succeeded)') { 'msbuild' }
         else { 'unknown' }
     }
@@ -1528,7 +1645,15 @@ function Get-RunSummary
                     $summary.Skipped += [int]$Matches[4]
                     $summary.Total += [int]$Matches[5]
                 }
-                elseif ($line -match '^\s+Failed (\S+) \[' -and -not $names.Contains($Matches[1]))
+                elseif ($line -match $xunitVstestPattern)
+                {
+                    $summary.Found = $true
+                    $summary.Total = [int]$Matches[1]
+                    $summary.Succeeded = [int]$Matches[2]
+                    $summary.Failed = [int]$Matches[3]
+                    $summary.Skipped = [int]$Matches[4]
+                }
+                elseif ($line -match '^\s*Failed\s+(.+?)\s+\[' -and -not $names.Contains($Matches[1]))
                 {
                     $names.Add($Matches[1])
                 }
@@ -1986,6 +2111,14 @@ function Invoke-Format
     Assert-IpeAbsolutePath -Path $Worktree -Name 'Worktree'
     $tree = Get-IpeNormalPath $Worktree
     $config = Resolve-IpeConfig -Worktree $tree -ConfigPath $ConfigPath
+    if ($config.Toolchain.FormatMode -eq 'disabled')
+    {
+        return [pscustomobject]@{
+            ExitCode = 0; Files = [string[]]@(); Passes = @()
+            Report = [string[]]@('format: skipped (disabled by Toolchain.FormatMode)')
+        }
+    }
+
     if ($Paths.Count -gt 0)
     {
         $files = @($Paths | ForEach-Object {
@@ -3220,7 +3353,7 @@ function Invoke-IpeMutation
         {
             $buildLog = Join-Path $State.LogDirectory "$($State.Tag)-$($Record.Id)-build.log"
             [void]$State.Built.Add($Record.ProjectName)
-            $build = Invoke-IpeBuild -Root $State.Root -Target $Record.Project.Path -LogPath $buildLog -TimeoutSeconds $cfg.Timeouts.BuildSeconds
+            $build = Invoke-IpeBuild -Root $State.Root -Target $Record.Project.Path -LogPath $buildLog -TimeoutSeconds $cfg.Timeouts.BuildSeconds -Config $cfg
             if ($build.TimedOut -or $build.ExitCode -ne 0)
             {
                 $verdict = 'build-failed'
@@ -3335,7 +3468,7 @@ function Invoke-IpeMutationLoop
         {
             $project = Get-IpeTestProjectConfig -Config $cfg -Name $name
             $log = Join-Path $State.LogDirectory "$($State.Tag)-final-$name.log"
-            $build = Invoke-IpeBuild -Root $State.Root -Target $project.Path -LogPath $log -TimeoutSeconds $cfg.Timeouts.BuildSeconds
+            $build = Invoke-IpeBuild -Root $State.Root -Target $project.Path -LogPath $log -TimeoutSeconds $cfg.Timeouts.BuildSeconds -Config $cfg
             $State.Rebuilds.Add([pscustomobject]@{ Project = $name; Passed = (-not $build.TimedOut -and $build.ExitCode -eq 0); LogPath = $log })
         }
     }
@@ -3397,7 +3530,7 @@ function Invoke-IpeFullCheckSteps
         Remove-Item -LiteralPath $stale -Force -ErrorAction SilentlyContinue
     }
 
-    $build = Invoke-IpeBuild -Root $State.Root -Target $cfg.Solution -LogPath $consoleLog -TimeoutSeconds $cfg.Timeouts.BuildSeconds -NoIncremental -FileLogPath $fileLog
+    $build = Invoke-IpeBuild -Root $State.Root -Target $cfg.Solution -LogPath $consoleLog -TimeoutSeconds $cfg.Timeouts.BuildSeconds -Config $cfg -NoIncremental -FileLogPath $fileLog
     $State.Build = $build
     if ($build.TimedOut -or $build.ExitCode -ne 0)
     {
@@ -3405,25 +3538,33 @@ function Invoke-IpeFullCheckSteps
         return
     }
 
-    try
+    if (-not $cfg.Warnings.Enabled)
     {
-        $warnings = Compare-Warnings -Worktree $State.Tree -BuildLog $fileLog -RepoRoot $State.Root -ConfigPath $cfg.ConfigPath
-        $State.WarningsVerdict = $warnings.Report[-1]
-        $State.WarningsDetail = [string[]]@($warnings.Report | Select-Object -SkipLast 1)
-        if ($warnings.ExitCode -ne 0)
+        $State.WarningsVerdict = 'warnings: skipped (disabled by configuration)'
+        $State.WarningsDetail = [string[]]@()
+    }
+    else
+    {
+        try
         {
+            $warnings = Compare-Warnings -Worktree $State.Tree -BuildLog $fileLog -RepoRoot $State.Root -ConfigPath $cfg.ConfigPath
+            $State.WarningsVerdict = $warnings.Report[-1]
+            $State.WarningsDetail = [string[]]@($warnings.Report | Select-Object -SkipLast 1)
+            if ($warnings.ExitCode -ne 0)
+            {
+                $State.Failures.Add('warnings')
+            }
+        }
+        catch
+        {
+            if ((Get-IpeErrorId $_) -ne 'Ipe.WarningsScriptMissing')
+            {
+                throw
+            }
+
+            $State.WarningsVerdict = "warnings: FAIL (script missing: $(Join-IpeTreePath -Root $State.Tree -Relative $cfg.Warnings.Script))"
             $State.Failures.Add('warnings')
         }
-    }
-    catch
-    {
-        if ((Get-IpeErrorId $_) -ne 'Ipe.WarningsScriptMissing')
-        {
-            throw
-        }
-
-        $State.WarningsVerdict = "warnings: FAIL (script missing: $(Join-IpeTreePath -Root $State.Tree -Relative $cfg.Warnings.Script))"
-        $State.Failures.Add('warnings')
     }
 
     foreach ($project in $cfg.TestProjects)

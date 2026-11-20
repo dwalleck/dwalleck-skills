@@ -6,7 +6,7 @@ function Install-RunnerSeams
     & (Get-Module ipe) {
         function script:Invoke-IpeBuild
         {
-            param([string]$Root, [string]$Target, [string]$LogPath, [int]$TimeoutSeconds, [switch]$NoIncremental, [string]$FileLogPath, [string[]]$ExtraArguments)
+            param([string]$Root, [string]$Target, [string]$LogPath, [int]$TimeoutSeconds, [switch]$NoIncremental, [string]$FileLogPath, [string[]]$ExtraArguments, [hashtable]$Config)
 
             $state = $global:IpeRunnerTest
             $state.Builds.Add([pscustomobject]@{ Root = $Root; Target = $Target; NoIncremental = [bool]$NoIncremental; FileLogPath = $FileLogPath })
@@ -62,6 +62,35 @@ function Install-RunnerSeams
             param([switch]$List, [switch]$Drop, [string]$Worktree, [string]$ConfigPath)
 
             return [pscustomobject]@{ ExitCode = 0; Leaked = [string[]]@(); Dropped = [string[]]@(); Report = [string[]]@('leaked databases: 0 (listed only)') }
+        }
+    }
+}
+
+function Install-ProcessSeam
+{
+    & (Get-Module ipe) {
+        function script:Invoke-IpeProcess
+        {
+            param(
+                [string]$FilePath, [string[]]$ArgumentList, [string]$WorkingDirectory, [int]$TimeoutSeconds,
+                [string]$LogPath, [hashtable]$Environment, [switch]$CaptureBytes
+            )
+
+            $call = [pscustomobject]@{ FilePath = $FilePath; Arguments = [string[]]$ArgumentList; LogPath = $LogPath; TimeoutSeconds = $TimeoutSeconds }
+            $global:IpeProcessTest.Calls.Add($call)
+            if ($LogPath)
+            {
+                $text = if ($FilePath -like '*vstest*') {
+                    "Total tests: 3, Passed: 2, Failed: 0, Skipped: 1`nTest Run Successful."
+                } elseif ($FilePath -like '*MSBuild*') {
+                    "Build succeeded.`n    0 Warning(s)`n    0 Error(s)"
+                } else {
+                    'NuGet restore completed.'
+                }
+                [System.IO.File]::WriteAllText($LogPath, $text)
+            }
+
+            return [pscustomobject]@{ ExitCode = 0; TimedOut = $false; ElapsedSeconds = 0.1; LogPath = $LogPath; StdOut = ''; StdErr = '' }
         }
     }
 }
@@ -189,6 +218,134 @@ function Get-CalcBytes
     param([hashtable]$Fixture)
 
     return , [System.IO.File]::ReadAllBytes((Join-Path $Fixture.Repo 'src\Calc.cs'))
+}
+
+function Test-RunnerClassicBuildUsesNugetThenMsbuildArguments
+{
+    Import-IpeForTest
+    Install-ProcessSeam
+    $root = New-TempDir
+    try
+    {
+        $configPath = New-TestConfig -Directory $root -FileName 'classic.psd1' -Overrides @{
+            Toolchain = "@{ BuildMode = 'msbuild'; BuildCommand = 'MSBuild.exe'; RestoreMode = 'nuget'; RestoreCommand = 'nuget.exe'; TestMode = 'vstest'; TestCommand = 'vstest.console.exe'; FormatMode = 'disabled'; Configuration = 'Release'; Platform = 'Any CPU'; RestoreConfig = 'NuGet.config' }"
+            TestProjects = "@(@{ Name = 'Unit'; Path = 'tests\Unit\Unit.csproj'; Kind = 'xunit'; NeedsSql = `$false; AllowEmpty = `$false; Assembly = 'tests\Unit\bin\Release\Unit.dll'; AdapterPath = 'src\packages\xunit.runner.visualstudio\build\_common' })"
+        }
+        $config = Invoke-IpePrivate -ScriptBlock { param($p) Import-IpeConfig -ConfigPath $p } -ArgumentList @($configPath)
+        $global:IpeProcessTest = @{ Calls = [System.Collections.Generic.List[object]]::new() }
+        $result = Invoke-IpePrivate -ScriptBlock {
+            param($root, $config)
+            Invoke-IpeBuild -Root $root -Target 'src\Contoso.sln' -LogPath (Join-Path $root 'build.log') -TimeoutSeconds 60 -NoIncremental -FileLogPath (Join-Path $root 'build.binlog') -ExtraArguments @('/p:Custom=true') -Config $config
+        } -ArgumentList @($root, $config)
+
+        Assert-Equal @('nuget.exe', 'MSBuild.exe') @($global:IpeProcessTest.Calls | ForEach-Object { $_.FilePath })
+        Assert-Contains $global:IpeProcessTest.Calls[0].Arguments "$(Join-Path $root 'src\Contoso.sln')"
+        Assert-Contains $global:IpeProcessTest.Calls[0].Arguments '-ConfigFile'
+        Assert-Contains $global:IpeProcessTest.Calls[1].Arguments '/t:Rebuild'
+        Assert-Contains $global:IpeProcessTest.Calls[1].Arguments '/p:Configuration=Release'
+        Assert-Contains $global:IpeProcessTest.Calls[1].Arguments '/p:Platform=Any CPU'
+        Assert-Contains $global:IpeProcessTest.Calls[1].Arguments '/p:Custom=true'
+        Assert-Equal 0 $result.ExitCode
+        Assert-Equal 0 $result.Summary.Errors
+    }
+    finally
+    {
+        Remove-Variable -Name IpeProcessTest -Scope Global -ErrorAction SilentlyContinue
+        Remove-TempDir $root
+    }
+}
+
+function Test-RunnerClassicVstestUsesAssemblyAdapterFilterAndTrxWithoutBuild
+{
+    Import-IpeForTest
+    Install-ProcessSeam
+    $root = New-TempDir
+    try
+    {
+        $configPath = New-TestConfig -Directory $root -FileName 'classic.psd1' -Overrides @{
+            Toolchain = "@{ BuildMode = 'msbuild'; BuildCommand = 'MSBuild.exe'; RestoreMode = 'nuget'; RestoreCommand = 'nuget.exe'; TestMode = 'vstest'; TestCommand = 'vstest.console.exe'; FormatMode = 'disabled'; Configuration = 'Release'; Platform = 'Any CPU'; RestoreConfig = 'NuGet.config' }"
+            TestProjects = "@(@{ Name = 'Unit'; Path = 'tests\Unit\Unit.csproj'; Kind = 'xunit'; NeedsSql = `$false; AllowEmpty = `$false; Assembly = 'tests\Unit\bin\Release\Unit.dll'; AdapterPath = 'src\packages\xunit.runner.visualstudio\build\_common' })"
+        }
+        $config = Invoke-IpePrivate -ScriptBlock { param($p) Import-IpeConfig -ConfigPath $p } -ArgumentList @($configPath)
+        $global:IpeProcessTest = @{ Calls = [System.Collections.Generic.List[object]]::new() }
+        $trx = Join-Path $root 'results\focused.trx'
+        $run = Invoke-IpePrivate -ScriptBlock {
+            param($root, $project, $config, $trx)
+            Invoke-IpeTestProject -Root $root -Project $project -Config $config -LogPath (Join-Path $root 'test.log') -Filter 'FullyQualifiedName~UnitTests' -NoBuild -TrxPath $trx
+        } -ArgumentList @($root, $config.TestProjects[0], $config, $trx)
+
+        Assert-Equal 1 $global:IpeProcessTest.Calls.Count
+        Assert-Equal 'vstest.console.exe' $global:IpeProcessTest.Calls[0].FilePath
+        Assert-Contains $global:IpeProcessTest.Calls[0].Arguments "$(Join-Path $root 'tests\Unit\bin\Release\Unit.dll')"
+        Assert-Contains $global:IpeProcessTest.Calls[0].Arguments "/TestAdapterPath:$(Join-Path $root 'src\packages\xunit.runner.visualstudio\build\_common')"
+        Assert-Contains $global:IpeProcessTest.Calls[0].Arguments '/TestCaseFilter:FullyQualifiedName~UnitTests'
+        Assert-Contains $global:IpeProcessTest.Calls[0].Arguments '/Logger:trx;LogFileName=focused.trx'
+        Assert-Contains $global:IpeProcessTest.Calls[0].Arguments "/ResultsDirectory:$(Join-Path $root 'results')"
+        Assert-Equal 3 $run.Summary.Total
+        Assert-Equal 2 $run.Summary.Succeeded
+        Assert-Equal 1 $run.Summary.Skipped
+        Assert-Equal 0 $run.Summary.Failed
+    }
+    finally
+    {
+        Remove-Variable -Name IpeProcessTest -Scope Global -ErrorAction SilentlyContinue
+        Remove-TempDir $root
+    }
+}
+
+function Test-RunnerSdkDefaultsStillUseDotnetCommands
+{
+    Import-IpeForTest
+    Install-ProcessSeam
+    $root = New-TempDir
+    try
+    {
+        $configPath = New-TestConfig -Directory $root -FileName 'sdk.psd1' -Overrides @{
+            TestProjects = "@(@{ Name = 'Unit'; Path = 'tests\Unit\Unit.csproj'; Kind = 'xunit'; NeedsSql = `$false; AllowEmpty = `$false })"
+        }
+        $config = Invoke-IpePrivate -ScriptBlock { param($p) Import-IpeConfig -ConfigPath $p } -ArgumentList @($configPath)
+        $global:IpeProcessTest = @{ Calls = [System.Collections.Generic.List[object]]::new() }
+        [void](Invoke-IpePrivate -ScriptBlock {
+                param($root, $config)
+                Invoke-IpeBuild -Root $root -Target 'src\Contoso.sln' -LogPath (Join-Path $root 'build.log') -TimeoutSeconds 60 -Config $config
+            } -ArgumentList @($root, $config))
+        [void](Invoke-IpePrivate -ScriptBlock {
+                param($root, $project, $config)
+                Invoke-IpeTestProject -Root $root -Project $project -Config $config -LogPath (Join-Path $root 'test.log') -NoBuild
+            } -ArgumentList @($root, $config.TestProjects[0], $config))
+        Assert-Equal @('dotnet', 'dotnet') @($global:IpeProcessTest.Calls | ForEach-Object { $_.FilePath })
+        Assert-Contains $global:IpeProcessTest.Calls[0].Arguments 'build'
+        Assert-Contains $global:IpeProcessTest.Calls[1].Arguments 'test'
+    }
+    finally
+    {
+        Remove-Variable -Name IpeProcessTest -Scope Global -ErrorAction SilentlyContinue
+        Remove-TempDir $root
+    }
+}
+
+function Test-RunnerDisabledFormatDoesNotStartDotnet
+{
+    Import-IpeForTest
+    Install-ProcessSeam
+    $root = New-TempDir
+    try
+    {
+        $configPath = New-TestConfig -Directory $root -FileName 'classic.psd1' -Overrides @{
+            Toolchain = "@{ BuildMode = 'msbuild'; BuildCommand = 'MSBuild.exe'; RestoreMode = 'nuget'; RestoreCommand = 'nuget.exe'; TestMode = 'vstest'; TestCommand = 'vstest.console.exe'; FormatMode = 'disabled'; Configuration = 'Release'; Platform = 'Any CPU'; RestoreConfig = 'NuGet.config' }"
+            TestProjects = "@(@{ Name = 'Unit'; Path = 'tests\Unit\Unit.csproj'; Kind = 'xunit'; NeedsSql = `$false; AllowEmpty = `$false; Assembly = 'tests\Unit\bin\Release\Unit.dll'; AdapterPath = 'src\packages\xunit.runner.visualstudio\build\_common' })"
+        }
+        $global:IpeProcessTest = @{ Calls = [System.Collections.Generic.List[object]]::new() }
+        $result = Invoke-Format -Worktree $root -Base HEAD -ConfigPath $configPath
+        Assert-Equal 0 $result.ExitCode
+        Assert-Equal @('format: skipped (disabled by Toolchain.FormatMode)') $result.Report
+        Assert-Equal 0 $global:IpeProcessTest.Calls.Count
+    }
+    finally
+    {
+        Remove-Variable -Name IpeProcessTest -Scope Global -ErrorAction SilentlyContinue
+        Remove-TempDir $root
+    }
 }
 
 function Test-FrontMatterParsesScalarsBlocksAndEdits
