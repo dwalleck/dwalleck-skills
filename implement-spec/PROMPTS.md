@@ -23,14 +23,15 @@ Ticket: <read-only tracker lookup including pinned location and ID>. Spec: <spec
 User decisions that bind this ticket: <pointers>. If the ticket or a decision reads differently from what the code
 shows you, stop and report it as a user decision needed.
 
-Ready to merge means: the agreed slice passes with evidence (identify pending joint proof separately), the integration tip is merged into your branch,
-`Invoke-FullCheck` passes on it, and your handoff is current, pointing to the check's record and including its
-Friction list. Then report ready to merge, with the Friction list. Root then runs the ticket review; fix its findings
-as the rules file's "Reviews" section says, and report ready again under the same criteria.
+Follow the rules file's Checks and Reviews sections. Report READY FOR REVIEW with integration base, clean candidate
+HEAD, build and focused results, sensitivity evidence, pending joint proof and dated handoff with Friction list.
+For each repair batch include the finding IDs and focused evidence for the new HEAD. Wait for root's review decision.
+When root requests final verification, report READY TO MERGE only with the passing full-check record for that reviewed
+HEAD and an updated handoff. If verification needs a code change, report the failure to root for repair review.
 ```
 
 For a split ticket's code track, add: "You are the code track; the host tracks are <agent names and hosts>. Send each
-of them every pinned candidate you will run, and report ready only when every track reports pass on the same pin."
+of them every pinned candidate you will run, and report ready to merge only when every track reports pass on the same pin."
 
 ## Host track (e.g. Windows)
 
@@ -79,13 +80,15 @@ that cost time, failed unexpectedly or broke a rule, one line each).
 
 ## Ticket review
 
-Root launches `code-review` independently of the implementer. Resolve the exact base and head first; pass `--base <base-sha> <head-sha>` with the level from SKILL.md and `--max-findings all`. Include these pointers:
+Root launches `code-review` independently of the implementer. For full reviews use the level and scope from SKILL.md with `--base <base-sha> <head-sha> --max-findings all`. For a bounded repair use the rules file's **Reviews** section and [repair review](../code-review/references/repair-review.md) instead of a level. Include these pointers:
 
 ```
 Ticket <tracker ID>: <read-only tracker lookup including pinned location and ID>. Spec: <spec path>. Rules: <rules file>.
+Scope: <ticket criteria | interactions between named tickets only | complete spec | repair IDs>.
+Evidence: <checks and handoff>. For repairs: <previous report and focused results>.
 ```
 
-On Pi follow `code-review/references/pi-route.md`. On Kiro use the workflow route when available, record its ID from the receipt with `Update-Ledger -Workflow <id> -WorkflowRole review` and export its findings with `Export-ReviewFindings -RunDir <run dir> -Out <worktree>/CODE-REVIEW.md`. Root supplies the complete report path to the implementer; keep a copy per reviewed revision next to the ledger.
+On Pi follow `code-review/references/pi-route.md`. On Kiro for full reviews use the workflow route when available, record its ID from the receipt with `Update-Ledger -Workflow <id> -WorkflowRole review` and export its findings with `Export-ReviewFindings -RunDir <run dir> -Out <worktree>/CODE-REVIEW.md`. Root supplies the complete report path to the implementer; keep a copy per reviewed revision next to the ledger.
 
 ## Exploration
 

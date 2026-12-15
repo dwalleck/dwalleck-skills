@@ -1,6 +1,6 @@
 ---
 name: code-review
-description: "Review the current diff, a GitHub PR number, a branch, or a path for correctness bugs, plus reuse, simplification, efficiency, altitude, and conventions cleanups, at an effort level: minimal | low | medium | high | max (default medium). Use for code review, reviewing a PR or pull request, reviewing a branch or changes before commit, or finding bugs in a diff. At medium and above, use authorized Pi or Kiro review workers for independent findings and verification; disclose any inline self-check. Flags: --comment posts findings as inline GitHub PR comments; --max-findings n|all sets the findings cap; --verify precision|recall|max overrides the verify policy."
+description: "Review the current diff, a GitHub PR number, a branch, or a path for correctness bugs, plus reuse, simplification, efficiency, altitude, and conventions cleanups, at an effort level: minimal | low | medium | high | max (default medium), or check repairs against a prior report with repair --base <sha> --findings <path> <head>. Use for code review, reviewing a PR or pull request, reviewing a branch or changes before commit, or finding bugs in a diff. At medium and above, use authorized Pi or Kiro review workers for independent findings and verification; disclose any inline self-check. Flags: --comment posts findings as inline GitHub PR comments; --max-findings n|all sets the findings cap; --verify precision|recall|max overrides the verify policy."
 ---
 
 Review the current diff, or a PR number/branch/path target, for correctness
@@ -14,6 +14,7 @@ Arguments: `$ARGUMENTS`
 
 Parse `/skill:code-review` in Pi, `/code-review` elsewhere, or the caller's instructions if the placeholder was not substituted. Tokens can come in any order.
 
+- **Repair mode**: `repair --base <last-reviewed-sha> --findings <report-path> <repaired-sha>`. Handle this mode before level parsing. Follow [Repair review](references/repair-review.md) **instead of** the level matrix and normal run order. A missing argument or stray `--findings` is an error, not a medium review.
 - **Level**: `minimal`, `low`, `medium`, `high`, or `max`, case-insensitive.
   `xhigh` means `max`. No level → `medium`. Treat a token as a misspelled level
   only when it is a single word that is not a flag, PR, branch, or path and is
@@ -79,7 +80,7 @@ Angle files:
 ## Run order
 
 The main agent parses the arguments, gathers the diff once, and prints the
-output. A review is independent only when the review workers are separate from the implementer and verification is separate from finding. For implement-spec, stop if the independent route is unavailable or incomplete. An inline self-check cannot satisfy that gate.
+output. In the medium, high and max pipelines, review workers are separate from the implementer and verification is separate from finding. For implement-spec, stop if the independent route is unavailable or incomplete. An inline self-check cannot satisfy that gate.
 
 1. **Phase 0 — Gather the diff** (below). At low, the pass file's one-call
    read replaces it (for a PR target, that read is the Phase 0 PR command).

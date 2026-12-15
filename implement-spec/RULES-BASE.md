@@ -36,12 +36,14 @@ line came from a retro of an earlier run.
 
 ## Checks
 
-- A failure in a test the diff does not touch: rerun that test alone, record both results and the load, and add it to
-  the run's known-intermittent list (`Invoke-Focused`, or `Repeat-Tests` to rerun it several times). Rerun the full
-  check only when the focused rerun fails too.
-- One full check per verified state; a second only after a failure.
-- While an independent review of your code is pending, run focused tests only; the full check follows that review's
-  repairs.
+- **Ready for review:** build and run focused checks (`Invoke-Focused` builds by default) plus the ticket's
+  required sensitivity checks. During repairs repeat affected checks, not the whole suite.
+- **Ready to merge:** after review and repairs clear, run `Invoke-FullCheck` once on the final clean reviewed HEAD
+  against the agreed base. Check the record's head, path, base, clean state and result. A failed gate stays failed
+  until a full check passes. A focused rerun never substitutes for it. Keep separate post-merge checks.
+- If an untouched test fails, rerun it alone (`Invoke-Focused` or `Repeat-Tests`) and record both results and load.
+  Diagnose and record intermittent failures. If a fix changes the candidate, update the pinned report with the
+  failure, review the delta and require a new full pass.
 - Run no full check while your own end-to-end run or a load test is running.
 - Run a batch of focused runs (several test classes, isolated reruns, a red→green pair, a mutation sweep) inside one
   hold of the build lock.
@@ -72,7 +74,7 @@ line came from a retro of an earlier run.
   (`Invoke-Mutations -AffectedSince <base>` selects these); or the change edits an assertion in a test the record's
   filter names (name those with `-Only`). A changed fixture, helper, call site or signature in a test class, a new
   test in it, and an edit elsewhere in the record's file do not make a record affected.
-- Before reporting ready, run `Invoke-Mutations -ValidateOnly` for every feature with records: it proves each `find`
+- Before reporting ready to merge, run `Invoke-Mutations -ValidateOnly` for every feature with records: it proves each `find`
   still matches and prints only the failures.
 - Check a ticket's mutations into the repo's mutation spec directory in the ticket's last code commit, in a form the
   run's mutation runner reads (file, original text, mutated text, expected match count, test filter), so mergers
@@ -91,8 +93,26 @@ line came from a retro of an earlier run.
 - While a reviewer runs, keep working or end your turn, and let its notification wake you. If the notification
   arrives without the report, read the reviewer's output file.
 - A review in the implementer's own context is a self-check, not a review. A ticket's independent review comes from
-  root (the `code-review` skill, `medium --max-findings all`), outside the implementer's context. Every CONFIRMED
-  finding it lists is fixed before merge, or left only by a recorded user decision. Mergers block on any other.
+  root (the `code-review` skill, `max --max-findings all`), outside the implementer's context.
+- Root records the project's review acceptance rule and follow-up procedure here before dispatch. Apply them to
+  every review, including repairs. Preserve the verdict; record the disposition separately, with its reason and
+  repair evidence or verified tracker ID. Only root writes follow-ups. Hold closure if required tracking is missing.
+  Without a project disposition policy, fix every confirmed finding before merge unless the user records an exception.
+  Mergers stop on unresolved blockers.
+- **Bounded repairs:** batch the requested changes. Root runs `code-review repair --base <last-reviewed-sha>
+  --findings <prior-report> <repaired-sha>` once per batch with the assigned IDs and focused evidence. Use one
+  fresh independent reviewer for all fixes and regressions, not a new level review. Preserve the original findings
+  and append dispositions. For a new architectural decision, materially expanded scope, changed integration base
+  or invalid prior coverage, require a full review of the affected area against the current base instead.
+- **Convergence:** stop the repair loop when every blocker has an independently verified resolution and no new
+  blocker remains. Record non-blocking follow-ups under the project policy; they do not start another round.
+  An unchanged head needs no repeat review and cannot clear an outstanding blocker by itself.
+- **Two unsuccessful rounds:** count a completed repair batch that leaves or introduces a blocker as one failed
+  round for that gate. Record the count, IDs, head and evidence in the ledger; a resume, new ID or changed reviewer
+  does not reset it. After two, stop automatic repairs on that lane. Reassess the cause and record a changed
+  approach before any further attempt. Take misunderstood requirements to the owner. For conflicting verdicts,
+  request targeted independent adjudication with both arguments and the disputed evidence. If unresolved, pause.
+  Never waive a blocker to meet a round limit.
 
 ## Handoff and messages
 
