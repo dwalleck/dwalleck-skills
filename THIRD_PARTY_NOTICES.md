@@ -40,7 +40,11 @@ SOFTWARE.
 
 The `tdd` skill directory is copied unmodified from
 [mattpocock/skills](https://github.com/mattpocock/skills) at commit
-`49dd158d1076134a641b33efb035946536778336`, under the MIT License below:
+`49dd158d1076134a641b33efb035946536778336`.
+
+The `implement-spec` skill is adapted from
+[Matt Pocock’s `implement-spec`](https://github.com/mattpocock/skills/blob/main/skills/engineering/implement-spec/SKILL.md).
+Both skills are distributed under the MIT License below:
 
 ---
 
