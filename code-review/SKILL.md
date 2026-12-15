@@ -1,6 +1,6 @@
 ---
 name: code-review
-description: "Review the current diff, a GitHub PR number, a branch, or a path for correctness bugs, plus reuse, simplification, efficiency, altitude, and conventions cleanups, at an effort level: minimal | low | medium | high | max (default medium). Use for code review, reviewing a PR or pull request, reviewing a branch or changes before commit, or finding bugs in a diff. At medium and above, runs parallel finders and an independent verifier as a background Kiro workflow (falling back to sub-agents, then to a single in-context pass). Flags: --comment posts findings as inline GitHub PR comments; --max-findings n|all sets the findings cap; --verify precision|recall|max overrides the verify policy."
+description: "Review the current diff, a GitHub PR number, a branch, or a path for correctness bugs, plus reuse, simplification, efficiency, altitude, and conventions cleanups, at an effort level: minimal | low | medium | high | max (default medium). Use for code review, reviewing a PR or pull request, reviewing a branch or changes before commit, or finding bugs in a diff. At medium and above, use authorized Pi or Kiro review workers for independent findings and verification; disclose any inline self-check. Flags: --comment posts findings as inline GitHub PR comments; --max-findings n|all sets the findings cap; --verify precision|recall|max overrides the verify policy."
 ---
 
 Review the current diff, or a PR number/branch/path target, for correctness
@@ -12,8 +12,7 @@ Arguments: `$ARGUMENTS`
 
 ## Arguments
 
-Parse the text after `/code-review` (above, or the user's request if it was not
-substituted). Tokens can come in any order.
+Parse `/skill:code-review` in Pi, `/code-review` elsewhere, or the caller's instructions if the placeholder was not substituted. Tokens can come in any order.
 
 - **Level**: `minimal`, `low`, `medium`, `high`, or `max`, case-insensitive.
   `xhigh` means `max`. No level → `medium`. Treat a token as a misspelled level
@@ -21,8 +20,8 @@ substituted). Tokens can come in any order.
   clearly meant as a level (e.g. `hihg`, `maximum`, `med`, in any position):
   use the closest level, or `medium` if none is close, and say so in the
   output's notes. Any other word is free text (see below), not a level.
-- **Target**: a PR number (`123`, `#123`) or GitHub PR URL; a branch name; or a
-  file or directory path. No target → the current diff.
+- **Target**: a PR number (`123`, `#123`) or GitHub PR URL; a branch name (or pinned local head SHA with `--base`); or a file or directory path. No target → the current diff.
+- **`--base <commit-or-ref>`**: explicit comparison base for a local branch target. Required for implement-spec; use the exact reviewed head revision in place of the moving branch. Reject a missing or invalid base, an ambiguous target or use with a PR, path or working diff. Never substitute the default branch on error.
 - **`--comment`**: after the output, post the findings as inline GitHub PR
   comments.
 - **`--max-findings n|all`**: the output cap — a positive integer, or `all` for
@@ -80,16 +79,17 @@ Angle files:
 ## Run order
 
 The main agent parses the arguments, gathers the diff once, and prints the
-output. At medium and above, finding, verifying, and sweeping run in a
-background Kiro workflow by default; in sub-agents, or in this context, only
-when no workflow can run.
+output. A review is independent only when the review workers are separate from the implementer and verification is separate from finding. For implement-spec, stop if the independent route is unavailable or incomplete. An inline self-check cannot satisfy that gate.
 
 1. **Phase 0 — Gather the diff** (below). At low, the pass file's one-call
    read replaces it (for a PR target, that read is the Phase 0 PR command).
 2. **minimal / low**: read the level's pass file from the matrix, run it
    yourself, and go to Output (`route: inline`, `verification: none at this
    level`).
-3. **Choose the route** (medium, high, max). Take the first that applies:
+3. **Choose the route** (medium, high, max). Use the caller's pinned runtime. Delegate only with authorization; otherwise ask if independent review is required, or disclose an inline pass for a standalone review.
+   - **Pi:** follow [the Pi route](references/pi-route.md) for `subagents` (Durable) or `subagent` (pi-subagents). Do not install Kiro assets or run Kiro fallback logic. Return here for Output.
+   - **Other hosts:** take the first applicable route below. For implement-spec, a launch or verification failure blocks the affected review instead of invoking the fallback described for standalone reviews.
+
    1. **Workflow route** — the `run_workflow` tool is available (listed among
       your tools, or loadable through tool search). This is the default. Follow
       "Workflow route" below.
@@ -100,8 +100,8 @@ when no workflow can run.
       `references/inline-bundle.md`, which holds every other reference file
       the route needs.
 
-   `subagent` is only the tools-config and permissions name of the sub-agent
-   capability; the tool you call is `invoke_sub_agent`. In Kiro CLI with
+   In Kiro only, `subagent` is the permissions name and the tool is
+   `invoke_sub_agent`. In Kiro CLI with
    Workflows enabled, the main chat often has only `run_workflow`; that is
    expected, not an error.
 4. **Output**: read `references/output.md` and follow it. On the workflow
@@ -195,8 +195,7 @@ review that target instead. Treat this diff as the review scope.
   `HEAD` is the PR's `headRefOid`; otherwise fetch file contents with `gh` or
   `git show <headRefOid>:<path>`. If `gh` is missing or not authenticated,
   say so and ask for a branch or path target.
-- **Branch**: `git diff main...<branch>` (use the repo's default branch if it
-  is not `main`).
+- **Branch**: resolve both endpoints to commit IDs before gathering the diff. Use `--base` when supplied; only standalone branch reviews without it default to the repository's default branch. Run `git diff --no-ext-diff --no-textconv --no-color <base-sha>...<head-sha>` exactly once for all workers. Record both IDs. Exclude working-tree changes and read context at that head, not from a different checkout. For implement-spec, missing pins, a mismatched worktree or an unexpectedly empty patch block the review; report to root instead of returning a clean verdict.
 - **Path**: the default commands above, limited with `-- <path>`.
 - **Scope restriction**: when the extra instructions limit the review to files
   by glob or type (for example "only Rust files" → `*.rs`), filter the diff
@@ -207,8 +206,8 @@ If the diff is empty, say there is nothing to review and stop.
 
 ## Dedup
 
-The rule is in `references/dedup.md`. On the workflow route the verify step
-applies it; on the sub-agent and in-context routes you do.
+The rule is in `references/dedup.md`. On the Kiro workflow route the verify step
+applies it; on Pi, sub-agent and in-context routes you do.
 
 ## Output
 

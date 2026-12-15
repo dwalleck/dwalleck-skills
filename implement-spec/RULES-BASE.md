@@ -10,15 +10,28 @@ line came from a retro of an earlier run.
 - Give the rules file a version line, bumped on every edit. Agents re-read it before reporting and name the version
   they followed.
 - Every rule names the command, script or check that carries it out. A rule nobody can run is a wish.
+- Root makes every edit to a steering file (`CLAUDE.md`, `AGENTS.md`, settings, a skill), on the integration branch
+  after the ticket that needs it has merged, and only on the user's own word. Never assign one to a subagent or carry
+  one on a ticket branch: a subagent cannot see the user's answer, so it stops, and so does the merger after it.
+
+## Tracker
+
+- Root fills in the tracker location, read command, authorized scope and run identity here before dispatch. Every track verifies that location and reads the current ticket and notes there, even from another worktree. Stop and tell root if unavailable or inconsistent.
+- Root owns claims, start, evidence notes, release and closure. Other agents report evidence by tracker ID, including remaining joint checks. A merge alone is not acceptance. The ledger records execution checkpoints; the tracker decides availability.
 
 ## Toolkit
 
-- Build, test, check, commit and merge only through `.kiro\skills\repo-toolkit\scripts\ipe.ps1`, the repo-toolkit
+- Build, test, check, commit and merge only through `scripts/ipe.ps1` of the repo-toolkit
   skill (see [repo-toolkit scripts/README.md](../repo-toolkit/scripts/README.md)), which must be installed beside
-  implement-spec. The repo's `.kiro/repo-toolkit.psd1` (the old name `.kiro/implement-spec.psd1` is still read)
+  implement-spec. The repo's `.repo-toolkit.psd1` (`.kiro/repo-toolkit.psd1` and the old `.kiro/implement-spec.psd1` are still read)
   configures it, plus its `.local.psd1` overlay for machine values. When it lacks a job, add the job to the toolkit
   instead of writing a one-off script.
-- Commit only with `Commit-Change`.
+- From zsh, bash or sh, call the toolkit as `<repo-toolkit>/scripts/ipe <Command> ...`, by its path. The wrapper adds
+  `-NonInteractive` and closes stdin; a command line kept in a shell variable is not split into words by zsh.
+- In zsh, quote globs and separators: `--include='*.cs'`, `echo '====='`. Unquoted, each stops the whole command line.
+  To read several files in one call, use `Show-Files -Paths 'a,b'`, which prints each under a header.
+- Publish a project for an end-to-end try with `Publish-Project`, into a directory outside the repo.
+- Commit only with `Commit-Change`. A directory in `-Paths` stands for its changed files.
 - Search worktrees and paths outside the workspace with `Search-Worktree`.
 
 ## Checks
@@ -54,22 +67,31 @@ line came from a retro of an earlier run.
 - Name a mutation only for a claim whose tests could not run red first; a red-first run is the sensitivity proof.
 - A mutation's RED stays valid while its mutated line and the assertions that turned it red are unchanged. Cite it
   with an applicability line; never rerun the set as a final pass.
+- Rerun only affected records. A record is affected in two cases: its `find` line, or the line its mutation would
+  produce, is in a hunk the change adds, removes or rewrites, or the record itself was re-pointed
+  (`Invoke-Mutations -AffectedSince <base>` selects these); or the change edits an assertion in a test the record's
+  filter names (name those with `-Only`). A changed fixture, helper, call site or signature in a test class, a new
+  test in it, and an edit elsewhere in the record's file do not make a record affected.
+- Before reporting ready, run `Invoke-Mutations -ValidateOnly` for every feature with records: it proves each `find`
+  still matches and prints only the failures.
 - Check a ticket's mutations into the repo's mutation spec directory in the ticket's last code commit, in a form the
   run's mutation runner reads (file, original text, mutated text, expected match count, test filter), so mergers
   rerun them instead of rewriting them. The runner is `Invoke-Mutations`, and the record format is its front matter
-  (../repo-toolkit/scripts/README.md).
+  (../repo-toolkit/scripts/README.md). Run it with `-CommitVerdicts <Id>` so the verdict lines are committed with
+  the run, not left for a second commit by hand.
 - A mutation run restores every file byte for byte in a `finally`, runs each test under its own timeout, and ends by
   checking the tree is clean. A run killed from outside skips its `finally`: after any timeout or kill, restore and
-  check the tree before doing anything else (`Invoke-Mutations -RestoreOnly`, then `Stop-TestHosts`).
+  check the tree before doing anything else (`Invoke-Mutations -RestoreOnly`, then `Stop-TestHosts -Path <tree>`).
 
 ## Reviews
 
-- Give your reviewer this file. A reviewer works in its own clone or worktree, runs mutations and repros with the
-  focused filter of the affected tests, and reports to the implementer that started it.
+- Root supplies this file and the pinned diff. Reviewers inspect read-only and report to root. If a finding needs
+  executable proof, root arranges a separate isolated worktree and a capable worker for focused repros or mutations.
+  Never run a mutation in another worker's tree.
 - While a reviewer runs, keep working or end your turn, and let its notification wake you. If the notification
   arrives without the report, read the reviewer's output file.
 - A review in the implementer's own context is a self-check, not a review. A ticket's independent review comes from
-  root (`code-review-8`, medium, cap `all`), which can start workflows when its subagents cannot. Every CONFIRMED
+  root (the `code-review` skill, `medium --max-findings all`), outside the implementer's context. Every CONFIRMED
   finding it lists is fixed before merge, or left only by a recorded user decision. Mergers block on any other.
 
 ## Handoff and messages
@@ -85,12 +107,16 @@ line came from a retro of an earlier run.
 ## Merges and waiting
 
 - Merge with `Merge-Ticket`, which carries out the next three rules. A conflict stops it with the merge in progress:
-  resolve, stage, then run `Merge-Ticket -Continue`.
+  resolve, stage, then run `Merge-Ticket -Continue`. It stops the same way (exit 3) when a mutation record no longer
+  matches the merged tree, which happens when two tickets were each valid alone: re-point the records it names so
+  each mutates the same behaviour, stage them, and run `Merge-Ticket -Continue`. It writes the verdict lines of the
+  records it reruns into the merge commit.
 - Merge with `git merge --no-ff --no-commit` and resolve each conflict by hand; commit only after the check passes,
   and `git merge --abort` on failure, so a failed check never leaves a commit on the integration branch. `-X theirs`
   and `-X ours` silently drop your own edits.
 - When the merged tree equals the source branch's HEAD tree and the source's handoff records a passing full check on
-  that HEAD, record "verified by the implementer at <sha>" and skip the full check. Otherwise run it once.
+  that HEAD, record "verified by the implementer at <sha>" and skip the redundant pre-commit check. Otherwise run it once.
+  Always perform separate post-merge verification required by the project on the integration branch.
 - A merger reruns only the checked-in mutations whose files the merge changed relative to the source HEAD; on a
   tree-equal merge that is none. Each must still go red, except a record declared `control`, which must survive.
 - Run long jobs (checks, builds, end-to-end runs) in the foreground from a script, with per-command timeouts. Use
