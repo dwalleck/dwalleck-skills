@@ -2,15 +2,31 @@
 
 Adapted from [Matt Pocock’s original `implement-spec` skill](https://github.com/mattpocock/skills/blob/main/skills/engineering/implement-spec/SKILL.md) ([MIT license](../THIRD_PARTY_NOTICES.md)). This version adds resumable Pi workflows, independent repair reviews, and verification through `repo-toolkit`.
 
-`implement-spec` takes a specification and its tickets through implementation, independent review, and verification on an integration branch. You choose the scope: one ticket, a whole specification, or a coordinated set. The orchestrator claims eligible tickets, assigns each worker a separate Git worktree, and keeps a ledger so interrupted work can resume.
+## How it works
+
+`implement-spec` picks up where planning ends. You supply a specification and a set of tickets, then choose how much to implement in this run. One agent coordinates the work, other agents implement and review individual changes, and the results come together on an integration branch. You decide whether to merge that branch into `main`.
+
+1. **Work out what can start.** The coordinating agent reads the spec, checks the tickets against the existing code, and follows dependencies in the issue tracker. It brings unresolved requirements to you before work starts on the affected tickets. Independent work can continue while a decision is pending.
+
+2. **Implement tickets in parallel where possible.** Each implementer works on a separate branch in its own Git worktree. It starts with a test that demonstrates the required behavior, writes the code to make it pass, and runs focused checks. Before requesting review, it brings its branch up to date with the integration branch.
+
+3. **Review each change against its requirements.** Independent reviewers check whether the implementation meets the ticket’s acceptance criteria and whether the tests would catch incorrect behavior. The implementer fixes blocking findings, and another reviewer verifies the fixes. The full project checks run on the reviewed revision before it can merge.
+
+4. **Verify the pieces together.** After each merge, the agent runs the project’s integration checks and revisits tickets that depended on the change. For example, a file exporter and importer might each pass their own tests but disagree on how to represent a missing value. If the spec requires a round trip, the tickets stay open until a file produced by one can be read correctly by the other.
+
+5. **Hand back the result.** The coordinating agent checks the integrated changes against the requirements you selected, records the evidence in the issue tracker, and reports what was delivered, what was deferred, and anything still awaiting your decision. You can inspect the combined changes on one branch before approving a merge.
+
+**If the run is interrupted**, a later session can pick up from the recorded branches, commits, test results, and open decisions. It checks those records against Git and the issue tracker before resuming work.
+
+## Detailed workflow
 
 **Ready for review** means the candidate builds and focused checks pass. **Ready to merge** means independent review is complete, blockers are resolved, and the full check passes on the reviewed revision. A single reviewer checks bounded repairs. After two unsuccessful repair rounds, the orchestrator stops to reassess.
 
-## Workflow
-
 The diagram follows one ticket at a time. Independent tickets can run in parallel. Later reviews use the same repair and verification steps. A single-ticket run can reuse its review only when the orchestrator proves equivalent coverage; it still runs post-merge checks.
 
-[Mermaid source](implement-spec.mmd) · [Full instructions](SKILL.md) · [Pi setup](PI.md) · [Pause and resume](PAUSE-RESUME.md)
+A **foundation review** checks how early prerequisites work together. For example, if a reader and a writer both support several later tickets, the review checks whether they agree on the stored format. A single-ticket run skips this review. See [how the foundation wave is selected](SKILL.md#foundation-selection).
+
+[Workflow glossary](GLOSSARY.md) · [Mermaid source](implement-spec.mmd) · [Full instructions](SKILL.md) · [Pi setup](PI.md) · [Pause and resume](PAUSE-RESUME.md)
 
 ```mermaid
 flowchart TD
@@ -53,7 +69,7 @@ flowchart TD
     end
 
     subgraph Foundation["6. Foundation Review — High"]
-        V{Interacting foundation tickets ready for review?}
+        V{Wave merged and interactions awaiting review?}
         W[Review interactions and resolve cross-ticket blockers]
         X{More eligible work in scope?}
     end

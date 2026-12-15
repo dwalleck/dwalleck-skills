@@ -32,9 +32,19 @@ worktrees with `New-TicketWorktree` and edits the ledger only with `Update-Ledge
 
 To pause the run, or when the run starts from an earlier session's handoff, read [PAUSE-RESUME.md](PAUSE-RESUME.md).
 
+See the [workflow glossary](GLOSSARY.md) for the distinction between the frontier and the foundation wave, lanes and tracks, and review verdicts and dispositions.
+
+## Foundation selection
+
+At the start of the run, consider only authorized implementation tickets not yet merged into the starting integration revision. Use only blocking dependencies between those tickets. Related links, parentage and joint acceptance do not count. External prerequisites still govern dispatch.
+
+Select **every** ticket with no prerequisite in that set and at least **two distinct downstream tickets** in the set. Count direct and indirect dependents once each, even when several paths reach them. Record the selected IDs and counts (or `none`) in the ledger. This is a review checkpoint, not a dispatch order or an additional dependency. Reuse it on resume rather than selecting a new wave as tickets merge.
+
+For example, if A and B both block C, and C blocks D and E, A and B each have three downstream tickets. C has two but still depends on A and B. The foundation wave is A and B. A run authorized for C alone has no foundation wave.
+
 ## Steps
 
-1. Verify tracker identity. Read the spec and fetch its tickets, notes and native relationships from the configured tracker. Identify joint acceptance checks and the integration tip that must contain each prerequisite. Name the **shared-foundation wave** in the ledger: the tickets that the most other tickets are blocked by.
+1. Verify tracker identity. Read the spec and fetch its tickets, notes and native relationships from the configured tracker. Identify joint acceptance checks and the integration tip that must contain each prerequisite. Apply [foundation selection](#foundation-selection) and record the wave before dispatch.
 
 2. (optional) Use an **exploration subagent** to conduct any exploration required by the tickets - relevant codebase files or external documentation. Ensure the exploration subagent can save files - it should save its markdown notes in a directory outside the repo, accessible by all future subagents, in the form the rules file's "Research notes" section gives. This lets **implementer subagents** focus on implementation rather than exploration. Before the first dispatch, run a short **spike** (a throwaway test in a scratch folder) for every `unverified` framework behaviour the plan relies on, and update the note. Ask which required cases the current code cannot represent or has no place for. Put those and unresolved requirements to the user in one round before affected work starts.
 
@@ -57,7 +67,9 @@ To pause the run, or when the run starts from an earlier session's handoff, read
 
 6. Refresh the tracker frontier after each change. Revisit pending joint checks when partners land. Dispatch independent work within scope while other tickets wait; never infer approval from silence. When nothing can proceed, checkpoint and report what is needed.
 
-7. When the shared-foundation wave merges, run one **cross-ticket review** only if two or more tickets in scope interact. Skip it for a single-ticket invocation. Use `code-review high --max-findings all --base <integration-base-sha> <integration-tip-sha>`. Give every reviewer the participating tickets and restrict every angle to their interactions: conflicting assumptions, duplicate abstractions across tickets, boundary violations, producer/consumer mismatches and missing joint proof. No second cleanup pass on individual tickets. Record why when there is no interaction to review.
+7. **Foundation review** (cross-ticket review): if the wave has fewer than two tickets, record the skip at selection. This includes every single-ticket run. Otherwise, when the last wave member merges, check for interactions once, without waiting for ticket closure. If no two members share a contract, behavior or acceptance requirement, record why the review is unnecessary and skip it.
+
+   For interacting members, record one review in the ledger. Use `code-review high --max-findings all --base <integration-base-sha> <integration-tip-sha>`. Give every reviewer the participating tickets and restrict every angle to their interactions: conflicting assumptions, duplicate abstractions across tickets, boundary violations, producer/consumer mismatches and missing joint proof. No second cleanup pass on individual tickets.
 
 8. At completion, evaluate the single-ticket exception below **before dispatch**. Otherwise run **final review** at `code-review max --max-findings all --base <scope-base-sha> <integration-tip-sha>` against the complete authorized scope and its requirements. For each complete specification, pin the base before its first in-scope change, including work from earlier runs. If the base is uncertain, reconcile it from tracker and ledger evidence first.
 
