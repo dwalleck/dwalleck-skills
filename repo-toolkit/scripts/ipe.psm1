@@ -6971,7 +6971,28 @@ function ReviewBundle
     }
 }
 
+# Keep the optional Parallels runner out of the normal command load path.
+function Invoke-LocalWorkflow
+{
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$Worktree,
+        [Parameter(Mandatory)][ValidatePattern('^[0-9a-f]{40}$')][string]$Revision,
+        [Parameter(Mandatory)][string]$Workflow,
+        [Parameter(Mandatory)][ValidatePattern('^[A-Za-z_][A-Za-z0-9_-]*$')][string]$Job,
+        [Parameter(Mandatory)][string[]]$RequiredSteps,
+        [string[]]$Checks = @(),
+        [Parameter(Mandatory)][string]$Vm,
+        [Parameter(Mandatory)][string]$Share,
+        [Parameter(Mandatory)][string]$Out
+    )
+
+    . (Join-Path $script:ModuleRoot 'LocalWorkflow.ps1')
+    Start-IpeLocalWorkflow @PSBoundParameters
+}
+
 Export-ModuleMember -Function @(
+    'Invoke-LocalWorkflow'
     'Invoke-Git'
     'Search-Worktree'
     'Show-Files'
