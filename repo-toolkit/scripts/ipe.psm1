@@ -2029,12 +2029,18 @@ function Invoke-Format
 
             $arguments = [string[]](@('format', $pass, $config.Solution, '--verify-no-changes', '--no-restore', '--report', $reportDirectory, '--include') + $files)
             $logPath = Join-Path $logDirectory "$Tag-$pass.log"
-            $process = Invoke-IpeProcess -FilePath 'dotnet' -ArgumentList $arguments -WorkingDirectory $root -TimeoutSeconds $config.Timeouts.FormatSeconds -LogPath $logPath
+            # Pin the diagnostic language for the reference-load check below, only in the formatter process.
+            $process = Invoke-IpeProcess -FilePath 'dotnet' -ArgumentList $arguments -WorkingDirectory $root -TimeoutSeconds $config.Timeouts.FormatSeconds -LogPath $logPath -Environment @{ DOTNET_CLI_UI_LANGUAGE = 'en-US' }
             $verdict = 'pass'
             $remaining = @()
             if ($process.TimedOut)
             {
                 $verdict = "FAIL (timed out after $($config.Timeouts.FormatSeconds) s)"
+            }
+            elseif (Select-String -LiteralPath "$logPath.stderr" -SimpleMatch 'Required references did not load' -Quiet -ErrorAction Stop)
+            {
+                # dotnet format can skip projects and still exit zero. Exclusions apply only to actual edits.
+                $verdict = "FAIL (required references did not load; see $logPath.stderr)"
             }
             elseif ($process.ExitCode -ne 0)
             {
