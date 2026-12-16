@@ -18,6 +18,7 @@ One PowerShell toolkit for a repo's build, test, check and git chores. Every com
 paths on, and the repo's values from its config.
 
     pwsh -NoProfile -File .kiro\skills\repo-toolkit\scripts\ipe.ps1 help
+    pwsh -NoProfile -File .kiro\skills\repo-toolkit\scripts\ipe.ps1 help <Command>
     pwsh -NoProfile -File .kiro\skills\repo-toolkit\scripts\ipe.ps1 <Command> -Name value [-Switch] ...
 
 Read [scripts/README.md](scripts/README.md) before the first call: commands, config (base file plus local overlay),

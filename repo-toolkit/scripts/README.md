@@ -23,12 +23,17 @@ in the repo's config file. The module names no repo and no machine.
 ```
 pwsh -NoProfile -File .kiro\skills\repo-toolkit\scripts\ipe.ps1 <Command> -Name value [-Switch] ...
 pwsh -NoProfile -File .kiro\skills\repo-toolkit\scripts\ipe.ps1 help
+pwsh -NoProfile -File .kiro\skills\repo-toolkit\scripts\ipe.ps1 help <Command>
 ```
 
+- `help <Command>` prints that one command's parameters; an unknown name exits 1.
 - Pass every path as an absolute path.
-- A `[string[]]` parameter takes one comma-delimited string, for example `-Only 'a-1,b-2'` or
-  `-Classes 'FooTests,BarTests'`. The entry point splits it. This works around `pwsh -File` passing a comma list as
-  one string.
+- A `[string[]]` parameter takes one comma-delimited string with no space after a comma, unquoted
+  (`-Paths C:\t\a.txt,C:\t\b.txt`) or single-quoted as a whole (`-Classes 'FooTests,BarTests'`). From a PowerShell
+  script, pass one double-quoted string (`-Paths "$a,$b"`) or `($a, $b -join ',')`. The entry point splits it. These
+  forms fail: `a, b` and `@('a','b')` (pwsh hands over two arguments: "unexpected argument"), `'a','b'` (the quotes
+  arrive as literal characters, so the paths do not resolve) and an unquoted `$a,$b` in a script (pwsh passes the
+  literal text `$a,$b`).
 - Each command prints its report lines. The process exit code is the command's `ExitCode`.
 
 | Exit | Meaning |
@@ -95,6 +100,11 @@ Example: a repo's committed config has `UseSubst = $false` for a clone at `C:\sr
     SourcePaths     = @('src', 'tests')            # dirty-tree and remnant checks
     LogDir          = '.ipe-logs'                  # per tree; Commit-Change refuses paths under it
     WorktreeDir     = '.worktrees'
+    WorktreeSeed    = @{ Copy = @('<ignored build input>'); SkipWorktree = @('<tracked file the build rewrites>');   # optional
+                         Install = @{ Command = @('cmd.exe', '/d', '/c', 'npm', 'ci'); WorkingDirectory = 'src\<Web>' } }   # optional install step
+                         # or a list of installs, each with optional Triggers and SkipWhenMissing:
+                         # Install = @(@{ Command = @('cmd.exe', '/d', '/c', 'npm', 'ci'); WorkingDirectory = 'src\<Web>' },
+                         #             @{ Command = @('cmd.exe', '/d', '/c', 'npm', 'ci'); WorkingDirectory = 'tests\<e2e>'; Triggers = @('package.json', 'package-lock.json'); SkipWhenMissing = $true })
     DrivePool       = @('W', 'X', 'Y', 'Z')        # subst letters, tried in order
     MutationSpecDir = '.scratch\{feature}\mutations'
     UseSubst        = $true                        # $false when the repo sits at a short path and builds in place
@@ -117,10 +127,11 @@ Example: a repo's committed config has `UseSubst = $false` for a clone at `C:\sr
     FormatExclusions = @()                         # @{ Path = '<file suffix>'; Code = '<diagnostic id>' }
     Warnings  = @{ Script = 'eng\check-warnings.ps1'; Baseline = 'eng\warnings-baseline.txt' }
     ExtraChecks = @(@{ Name = '<name>'; Script = 'eng\<check>.ps1' })   # optional; TimeoutSeconds defaults to 300
-    Commit    = @{ Types = @('feat', 'fix', 'test', 'chore'); DenyNames = @('HANDOFF.md', 'CODE-REVIEW.md'); DenySegments = @('.vs') }
+    Checkpoint = @{ TagPrefix = '<prefix>/'; Checks = @(@{ Name = '<name>'; Script = 'eng\<check>.ps1'; TimeoutSeconds = 600 }) }   # optional; Invoke-Checkpoint
+    Commit    = @{ Types = @('feat', 'fix', 'test', 'chore'); DenyNames = @('HANDOFF*.md', 'CODE-REVIEW*.md'); DenySegments = @('.vs') }
     Timeouts  = @{ BuildSeconds = 1200; XunitSeconds = 900; TunitSeconds = 900; TunitInner = '10m'; FormatSeconds = 600;
                    GitSeconds = 120; SubstSeconds = 30; SqlStartSeconds = 120; SqlProbeSeconds = 60; CleanupSeconds = 300;
-                   FocusedSeconds = 900; MutationHangSeconds = 300 }
+                   FocusedSeconds = 900; MutationHangSeconds = 300; InstallSeconds = 1800 }   # InstallSeconds optional, default 1800
 }
 ```
 
@@ -152,6 +163,44 @@ Example: a repo's committed config has `UseSubst = $false` for a clone at `C:\sr
   <root>` and passes only when it exits 0.
 - `ExtraChecks` (optional) adds repo checks to Invoke-FullCheck. Each `Script` is called as `-Base <base sha>
   -RepoRoot <root>` from the tree and passes only when it exits 0 within `TimeoutSeconds`.
+- `Checkpoint` (optional) configures Invoke-Checkpoint. `TagPrefix` is a non-empty string; the tag is
+  `<TagPrefix><Name>` and must be a valid git tag name. `Checks` is a non-empty list of checks with the `ExtraChecks`
+  keys (`Name`, `Script`, optional `TimeoutSeconds`, default 300, at least 1; names unique, case-insensitively). Each
+  `Script` is called as `-Base <HEAD sha> -RepoRoot <tree> -Checkpoint <Name>` from the tree and passes only when it
+  exits 0 within its `TimeoutSeconds`. It is not an overlay key.
+- `WorktreeSeed` (optional) sets up untracked build inputs in every tree New-TicketWorktree creates; absent, nothing
+  changes. `Copy` lists repo-relative files or directories that are copied from the main checkout into the same path
+  of the new tree; a file that already exists in the tree (tracked content) is kept, never overwritten, and directory
+  links are not followed. Every `Copy` path must be git-ignored: the toolkit checks the main checkout before it creates
+  the tree and the new tree after the copy, so seeded files never show in `git status` and are never committed.
+  `SkipWorktree` lists tracked files the build rewrites; the toolkit runs `git update-index --skip-worktree` on each, so
+  their local changes are hidden from `git status` and `git diff` (undo with `git update-index --no-skip-worktree
+  <path>`, and do that first if the branch must change the file). Entries must be repo-relative, without `.` or `..`
+  segments. A seeded tree holds ignored files, so remove it with `git worktree remove --force <tree>`. Copies reflect
+  the main checkout at the time of the call: for example a copied `node_modules` matches the main checkout's
+  `package.json`, so a branch that changes `package.json` lacks the new packages until the main checkout reinstalls.
+  `Install` (optional) runs one command, or each command in a list, once in the new tree after `Copy` and
+  `SkipWorktree`, in list order, so it can refresh a seeded build input to match the branch (for example `npm ci` to
+  reinstall `node_modules`). `Install` is one hashtable or a non-empty list of hashtables with these keys. `Command` is a
+  non-empty string array whose first element is the executable and the rest are its arguments (a shell builtin such as
+  `npm` must be launched through `cmd.exe /d /c`, because the command runs without a shell); `WorkingDirectory` is a
+  repo-relative path, without `.` or `..` segments, that must exist in the new tree. `Triggers` (optional, default
+  `@('package.json', 'package-lock.json')`) is a non-empty list of bare file names, without `\` or `/`, that mark the
+  entry's installed packages stale when a merge changes them. `SkipWhenMissing` (optional, default `$false`) lets an
+  entry whose `WorkingDirectory` does not exist in a tree report `install: skipped (<WorkingDirectory> does not exist
+  in this tree)` instead of failing; use it for a directory that only some branches have. The timeout comes from
+  `Timeouts.InstallSeconds` (optional, default 1800 seconds). The report adds an `install: ran '<command>' in
+  <WorkingDirectory> (<seconds>s)` line per entry.
+  Sync-Integration and Merge-Ticket (not `-FastForwardOnly`) rerun each `Install` entry in the tree they merge into
+  when the merge changes one of its `Triggers` under its `WorkingDirectory`, so a merged package change reaches the
+  installed packages before the next build; every other entry reports `install: skipped (the merge changed no
+  <Triggers joined with ' or '> under <WorkingDirectory>)`.
+  Errors: `Ipe.SeedSourceMissing` (a `Copy` path is missing in the main checkout), `Ipe.SeedNotIgnored` (a `Copy` path
+  holds files git does not ignore, in the main checkout or in the new tree after the copy), `Ipe.SeedNotTracked` (a
+  `SkipWorktree` path is not a tracked file at `-Base`), `Ipe.SeedFailed` (a copy failed) and `Ipe.InstallFailed` (the
+  `Install` command exited non-zero, timed out, or its `WorkingDirectory` is missing without `SkipWhenMissing`). The main-checkout checks
+  run before `git worktree add`; a failure after it, including any `Ipe.InstallFailed`, leaves the tree and branch in
+  place and names the `git worktree remove --force` and `git branch -D` commands that remove them.
 - Add `LogDir` (`.ipe-logs/`) to the repo's `.gitignore`: every tree writes its logs and full-check records there.
 
 ## Commands
@@ -187,12 +236,14 @@ Every command also takes `-ConfigPath`.
 
 | Command | Behaviour |
 |---|---|
-| `Commit-Change -Worktree -Id -Paths (-Message \| -MessageFile) [-Base]` | The first line must be `<type>(<Id>): ...`. Refuses denied names, segments and LogDir paths. The staged set must equal `-Paths`. Runs Test-LineEndings and then `git commit -F`. |
-| `Merge-Ticket -Integration -Source -Id (-Feature \| -SpecDir) [-Continue] [-Drive]` | Runs `merge --no-ff --no-commit`. A conflict exits 3, leaves the merge in progress, and resumes with `-Continue`. A tree-equal merge with a passing full-check record skips the checks. Otherwise it runs the full check and the mutations whose files the merge changed. It commits on a pass and runs `merge --abort` on a failure. |
+| `Commit-Change -Worktree -Id -Paths (-Message \| -MessageFile) [-Base]` | The first line must be `<type>(<Id>): ...`. Refuses denied names, segments and LogDir paths. `Commit.DenyNames` entries are case-insensitive file-name wildcard patterns (`*`, `?`, `[...]`), so `CODE-REVIEW*.md` refuses `CODE-REVIEW-fix-delta.md`; an exact name matches only that name. The staged set must equal `-Paths`. Runs Test-LineEndings and then `git commit -F`. |
+| `Merge-Ticket -Integration -Source -Id (-Feature \| -SpecDir) [-Continue] [-Drive]` | Runs `merge --no-ff --no-commit`. A conflict exits 3, leaves the merge in progress, and resumes with `-Continue`. When the merge changes one of an `Install` entry's `Triggers` (default `package.json` and `package-lock.json`) under that entry's `WorkingDirectory`, it reruns that entry in the integration tree before the checks (an install failure aborts the merge); each other entry reports `install: skipped`. A tree-equal merge with a passing full-check record skips the checks. Otherwise it runs the full check and the mutations whose files the merge changed. It commits on a pass and runs `merge --abort` on a failure. |
 | `Merge-Ticket -Integration -Source -Id (-Feature \| -SpecDir) -FastForwardOnly [-Drive]` | Keeps history linear: rebases the source branch onto the integration tip (`git rebase --no-autostash --no-autosquash --no-update-refs <tip sha>` in `-Source`), verifies the rebased HEAD in the source tree, then runs `merge --ff-only <sha>` in `-Integration`. No merge commit, no push. Both trees must be clean worktrees of one repository, `-Integration` on its branch, and no merge or rebase in progress. A rebase conflict runs `git rebase --abort`, checks both branches are back where they were, and exits 3 naming the conflicting files; resolve by rebasing by hand in `-Source`, run the full check, and rerun. A branch with merge commits that would need a rebase is refused (exit 1; a rebase would drop them). Verification follows the full-check record rule below, for the rebased HEAD: a covering record needs only Test-LineEndings; otherwise Invoke-FullCheck (tag `ff-<Id>`) runs, then the mutations whose files the rebase brought in. On a failure the integration branch is untouched, the source branch stays rebased, and the report names the original sha (`RebasedFrom`; `$null` when no rebase ran). A rebase timeout is aborted through the same check (covered by the abort helper's self-test, not by a provoked timeout); a rebase that stops without a conflict is classified `Ipe.GitFailed` (unit-tested only). `-Continue` is rejected. |
+| `Sync-Integration -Worktree -Integration [-Continue]` | Brings the integration branch tip into a ticket branch: runs `merge --no-ff --no-edit <tip sha>` in `-Worktree` (the ticket tree, on its branch, clean, no merge in progress). Both trees must be worktrees of one repository. A tip the branch already contains reports `nothing to merge`. A conflict exits 3 and leaves the merge in progress; resolve each file, stage it, and run `-Continue`, which commits with git's default merge message. After the merge it reruns, in the ticket tree, each `WorktreeSeed.Install` entry whose `Triggers` the merge changed under its `WorkingDirectory`; each other entry reports `install: skipped`. An install failure keeps the merge commit and names the command to rerun. It never builds or pushes; run Invoke-FullCheck afterwards. |
+| `Invoke-Checkpoint -Worktree -Name` | Runs the `Checkpoint` checks on the tree's HEAD and tags that commit when all of them pass. Before any check it refuses a config without a `Checkpoint` section (`Ipe.ConfigInvalid`), a tag name git rejects (`Ipe.BadArguments`), a dirty tree (`Ipe.DirtyTree`, LogDir excluded) and an existing tag `<TagPrefix><Name>` (`Ipe.TagExists`). It then runs every check in order, even after a failure, each with its own timeout, and fails when HEAD moved during the checks. It writes `<LogDir>\checkpoint-<Name>-summary.txt` and the checkpoint record. Only when every check passed does it create the annotated tag `<TagPrefix><Name>` on the tested commit (for example the integration merge commit), with the message `Checkpoint <Name>`, `HEAD: <sha>` and one `<check>: <verdict>` line per check. Any failure exits 1 and creates no tag. It never commits or pushes: the run's own record (for example a checkpoints file) is committed afterwards with Commit-Change, so the tag stays on the commit that was tested. |
 | `Resolve-Ticket -Worktree -TicketFile -Id -CommentFile [-Status] [-NoCommit]` | Sets the status line, ticks the checkboxes, appends the comment under `## Comments`, and commits only that file. |
-| `New-TicketWorktree -RepoRoot -Id -Branch -Base [-Path] [-LedgerPath] [-LedgerKey]` | Runs `git worktree add -b`, maps a drive, and records the ledger row. |
-| `Update-Ledger -LedgerPath -Ticket [-State] [-Worktree] [-SourceHead] [-Workflow -WorkflowRole] [-Note \| -AppendNote]` | Edits one row of the `\| # \| State ...` table and keeps every other byte. Accepts only workflow ids that match `wf_<16 hex>`. |
+| `New-TicketWorktree -RepoRoot -Id -Branch -Base [-Path] [-LedgerPath] [-LedgerKey]` | Runs `git worktree add -b`, seeds the tree from `WorktreeSeed` when configured, maps a drive, and records the ledger row. |
+| `Update-Ledger -LedgerPath -Ticket [-State] [-Worktree] [-SourceHead] [-Workflow -WorkflowRole] [-Session] [-Note \| -AppendNote]` | Edits one row of the `\| # \| State ...` table and keeps every other byte. Accepts only workflow ids that match `wf_<16 hex>`. `-Session` replaces the row's `Sessions` cell with the ticket's current session (Workflows keeps the history); a table without a `Sessions` column is left unchanged and the report says `session not recorded`. |
 | `Export-ReviewFindings -RunDir -Out [-IncludeDropped]` | Writes every kept finding of a code-review run (`verified.json`) to Markdown, with no cap, and adds the failure scenario from `findings.json`. |
 | `ReviewBundle -Worktree -Base -Out [-Tag]` | Writes a reviewer's evidence into `-Out` and never changes the tree: `log.txt` (`git log --format=fuller` of base..HEAD), `diffstat.txt` and a byte-exact `diff.patch` (merge-base..HEAD), `files.md` (each changed file's BOM and line endings before and after, flagged `BOM added`, `BOM removed` or `mixed`), `denied-paths.txt` (changed paths Commit-Change would refuse; `.vs` is always denied), `status.txt` (uncommitted paths, listed, not diffed), `full-check\` (copies of `<LogDir>\*-summary.txt` and `last-full-check.json`) and `index.md` (first line `# Review bundle <Tag>`). Only read-only git runs, with `GIT_OPTIONAL_LOCKS=0`. Exit 0 when the bundle is written (flags and denied paths are findings, not failures), 1 on an error. Runs without a config (LogDir `.ipe-logs`, deny segment `.vs`). Line endings are those of the committed blobs; under `core.autocrlf=true` they are normally LF, so BOM changes are the main finding there. |
 
@@ -261,6 +312,30 @@ A `stale` record needs `staleReason: <why the mutated logic no longer exists>`, 
 `- Verified <yyyy-MM-dd> at <short sha>: <verdict>, <failed> failed of <total> (<project>, filter <filter>); restored.`
 to each record. `<filter>` there is the record's own filter; the project's `Filter`, when set, also applied to the run.
 
+Script record: name `script: <repo-relative .ps1>` instead of `project:` (a record with both, or with neither, is
+invalid). The path must end in `.ps1` and have no `.` or `..` segments, and the file must exist unless the record is
+`stale`. Use it for tests that no `TestProjects` entry runs, such as browser tests behind a wrapper script.
+Invoke-Mutations applies the edits and then runs `pwsh -NoProfile -File <script> -Filter <filter>` from the tree root
+(`-Filter` only when the record has a `filter`), under the hang limit, with output in `<LogDir>\<tag>-<id>-script.log`.
+There is no build step and no final rebuild for it: the script builds whatever it needs. Exit 0 is `survived`, any
+other exit is `red` (detail `exit <n>`), and no exit within the hang limit is `hang-killed`. Failed and total counts
+are 0, and the verdict line names the script in place of the project.
+
+```yaml
+---
+id: 02-m1
+status: active
+script: eng/Run-WebE2E.ps1
+filter: 'payment summary'
+file: src/<Project>/Scripts/<file>.ts
+expectedMatches: 1
+find: |-
+  <original line>
+replace: |-
+  <mutated line>
+---
+```
+
 ## Full-check record
 
 `Invoke-FullCheck` writes `<tree>\<LogDir>\<tag>-record.json` and copies it to `last-full-check.json`:
@@ -279,6 +354,32 @@ to each record. `<filter>` there is the record's own filter; the project's `Filt
 Merge-Ticket accepts the record only when `result` is `pass`, `head` equals the source HEAD (the rebased HEAD under
 `-FastForwardOnly`) and `dirtyPaths` is empty.
 An implementer's handoff points to this record instead of restating the results.
+
+## Checkpoint record
+
+`Invoke-Checkpoint` writes `<tree>\<LogDir>\checkpoint-<Name>-record.json` (UTF-8, no BOM) beside
+`checkpoint-<Name>-summary.txt`:
+
+```json
+{
+  "name": "<Name>",
+  "tag": "<TagPrefix><Name>",
+  "head": "<40-hex sha>",
+  "result": "pass",
+  "checks": [
+    { "name": "<check>", "script": "eng\\<check>.ps1", "verdict": "pass", "exitCode": 0, "timedOut": false, "timeoutSeconds": 600 }
+  ],
+  "tagged": true,
+  "finished": "<ISO 8601 UTC>"
+}
+```
+
+`result` is `fail` and `tagged` is `false` when any check failed, timed out or has no script, or HEAD moved. A
+verdict is `pass`, `FAIL (exit <n>)`, `FAIL (timed out after <n> s)` or `FAIL (script missing: <path>)`, as in the
+full-check summary. When every check passed but `git tag` fails, the run still writes the summary and record, with
+`result` `fail`, `tagged` `false` and the failure name `git tag`, and exits 1. The report ends with `tag: created
+<tag> on <short>`, `tag: not created (failed: <names>)` or `tag: not created (git tag failed: <error>)`, the
+summary and record paths, and `checkpoint: pass` or `checkpoint: FAIL (<names>)`.
 
 ## Self-tests
 

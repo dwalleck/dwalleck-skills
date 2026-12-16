@@ -14,7 +14,17 @@ $FormatEnumerationLimit = -1
 $module = Import-Module (Join-Path $PSScriptRoot 'ipe.psm1') -Force -DisableNameChecking -PassThru
 if (-not $Command -or $Command -in @('help', '-h', '--help', '-?', '/?'))
 {
-    & $module { Get-IpeHelp } | ForEach-Object { Write-Output $_ }
+    $helpName = if ($null -ne $Rest -and @($Rest).Count -gt 0) { [string]@($Rest)[0] } else { $null }
+    try
+    {
+        & $module { param($name) Get-IpeHelp -Name $name } $helpName | ForEach-Object { Write-Output $_ }
+    }
+    catch
+    {
+        [Console]::Error.WriteLine("error: $($_.Exception.Message)")
+        exit 1
+    }
+
     exit 0
 }
 

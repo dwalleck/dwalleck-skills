@@ -30,13 +30,13 @@ worktrees with `New-TicketWorktree` and edits the ledger only with `Update-Ledge
 the `run_workflow` result. It lists every finding of the reviews in steps 5, 7 and 8, with no cap, through
 `Export-ReviewFindings`.
 
-To pause the run, or when the run starts from an earlier session's handoff, read [PAUSE-RESUME.md](PAUSE-RESUME.md).
+To pause the run, when the run starts from an earlier session's handoff, or after an unplanned stop with no handoff, read [PAUSE-RESUME.md](PAUSE-RESUME.md).
 
 ## Steps
 
 1. Read the spec and tickets to understand the task graph. Name the **shared-foundation wave** in the ledger: the tickets that the most other tickets are blocked by.
 
-2. (optional) Use an **exploration subagent** to conduct any exploration required by the tickets - relevant codebase files or external documentation. Ensure the exploration subagent can save files - it should save its markdown notes in a directory outside the repo, accessible by all future subagents, in the form the rules file's "Research notes" section gives. This lets **implementer subagents** focus on implementation rather than exploration. Before ticket 01, run a short **spike** (a throwaway test in a scratch folder) for every `unverified` framework behaviour the plan relies on, and update the note.
+2. (optional) Use an **exploration subagent** to conduct any exploration required by the tickets - relevant codebase files or external documentation. Ensure the exploration subagent can save files - it should save its markdown notes in a directory outside the repo, accessible by all future subagents, in the form the rules file's "Research notes" section gives. This lets **implementer subagents** focus on implementation rather than exploration. Before ticket 01, run a short **spike** (a throwaway test in a scratch folder) for every `unverified` framework behaviour the plan relies on and for every seam a ticket says to test, and update the note. The spike shows the seam can be exercised as the ticket asks; when it cannot, root puts the ticket to the user as a decision before dispatching it.
 
 3. Create the integration branch. First list the uncommitted and untracked files in the main branch's working tree that the integration branch will carry (spec, tickets, docs); ask the user to commit them on the main branch or set them aside, so the closing merge has nothing in its way. If the issue tracker closes work through PRs, or the user asks for one, open a draft PR after the first merge in step 5 (a branch with no commits ahead of main can't open one), marked as closing the spec and tickets.
 
@@ -44,12 +44,13 @@ To pause the run, or when the run starts from an earlier session's handoff, read
    - confirms its worktree is based on the integration branch before starting, and resets onto it if not;
    - calls the Skill tool with `tdd` to build the ticket;
    - keeps a dated **handoff** in its worktree current at every checkpoint (commit, test gate, review verdict, report): branch, HEAD, uncommitted paths, attempts with verdicts, resources held, next step, and a **Friction** list (anything that cost time, failed unexpectedly or broke a rule, one line each; retros read it);
+   - commits on its ticket branch with `Commit-Change` after every green step (the step's tests pass), not once per ticket, and updates its handoff at every commit, so a stopped session loses at most one step;
    - stops only to report: ready to merge, a user decision needed, or a real blocker. A reading of a ticket or of a user decision that differs from its words (narrower, broader, or resting on a premise the code disproves) is a user decision needed: root puts it to the user and never settles it;
-   - merges the integration branch tip into its own branch and passes `Invoke-FullCheck` on it before reporting done.
+   - brings the integration branch tip into its own branch with `Sync-Integration` and passes `Invoke-FullCheck` on it before reporting done.
 
    At dispatch, split a ticket whose acceptance needs native runs on more than one host into **tracks**: a **code track** that owns all code, builds and pins each candidate and runs its own host's natives, and a **host track** per other host that runs natives only on the candidates handed to it; one merger merges the code track once every track reports pass on the same pin.
 
-5. When an implementer reports ready, root launches its **ticket review** (PROMPTS.md "Ticket review"): the code-review workflow recipe `code-review-8` at level medium, findings cap `all`, on `<base>...<ticket branch>`, where `<base>` is the integration tip the branch was cut from or last merged (`git merge-base <integration> <branch>`). Root launches it because step sessions cannot launch workflows. The implementer fixes the findings as the rules file's "Reviews" section says; then a **merger subagent** merges (`Merge-Ticket`, then `Resolve-Ticket`), and blocks on any finding that section leaves open.
+5. When an implementer reports ready, root launches its **ticket review** (PROMPTS.md "Ticket review"): the code-review workflow recipe `code-review-8` at level medium, findings cap `all`, on `<base>...<ticket branch>`, where `<base>` is the integration tip the branch was cut from or last merged (`git merge-base <integration> <branch>`). Root launches it because step sessions cannot launch workflows. Root sends the implementer PROMPTS.md "Review fix", and the implementer fixes the findings as the rules file's "Reviews" section says. When a fix pass changes product code beyond a narrow, directly verified edit, root reviews the fix commit (`<pre-fix HEAD>..<fix HEAD>`) with the same recipe before the merger runs; that review is the ticket's next round. Then a **merger subagent** merges (`Merge-Ticket`, then `Resolve-Ticket`), and blocks on any finding that section leaves open.
 
 6. If this changes the **frontier** of available tickets, kick off more **implementer subagents** to work on the new tickets. This allows for maximum concurrency.
 
@@ -66,12 +67,22 @@ To pause the run, or when the run starts from an earlier session's handoff, read
 Root only.
 
 - On any failure or crash notification, first `inspect_workflow` the run, then relaunch or resume it, before any other action.
+- After any reconnect, `inspect_workflow` every workflow id in the ledger before relaunching anything, so that a workflow Kiro continued by itself and a manual relaunch never work the same ticket at once.
 - Launch a brief that depends on a file another step is writing only after that file exists and its writer has reported it final; put numbers into a brief only from that final file.
 - At every turn, check each ledger row that is `active`: one with no notification for 45 minutes gets `inspect_workflow` and a handoff read, with the result recorded via `Update-Ledger -AppendNote`.
 - At each gate (merge, review verdict, decision), check that the ticket's handoff is dated after the gate, and ask the agent to update a stale one before going on.
 
+## Sign-in expiry
+
+Root only.
+
+- The user runs `pwsh -NoProfile -File .kiro\skills\implement-spec\scripts\Invoke-KiroSignIn.ps1 -RunDir <run dir>` at run start and during a planned pause, never while a step runs. `kiro-cli login` refuses while a sign-in is valid, so the script runs `kiro-cli logout` and then `kiro-cli login`. It writes the sign-in time to `<run dir>\kiro-signin.json` and schedules a toast for sign-in + 5h45m. Root never runs the script, because logout ends root's own session. If `kiro-signin.json` is missing at run start, ask the user to run the script before the first launch.
+- The sign-in lasts 6 hours. Before launching a long step, such as a checkpoint gate or a live-test run, read `noNewLongStepAfter` (sign-in + 5h15m, 45 minutes before the predicted expiry) from `kiro-signin.json`. From that time on, launch no new long step and do a planned pause ([PAUSE-RESUME.md](PAUSE-RESUME.md)).
+- The toast at 5h45m tells the user to run the script. After the user signs in again, resume from the top-level handoff.
+
 ## Relaying decisions
 
 - Send a paused agent only the message that unblocks it; hold FYIs for its next report.
+- Send each message to the agent's current session. Answer a notification at the sessionId that notification carries; otherwise look up the step's current session with `inspect_workflow` before sending, because a ticket gets a new session on every pass. Record it in the ledger with `Update-Ledger -Session`.
 - Send one settled message per decision, in PROMPTS.md's "Decision" form. Before sending, re-read your previous message to that agent and resolve any contradiction first.
 - Number each decision (`<run>-D<n>`), so the agent can recognise a repeated message (rules file "Handoff and messages").

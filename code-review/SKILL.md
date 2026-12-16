@@ -197,9 +197,11 @@ review that target instead. Treat this diff as the review scope.
   is not `main`).
 - **Path**: the default commands above, limited with `-- <path>`.
 - **Scope restriction**: when the extra instructions limit the review to files
-  by glob or type (for example "only Rust files" → `*.rs`), filter the diff
-  with `scripts/filter-diff.py` as `references/workflow-route.md` (W1)
-  describes, and say in the notes how many changed files were kept.
+  by glob or type (for example "only Rust files" → `*.rs`) or exclude files
+  (for example "skip package-lock.json" → `--exclude '*package-lock.json'`),
+  filter the diff with `scripts/filter-diff.py` as
+  `references/workflow-route.md` (W1) describes, and say in the notes how many
+  changed files were kept and which files were excluded.
 
 If the diff is empty, say there is nothing to review and stop.
 

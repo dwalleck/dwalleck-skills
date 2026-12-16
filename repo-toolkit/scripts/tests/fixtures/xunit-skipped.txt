@@ -1,0 +1,6 @@
+Test run for artifacts/Contoso.Integration.Tests.dll (.NETCoreApp,Version=v10.0)
+A total of 1 test files matched the specified pattern.
+[xUnit.net 00:00:01.28]     Contoso.Integration.Tests.ConnectivityTests.Connects_WhenKeyPresent [SKIP]
+  Skipped Contoso.Integration.Tests.ConnectivityTests.Connects_WhenKeyPresent [1 ms]
+
+Skipped! - Failed:     0, Passed:     0, Skipped:     1, Total:     1, Duration: 34 ms - Contoso.Integration.Tests.dll (net10.0)

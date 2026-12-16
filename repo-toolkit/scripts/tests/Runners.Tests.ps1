@@ -655,6 +655,165 @@ function Test-MutationsFailingTestsAreRedAndRestored
     }
 }
 
+function Add-ScriptChecks
+{
+    # Commits eng\check.ps1 (records its -Filter in the ignored eng\filter.txt and exits 1 while src\Calc.cs no
+    # longer adds), eng\pass.ps1 (always exits 0) and eng\hang.ps1 (sleeps 60 s).
+    param([Parameter(Mandatory)][hashtable]$Fixture)
+
+    $check = @'
+param([string]$Filter)
+[System.IO.File]::WriteAllText((Join-Path $PSScriptRoot 'filter.txt'), $Filter)
+$text = [System.IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\src\Calc.cs'))
+if ($text.Contains('a + b'))
+{
+    exit 0
+}
+
+'check: Calc no longer adds'
+exit 1
+'@
+    Write-TestBytes -Path (Join-Path $Fixture.Repo 'eng\check.ps1') -Text $check
+    Write-TestBytes -Path (Join-Path $Fixture.Repo 'eng\pass.ps1') -Text "param([string]`$Filter)`r`nexit 0`r`n"
+    Write-TestBytes -Path (Join-Path $Fixture.Repo 'eng\hang.ps1') -Text "param([string]`$Filter)`r`nStart-Sleep -Seconds 60`r`nexit 0`r`n"
+    Write-TestBytes -Path (Join-Path $Fixture.Repo '.gitignore') -Text "eng/filter.txt`n.ipe-logs/`n"
+    New-TempCommit -Repo $Fixture.Repo -Message 'script checks'
+}
+
+function Get-ScriptRecord
+{
+    param([string]$Id = 'm1', [string]$Script = 'eng/check.ps1')
+
+    return @"
+id: $Id
+status: active
+script: $Script
+filter: 'Calc adds'
+file: src/Calc.cs
+expectedMatches: 1
+find: |-
+  a + b
+replace: |-
+  a - b
+"@
+}
+
+function Test-MutationsScriptRecordIsRedAndRestored
+{
+    Import-IpeForTest
+    Install-RunnerSeams
+    $fixture = $null
+    try
+    {
+        $fixture = New-RunnerTree
+        $state = New-RunnerState -TestAction (Get-RedWhenMutated)
+        Add-ScriptChecks $fixture
+        [void](Write-MutationRecord -Directory $fixture.Records -Name 'm1' -FrontMatter (Get-ScriptRecord))
+        $before = Get-CalcBytes $fixture
+        $result = Invoke-Mutations -Worktree $fixture.Repo -Feature demo -ConfigPath $fixture.Config
+        Assert-Equal 0 $result.ExitCode
+        $only = $result.Results[0]
+        Assert-Equal @('m1', 'eng/check.ps1', 'red', 'red', $true, 0, 0, 'exit 1') @($only.Id, $only.Project, $only.Verdict, $only.Expected, $only.AsExpected, $only.Failed, $only.Total, $only.Detail)
+        Assert-Equal $before (Get-CalcBytes $fixture)
+        Assert-Equal 'Calc adds' ([System.IO.File]::ReadAllText((Join-Path $fixture.Repo 'eng\filter.txt')))
+        Assert-Equal 0 $state.Builds.Count
+        Assert-Equal 0 $state.Tests.Count
+        Assert-Equal (Join-Path $fixture.Repo '.ipe-logs\mutations-m1-script.log') $only.LogPath
+        Assert-True ([System.IO.File]::ReadAllText($only.LogPath).Contains('check: Calc no longer adds')) 'the script output is not in its log'
+        Assert-Contains $result.Report 'tree: clean (src, tests)'
+    }
+    finally
+    {
+        Remove-RunnerTree $fixture
+    }
+}
+
+function Test-MutationsScriptRecordThatExitsZeroSurvives
+{
+    Import-IpeForTest
+    Install-RunnerSeams
+    $fixture = $null
+    try
+    {
+        $fixture = New-RunnerTree
+        [void](New-RunnerState)
+        Add-ScriptChecks $fixture
+        [void](Write-MutationRecord -Directory $fixture.Records -Name 'm1' -FrontMatter (Get-ScriptRecord -Script 'eng/pass.ps1'))
+        $before = Get-CalcBytes $fixture
+        $result = Invoke-Mutations -Worktree $fixture.Repo -Feature demo -NoFinalRebuild -ConfigPath $fixture.Config
+        Assert-Equal 1 $result.ExitCode
+        Assert-Equal @('survived', $false) @($result.Results[0].Verdict, $result.Results[0].AsExpected)
+        Assert-Equal $before (Get-CalcBytes $fixture)
+    }
+    finally
+    {
+        Remove-RunnerTree $fixture
+    }
+}
+
+function Test-MutationsScriptRecordHangIsKilled
+{
+    Import-IpeForTest
+    Install-RunnerSeams
+    $fixture = $null
+    try
+    {
+        $fixture = New-RunnerTree
+        [void](New-RunnerState)
+        Add-ScriptChecks $fixture
+        [void](Write-MutationRecord -Directory $fixture.Records -Name 'm1' -FrontMatter (Get-ScriptRecord -Script 'eng/hang.ps1'))
+        $before = Get-CalcBytes $fixture
+        $watch = [System.Diagnostics.Stopwatch]::StartNew()
+        $result = Invoke-Mutations -Worktree $fixture.Repo -Feature demo -HangSeconds 1 -NoFinalRebuild -ConfigPath $fixture.Config
+        $watch.Stop()
+        Assert-Equal 1 $result.ExitCode
+        Assert-Equal 'hang-killed' $result.Results[0].Verdict
+        Assert-True ($result.Results[0].Detail -like 'no result within 1 s*') "unexpected detail: $($result.Results[0].Detail)"
+        Assert-True ($watch.Elapsed.TotalSeconds -lt 30) "the run took $($watch.Elapsed.TotalSeconds) s"
+        Assert-Equal $before (Get-CalcBytes $fixture)
+    }
+    finally
+    {
+        Remove-RunnerTree $fixture
+    }
+}
+
+function Test-MutationsScriptRecordValidation
+{
+    Import-IpeForTest
+    Install-RunnerSeams
+    $fixture = $null
+    try
+    {
+        $fixture = New-RunnerTree
+        [void](New-RunnerState)
+        Add-ScriptChecks $fixture
+        $edit = "file: src/Calc.cs`nexpectedMatches: 1`nfind: |-`n  a + b`nreplace: |-`n  a - b"
+        $cases = @(
+            @{ Head = "script: eng/check.ps1`nproject: Unit"; Like = "*m1.md: use either 'project' or 'script', not both" }
+            @{ Head = ''; Like = "*m1.md: 'project' must name a configured test project, or 'script' a repo-relative .ps1" }
+            @{ Head = "script: 'C:/eng/check.ps1'"; Like = "*m1.md: 'script' must be a .ps1 path relative to the tree root*" }
+            @{ Head = "script: '../eng/check.ps1'"; Like = "*m1.md: 'script' must be a .ps1 path relative to the tree root*" }
+            @{ Head = 'script: eng/check.txt'; Like = "*m1.md: 'script' must be a .ps1 path relative to the tree root*" }
+            @{ Head = 'script: eng/none.ps1'; Like = '*m1.md: script not found: eng/none.ps1' }
+        )
+        foreach ($case in $cases)
+        {
+            $frontMatter = (@('id: m1', 'status: active', $case.Head, $edit) | Where-Object { $_ }) -join "`n"
+            [void](Write-MutationRecord -Directory $fixture.Records -Name 'm1' -FrontMatter $frontMatter)
+            Assert-Throws { Invoke-Mutations -Worktree $fixture.Repo -Feature demo -ValidateOnly -ConfigPath $fixture.Config } -ErrorId 'Ipe.RecordInvalid' -MessageLike $case.Like | Out-Null
+        }
+
+        [void](Write-MutationRecord -Directory $fixture.Records -Name 'm1' -FrontMatter (Get-ScriptRecord))
+        $valid = Invoke-Mutations -Worktree $fixture.Repo -Feature demo -ValidateOnly -ConfigPath $fixture.Config
+        Assert-Equal 0 $valid.ExitCode
+    }
+    finally
+    {
+        Remove-RunnerTree $fixture
+    }
+}
+
 function Test-MutationsSurvivorFailsTheRunAndAControlPasses
 {
     Import-IpeForTest

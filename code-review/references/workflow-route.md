@@ -51,18 +51,26 @@ for local targets redirect the same `git diff` commands Phase 0 ran). Never
 print the raw diff to the terminal.
 
 **Scope filter.** When the extra instructions limit the review to files by
-glob or type ("only Rust files" → `*.rs`), write the unfiltered diff to
-`diff.full.patch` instead, then run:
+glob or type ("only Rust files" → `*.rs`) or exclude files ("skip
+package-lock.json and *.png" → `--exclude '*package-lock.json' --exclude
+'*.png'`), write the unfiltered diff to `diff.full.patch` instead, then run:
 
 ```sh
-python3 <skill_dir>/scripts/filter-diff.py <run_dir>/diff.full.patch <run_dir>/diff.patch '<glob>' ['<glob>' ...]
+uv run --no-project python <skill_dir>/scripts/filter-diff.py <run_dir>/diff.full.patch <run_dir>/diff.patch [--exclude '<glob>' ...] ['<glob>' ...]
 ```
 
+Bare globs are includes; each `--exclude '<glob>'` adds an exclude. A file is
+kept when there are no includes or it matches one, and it matches no exclude.
+fnmatch `*` also matches `/`, so `'*-snapshots/*'` excludes a whole folder.
+
 It prints `kept K of N files`. Add the note "As you asked, only the <…> files
-were reviewed: K of N changed files." If K is 0, say there is nothing to
-review and stop. If `python3` is missing, keep the full diff as `diff.patch`,
-rely on the free-text instruction alone, and say so in the notes. The free text
-still goes into `instructions.md`.
+were reviewed: K of N changed files." (for exclusions: "As you asked, the <…>
+files were excluded: K of N changed files were reviewed."). If K is 0, say
+there is nothing to review and stop. If `uv` is missing, run the same
+arguments with `python3`, then with `python`. On Windows, exit code 9009 (the
+Microsoft Store stub) counts as missing. If none of them runs, keep the full
+diff as `diff.patch`, rely on the free-text instruction alone, and say so in
+the notes. The free text still goes into `instructions.md`.
 
 **Checkout (`repo_dir`).** The checkout the skill was invoked in, by absolute
 path (`git rev-parse --show-toplevel`). For a PR, if that checkout's `HEAD` is
@@ -87,7 +95,7 @@ anything to make it match.
   "pr": {"number": 193, "repo": "owner/repo", "url": "https://github.com/owner/repo/pull/193", "base": "main", "head": "fix/cyril-tqr8", "head_sha": "<full sha>"},
   "repo_dir": "/abs/path/to/checkout",
   "repo_matches_head": true,
-  "diff": {"path": "<run_dir>/diff.patch", "full_path": "<run_dir>/diff.full.patch", "files_total": 215, "files_kept": 18, "include": ["*.rs"]},
+  "diff": {"path": "<run_dir>/diff.patch", "full_path": "<run_dir>/diff.full.patch", "files_total": 215, "files_kept": 18, "include": ["*.rs"], "exclude": []},
   "notes": ["As you asked, only the Rust files were reviewed: 18 of 215 changed files."],
   "comment_requested": false,
   "created_utc": "20260101T120000Z"
@@ -99,9 +107,11 @@ anything to make it match.
 - `pr` is `null` for non-PR targets; `target_label` is then `current diff`, the
   branch name, or the path.
 - `notes` holds every note Phase 0 and argument parsing produced (unknown
-  level, ignored flags, invalid values, scope restriction, the diff base).
-  Use `[]` when there are none.
-- `diff.full_path` is `null` and `diff.include` is `[]` when no filter ran.
+  level, ignored flags, invalid values, scope restriction including excluded
+  files, the diff base). Use `[]` when there are none.
+- `diff.full_path` is `null` and `diff.include` and `diff.exclude` are `[]`
+  when no filter ran. `diff.exclude` is `[]` when the filter ran without
+  exclusions.
 
 ### W2 — Install the recipes and step agents
 

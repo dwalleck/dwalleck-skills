@@ -9,7 +9,8 @@ line came from a retro of an earlier run.
   needs a different behaviour changes the rules file (with a dated log entry) instead of saying it in the prompt.
 - Give the rules file a version line, bumped on every edit. Agents re-read it before reporting and name the version
   they followed.
-- Every rule names the command, script or check that carries it out. A rule nobody can run is a wish.
+- Every rule names the command, script or check that carries it out. A rule nobody can run is a wish. Name a toolkit
+  command and point to `ipe.ps1 help <Command>` for its parameters instead of restating them.
 
 ## Toolkit
 
@@ -37,7 +38,9 @@ line came from a retro of an earlier run.
 - A test project that skipped tests it needs (database, containers, a service) has not passed. The full check
   (`Invoke-FullCheck`) reports skips per project and fails on any skip the run did not plan for.
 - Give every test command its own timeout, shorter than the tool call's timeout, so a hang fails the run instead of
-  killing the script mid-step. Every toolkit command does this, with the limits from the config's `Timeouts`.
+  killing the script mid-step. Every toolkit command does this, with the limits from the config's `Timeouts`. Call
+  `New-TicketWorktree`, `Invoke-FullCheck`, `Merge-Ticket` and `Sync-Integration` with a tool-call timeout of at least
+  1800000 ms, so the tool call outlives the toolkit's own limits.
 
 ## End-to-end evidence
 
@@ -93,5 +96,8 @@ line came from a retro of an earlier run.
   that HEAD, record "verified by the implementer at <sha>" and skip the full check. Otherwise run it once.
 - A merger reruns only the checked-in mutations whose files the merge changed relative to the source HEAD; on a
   tree-equal merge that is none. Each must still go red, except a record declared `control`, which must survive.
+- An implementer brings the integration tip into its branch with `Sync-Integration`, which reruns the seed `Install`
+  when the merge changes a `package.json` or `package-lock.json`. A conflict exits 3 with the merge in progress:
+  resolve, stage, then run `Sync-Integration -Continue`.
 - Run long jobs (checks, builds, end-to-end runs) in the foreground from a script, with per-command timeouts. Use
   background jobs or a Monitor only where the run's rules file says the harness supports them.

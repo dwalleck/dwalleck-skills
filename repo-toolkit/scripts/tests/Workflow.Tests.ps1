@@ -139,6 +139,49 @@ function Test-CommitChangeCommitsExactlyThePathsWithTheExactMessage
     }
 }
 
+function Test-CommitChangeDenyNamesMatchesWildcardPatterns
+{
+    Import-IpeForTest
+    $repo = New-TempRepo
+    $configDir = New-TempDir
+    $exactDir = New-TempDir
+    try
+    {
+        $config = New-WorkflowConfig -Directory $configDir -ConfigOverrides @{ Commit = "@{ Types = @('feat', 'fix', 'chore'); DenyNames = @('HANDOFF*.md', 'CODE-REVIEW*.md'); DenySegments = @('.vs') }" }
+        $exact = New-WorkflowConfig -Directory $exactDir
+        Write-TestBytes -Path (Join-Path $repo 'src\a.cs') -Text "class A`r`n{`r`n}`r`n"
+        New-TempCommit -Repo $repo -Message 'base'
+        foreach ($name in @('docs\CODE-REVIEW-fix-delta.md', 'docs\code-review.md', 'HANDOFF-2.md', 'docs\CODE-REVIEW.md', 'docs\MY-CODE-REVIEW.md'))
+        {
+            Write-TestBytes -Path (Join-Path $repo $name) -Text "# evidence`r`n"
+        }
+
+        foreach ($case in @(@{ Path = 'docs/CODE-REVIEW-fix-delta.md'; Name = 'CODE-REVIEW-fix-delta.md' }, @{ Path = 'docs/code-review.md'; Name = 'code-review.md' }, @{ Path = 'HANDOFF-2.md'; Name = 'HANDOFF-2.md' }))
+        {
+            Assert-Throws { Commit-Change -Worktree $repo -Id '01' -Paths @($case.Path) -Message 'chore(01): add evidence' -ConfigPath $config } -ErrorId 'Ipe.CommitRefused' -MessageLike "*$($case.Path) is named $($case.Name)*" | Out-Null
+        }
+
+        Assert-Throws { Commit-Change -Worktree $repo -Id '01' -Paths @('docs/CODE-REVIEW.md') -Message 'chore(01): add review' -ConfigPath $exact } -ErrorId 'Ipe.CommitRefused' -MessageLike '*docs/CODE-REVIEW.md is named CODE-REVIEW.md*' | Out-Null
+        Assert-Equal 0 @((Invoke-Git -Worktree $repo -Arguments @('diff', '--cached', '--name-only')).Lines).Count ' (a refusal staged something)'
+        $result = Use-TestEnvironment -Variables (Get-TestGitIdentity) -ScriptBlock {
+            Commit-Change -Worktree $repo -Id '01' -Paths @('docs/MY-CODE-REVIEW.md') -Message 'chore(01): add my review' -ConfigPath $config
+        }
+        Assert-Equal 0 $result.ExitCode
+        Assert-Equal @('docs/MY-CODE-REVIEW.md') (Get-TestCommitFiles $repo)
+        $result = Use-TestEnvironment -Variables (Get-TestGitIdentity) -ScriptBlock {
+            Commit-Change -Worktree $repo -Id '01' -Paths @('docs/CODE-REVIEW-fix-delta.md') -Message 'chore(01): exact name only' -ConfigPath $exact
+        }
+        Assert-Equal 0 $result.ExitCode
+        Assert-Equal @('docs/CODE-REVIEW-fix-delta.md') (Get-TestCommitFiles $repo)
+    }
+    finally
+    {
+        Remove-TempDir $repo
+        Remove-TempDir $configDir
+        Remove-TempDir $exactDir
+    }
+}
+
 function Install-MergeSeams
 {
     & (Get-Module ipe) {
@@ -193,8 +236,10 @@ function New-MergeFixture
 {
     # main holds src/Calc.cs, src/Other.cs and two mutation records; branch ticket/01 (a worktree outside the repo)
     # changes Calc.cs. -IntegrationMoves commits a change to Other.cs on main afterwards; -Conflict commits a
-    # conflicting change to the same Calc.cs line. ConfigOverrides replace top-level config keys (data-file literals).
-    param([switch]$IntegrationMoves, [switch]$Conflict, [hashtable]$ConfigOverrides = @{})
+    # conflicting change to the same Calc.cs line. -WithWeb also commits web/package.json and a .gitignore for the
+    # install marker web/installed.txt; -WebPackageChange (implies -WithWeb) makes the ticket commit rewrite
+    # web/package.json. ConfigOverrides replace top-level config keys (data-file literals).
+    param([switch]$IntegrationMoves, [switch]$Conflict, [switch]$WithWeb, [switch]$WebPackageChange, [hashtable]$ConfigOverrides = @{})
 
     $fixture = @{ Repo = (New-TempRepo); ConfigDir = (New-TempDir); SourceParent = (New-TempDir); Letter = @(Get-FreeTestDriveLetter)[0] }
     $fixture.Source = Join-Path $fixture.SourceParent 'wt'
@@ -204,9 +249,20 @@ function New-MergeFixture
     Write-TestBytes -Path (Join-Path $repo 'src\Other.cs') -Text "class Other`r`n{`r`n    int Twice(int a) => a * 2;`r`n}`r`n"
     Write-WorkflowRecord -Repo $repo -Id 'm-calc' -File 'src/Calc.cs' -Find 'a + b'
     Write-WorkflowRecord -Repo $repo -Id 'm-other' -File 'src/Other.cs' -Find 'a * 2'
+    if ($WithWeb -or $WebPackageChange)
+    {
+        Write-TestBytes -Path (Join-Path $repo 'web\package.json') -Text "{}`n"
+        Write-TestBytes -Path (Join-Path $repo '.gitignore') -Text "web/installed.txt`n"
+    }
+
     New-TempCommit -Repo $repo -Message 'base'
     Invoke-TestGit -Repo $repo -Arguments @('worktree', 'add', '-q', '-b', 'ticket/01', $fixture.Source, 'main') | Out-Null
     Write-TestBytes -Path (Join-Path $fixture.Source 'src\Calc.cs') -Text "class Calc`r`n{`r`n    int Add(int a, int b) => a + b; // checked`r`n    int Sub(int a, int b) => a - b;`r`n}`r`n"
+    if ($WebPackageChange)
+    {
+        Write-TestBytes -Path (Join-Path $fixture.Source 'web\package.json') -Text "{ `"name`": `"web`" }`n"
+    }
+
     New-TempCommit -Repo $fixture.Source -Message 'feat(01): add Sub'
     if ($IntegrationMoves)
     {
@@ -438,6 +494,614 @@ function Test-MergeTicketConflictExitsThreeAndContinueCommits
     {
         Remove-MergeFixture $fixture
     }
+}
+
+function Get-TestInstallSeed
+{
+    # WorktreeSeed literal whose Install writes web/installed.txt (or runs ScriptText) through cmd.exe.
+    param([string]$ScriptText = 'echo ok> installed.txt')
+
+    return "@{ Install = @{ Command = @('cmd.exe', '/d', '/c', '$ScriptText'); WorkingDirectory = 'web' } }"
+}
+
+function Test-MergeTicketRunsInstallWhenTheMergeChangesPackageFiles
+{
+    Import-IpeForTest
+    Install-MergeSeams
+    $fixture = $null
+    try
+    {
+        $fixture = New-MergeFixture -WebPackageChange -ConfigOverrides @{ WorktreeSeed = (Get-TestInstallSeed) }
+        $state = New-MergeState
+        $result = Invoke-TestMerge -Fixture $fixture
+        Assert-Equal 0 $result.ExitCode
+        Assert-True (Test-Path -LiteralPath (Join-Path $fixture.Repo 'web\installed.txt')) 'the install command did not run in the integration tree'
+        Assert-True (@($result.Report | Where-Object { $_ -like "install: ran 'cmd.exe /d /c echo ok> installed.txt' in web (*s)" }).Count -eq 1) 'the install report line is missing or malformed'
+        Assert-Equal @($fixture.PreTip, $fixture.SourceHead) @((Get-TestRevision $fixture.Repo 'HEAD^1'), (Get-TestRevision $fixture.Repo 'HEAD^2'))
+        Assert-Equal @() (Get-TestStatus $fixture.Repo)
+    }
+    finally
+    {
+        Remove-MergeFixture $fixture
+    }
+}
+
+function Test-MergeTicketSkipsInstallWhenPackageFilesAreUnchanged
+{
+    Import-IpeForTest
+    Install-MergeSeams
+    $fixture = $null
+    try
+    {
+        $fixture = New-MergeFixture -WithWeb -ConfigOverrides @{ WorktreeSeed = (Get-TestInstallSeed) }
+        $state = New-MergeState
+        $result = Invoke-TestMerge -Fixture $fixture
+        Assert-Equal 0 $result.ExitCode
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $fixture.Repo 'web\installed.txt'))) 'the install command ran although no package file changed'
+        Assert-Contains $result.Report 'install: skipped (the merge changed no package.json or package-lock.json under web)'
+        Assert-Equal $fixture.SourceHead (Get-TestRevision $fixture.Repo 'HEAD^2')
+    }
+    finally
+    {
+        Remove-MergeFixture $fixture
+    }
+}
+
+function Test-MergeTicketHonoursCustomInstallTriggers
+{
+    Import-IpeForTest
+    Install-MergeSeams
+    $fixture = $null
+    try
+    {
+        # Both entries replace the default triggers, so the ticket's web/package.json change runs neither of them;
+        # only its new web/deps.txt runs the first.
+        $seed = "@{ Install = @(@{ Command = @('cmd.exe', '/d', '/c', 'echo ok> installed.txt'); WorkingDirectory = 'web'; Triggers = @('deps.txt') }, @{ Command = @('cmd.exe', '/d', '/c', 'echo ok> locked.txt'); WorkingDirectory = 'web'; Triggers = @('lock.txt') }) }"
+        $fixture = New-MergeFixture -WebPackageChange -ConfigOverrides @{ WorktreeSeed = $seed }
+        Write-TestBytes -Path (Join-Path $fixture.Source 'web\deps.txt') -Text "deps`n"
+        New-TempCommit -Repo $fixture.Source -Message 'feat(01): add deps'
+        $fixture.SourceHead = Get-TestRevision $fixture.Source
+        $state = New-MergeState
+        $result = Invoke-TestMerge -Fixture $fixture
+        Assert-Equal 0 $result.ExitCode
+        Assert-True (Test-Path -LiteralPath (Join-Path $fixture.Repo 'web\installed.txt')) 'the deps.txt install did not run in the integration tree'
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $fixture.Repo 'web\locked.txt'))) 'the lock.txt install ran although the merge changed no lock.txt'
+        Assert-True (@($result.Report | Where-Object { $_ -like "install: ran 'cmd.exe /d /c echo ok> installed.txt' in web (*s)" }).Count -eq 1) 'the deps.txt install report line is missing or malformed'
+        Assert-Contains $result.Report 'install: skipped (the merge changed no lock.txt under web)'
+        Assert-Equal $fixture.SourceHead (Get-TestRevision $fixture.Repo 'HEAD^2')
+    }
+    finally
+    {
+        Remove-MergeFixture $fixture
+    }
+}
+
+function Test-MergeTicketInstallFailureAbortsTheMerge
+{
+    Import-IpeForTest
+    Install-MergeSeams
+    $fixture = $null
+    try
+    {
+        $fixture = New-MergeFixture -WebPackageChange -ConfigOverrides @{ WorktreeSeed = (Get-TestInstallSeed -ScriptText 'exit 3') }
+        $state = New-MergeState
+        Assert-Throws { Invoke-TestMerge -Fixture $fixture } -ErrorId 'Ipe.InstallFailed' -MessageLike '*exit code 3*merge is aborted*' | Out-Null
+        Assert-Equal $fixture.PreTip (Get-TestRevision $fixture.Repo)
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $fixture.Repo '.git\MERGE_HEAD'))) 'MERGE_HEAD is left after the install failure'
+        Assert-Equal 0 $state.Checks.Count ' (the full check ran after the install failed)'
+        Assert-Equal @() (Get-TestStatus $fixture.Repo)
+    }
+    finally
+    {
+        Remove-MergeFixture $fixture
+    }
+}
+
+function New-SyncFixture
+{
+    # The main tree (branch main) is the integration tree: web/package.json, src/a.txt and a .gitignore for the install
+    # marker. Branch ticket/01 is a worktree outside the repo with one commit. -Move commits on main afterwards:
+    # 'package' rewrites web/package.json, 'other' adds src/other.txt, 'conflict' rewrites src/a.txt, which the ticket
+    # also changes when -Move is 'conflict'. -WorktreeSeed replaces the default install seed (a data-file literal).
+    param([ValidateSet('none', 'package', 'other', 'conflict')][string]$Move = 'none', [string]$InstallScript = 'echo ok> installed.txt', [string]$WorktreeSeed)
+
+    if (-not $WorktreeSeed)
+    {
+        $WorktreeSeed = Get-TestInstallSeed -ScriptText $InstallScript
+    }
+
+    $fixture = @{ Repo = (New-TempRepo); ConfigDir = (New-TempDir); TicketParent = (New-TempDir) }
+    $fixture.Ticket = Join-Path $fixture.TicketParent 'wt'
+    $fixture.Config = New-WorkflowConfig -Directory $fixture.ConfigDir -ConfigOverrides @{ UseSubst = '$false'; WorktreeSeed = $WorktreeSeed }
+    $repo = $fixture.Repo
+    Write-TestBytes -Path (Join-Path $repo 'web\package.json') -Text "{}`n"
+    Write-TestBytes -Path (Join-Path $repo 'src\a.txt') -Text "a`n"
+    Write-TestBytes -Path (Join-Path $repo '.gitignore') -Text "web/installed.txt`n"
+    New-TempCommit -Repo $repo -Message 'base'
+    Invoke-TestGit -Repo $repo -Arguments @('worktree', 'add', '-q', '-b', 'ticket/01', $fixture.Ticket, 'main') | Out-Null
+    if ($Move -eq 'conflict')
+    {
+        Write-TestBytes -Path (Join-Path $fixture.Ticket 'src\a.txt') -Text "a from the ticket`n"
+    }
+    else
+    {
+        Write-TestBytes -Path (Join-Path $fixture.Ticket 'src\ticket.txt') -Text "ticket`n"
+    }
+
+    New-TempCommit -Repo $fixture.Ticket -Message 'feat(01): ticket work'
+    switch ($Move)
+    {
+        'package'
+        {
+            Write-TestBytes -Path (Join-Path $repo 'web\package.json') -Text "{ `"name`": `"web`" }`n"
+            New-TempCommit -Repo $repo -Message 'chore(00): add a package'
+        }
+        'other'
+        {
+            Write-TestBytes -Path (Join-Path $repo 'src\other.txt') -Text "other`n"
+            New-TempCommit -Repo $repo -Message 'feat(00): add other'
+        }
+        'conflict'
+        {
+            Write-TestBytes -Path (Join-Path $repo 'src\a.txt') -Text "a from main`n"
+            New-TempCommit -Repo $repo -Message 'feat(00): change a'
+        }
+    }
+
+    $fixture.TicketHead = Get-TestRevision $fixture.Ticket
+    $fixture.Tip = Get-TestRevision $repo
+    return $fixture
+}
+
+function Remove-SyncFixture
+{
+    param([hashtable]$Fixture)
+
+    if (-not $Fixture)
+    {
+        return
+    }
+
+    Remove-TempDir $Fixture.TicketParent
+    Remove-TempDir $Fixture.Repo
+    Remove-TempDir $Fixture.ConfigDir
+}
+
+function Invoke-TestSync
+{
+    param([Parameter(Mandatory)][hashtable]$Fixture, [switch]$Continue)
+
+    return Use-TestEnvironment -Variables (Get-TestGitIdentity) -ScriptBlock {
+        Sync-Integration -Worktree $Fixture.Ticket -Integration $Fixture.Repo -Continue:$Continue -ConfigPath $Fixture.Config
+    }
+}
+
+function Test-SyncIntegrationMergesTheTipAndRunsInstallOnPackageChange
+{
+    Import-IpeForTest
+    $fixture = $null
+    try
+    {
+        $fixture = New-SyncFixture -Move package
+        $result = Invoke-TestSync -Fixture $fixture
+        Assert-Equal 0 $result.ExitCode
+        Assert-Equal (Get-TestRevision $fixture.Ticket) $result.Commit
+        Assert-Equal @($fixture.TicketHead, $fixture.Tip) @((Get-TestRevision $fixture.Ticket 'HEAD^1'), (Get-TestRevision $fixture.Ticket 'HEAD^2'))
+        Assert-True (Test-Path -LiteralPath (Join-Path $fixture.Ticket 'web\installed.txt')) 'the install command did not run in the ticket tree'
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $fixture.Repo 'web\installed.txt'))) 'the install command ran in the integration tree'
+        Assert-True (@($result.Report | Where-Object { $_ -like "install: ran 'cmd.exe /d /c echo ok> installed.txt' in web (*s)" }).Count -eq 1) 'the install report line is missing or malformed'
+        Assert-Equal @() (Get-TestStatus $fixture.Ticket)
+        Assert-Equal $fixture.Tip (Get-TestRevision $fixture.Repo) ' (the integration branch moved)'
+    }
+    finally
+    {
+        Remove-SyncFixture $fixture
+    }
+}
+
+function Test-SyncIntegrationSkipsInstallWithoutPackageChange
+{
+    Import-IpeForTest
+    $fixture = $null
+    try
+    {
+        $fixture = New-SyncFixture -Move other
+        $result = Invoke-TestSync -Fixture $fixture
+        Assert-Equal 0 $result.ExitCode
+        Assert-Equal $fixture.Tip (Get-TestRevision $fixture.Ticket 'HEAD^2')
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $fixture.Ticket 'web\installed.txt'))) 'the install command ran although no package file changed'
+        Assert-Contains $result.Report 'install: skipped (the merge changed no package.json or package-lock.json under web)'
+        Assert-Equal @() (Get-TestStatus $fixture.Ticket)
+    }
+    finally
+    {
+        Remove-SyncFixture $fixture
+    }
+}
+
+function Test-SyncIntegrationRerunsOnlyTheInstallWhoseTriggersChanged
+{
+    Import-IpeForTest
+    $fixture = $null
+    try
+    {
+        $seed = "@{ Install = @(@{ Command = @('cmd.exe', '/d', '/c', 'echo ok> installed.txt'); WorkingDirectory = 'web' }, @{ Command = @('cmd.exe', '/d', '/c', 'echo ok> installed.txt'); WorkingDirectory = 'e2e' }) }"
+        $fixture = New-SyncFixture -WorktreeSeed $seed
+        Write-TestBytes -Path (Join-Path $fixture.Repo 'e2e\package.json') -Text "{}`n"
+        Write-TestBytes -Path (Join-Path $fixture.Repo '.gitignore') -Text "web/installed.txt`ne2e/installed.txt`n"
+        New-TempCommit -Repo $fixture.Repo -Message 'chore(00): add e2e packages'
+        $result = Invoke-TestSync -Fixture $fixture
+        Assert-Equal 0 $result.ExitCode
+        Assert-Equal (Get-TestRevision $fixture.Repo) (Get-TestRevision $fixture.Ticket 'HEAD^2')
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $fixture.Ticket 'web\installed.txt'))) 'the web install ran although the merge changed no web package file'
+        Assert-True (Test-Path -LiteralPath (Join-Path $fixture.Ticket 'e2e\installed.txt')) 'the e2e install did not run in the ticket tree'
+        Assert-Contains $result.Report 'install: skipped (the merge changed no package.json or package-lock.json under web)'
+        Assert-True (@($result.Report | Where-Object { $_ -like "install: ran 'cmd.exe /d /c echo ok> installed.txt' in e2e (*s)" }).Count -eq 1) 'the e2e install report line is missing or malformed'
+        Assert-Equal @() (Get-TestStatus $fixture.Ticket)
+    }
+    finally
+    {
+        Remove-SyncFixture $fixture
+    }
+}
+
+function Test-SyncIntegrationNothingToMerge
+{
+    Import-IpeForTest
+    $fixture = $null
+    try
+    {
+        $fixture = New-SyncFixture
+        $result = Invoke-TestSync -Fixture $fixture
+        Assert-Equal 0 $result.ExitCode
+        Assert-Equal $fixture.TicketHead (Get-TestRevision $fixture.Ticket)
+        $short = [string](Invoke-TestGit -Repo $fixture.Repo -Arguments @('rev-parse', '--short', $fixture.Tip))
+        Assert-Equal @("nothing to merge: ticket/01 already contains main at $short") @($result.Report)
+        Assert-Throws { Sync-Integration -Worktree $fixture.Ticket -Integration $fixture.Ticket -ConfigPath $fixture.Config } -ErrorId 'Ipe.BadArguments' -MessageLike '*are the same tree*' | Out-Null
+        Assert-Throws { Invoke-TestSync -Fixture $fixture -Continue } -ErrorId 'Ipe.NoMergeInProgress' | Out-Null
+    }
+    finally
+    {
+        Remove-SyncFixture $fixture
+    }
+}
+
+function Test-SyncIntegrationConflictExitsThreeAndContinueCommits
+{
+    Import-IpeForTest
+    $fixture = $null
+    try
+    {
+        $fixture = New-SyncFixture -Move conflict
+        $output = & $script:PwshPath -NoProfile -File $script:IpeEntryPath Sync-Integration -Worktree $fixture.Ticket -Integration $fixture.Repo -ConfigPath $fixture.Config 2>&1
+        Assert-Equal 3 $LASTEXITCODE
+        Assert-Contains (($output | ForEach-Object { "$_" }) -join "`n") 'conflicts in: src/a.txt'
+        $gitDir = [string](Invoke-TestGit -Repo $fixture.Ticket -Arguments @('rev-parse', '--absolute-git-dir'))
+        Assert-True (Test-Path -LiteralPath (Join-Path $gitDir 'MERGE_HEAD')) 'MERGE_HEAD is missing after the conflict'
+        Assert-Equal $fixture.TicketHead (Get-TestRevision $fixture.Ticket)
+        Assert-Throws { Invoke-TestSync -Fixture $fixture -Continue } -ErrorId 'Ipe.MergeConflict' -MessageLike 'still conflicted: src/a.txt*' | Out-Null
+        Write-TestBytes -Path (Join-Path $fixture.Ticket 'src\a.txt') -Text "a from both`n"
+        Invoke-TestGit -Repo $fixture.Ticket -Arguments @('add', 'src/a.txt') | Out-Null
+        $result = Invoke-TestSync -Fixture $fixture -Continue
+        Assert-Equal 0 $result.ExitCode
+        Assert-Equal @($fixture.TicketHead, $fixture.Tip) @((Get-TestRevision $fixture.Ticket 'HEAD^1'), (Get-TestRevision $fixture.Ticket 'HEAD^2'))
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $gitDir 'MERGE_HEAD'))) 'MERGE_HEAD is left after the commit'
+        Assert-Contains $result.Report 'install: skipped (the merge changed no package.json or package-lock.json under web)'
+        Assert-Equal @() (Get-TestStatus $fixture.Ticket)
+    }
+    finally
+    {
+        Remove-SyncFixture $fixture
+    }
+}
+
+function New-CheckpointFixture
+{
+    # A repo whose committed eng\<name>.ps1 check scripts print '<name> output', append
+    # '<name> base=<Base> root=<RepoRoot> checkpoint=<Checkpoint>' to the git-ignored calls.txt, and exit with
+    # ExitCodes[<name>] (default 0). eng\slow.ps1 sleeps 60 s. Checkpoint is the config's Checkpoint literal (none when empty).
+    param([string]$Checkpoint, [string[]]$Scripts = @('a', 'b'), [hashtable]$ExitCodes = @{}, [switch]$Slow, [switch]$Tagger)
+
+    $repo = New-TempRepo
+    $configDir = New-TempDir
+    $overrides = @{ UseSubst = '$false' }
+    if ($Checkpoint)
+    {
+        $overrides.Checkpoint = $Checkpoint
+    }
+
+    $config = New-WorkflowConfig -Directory $configDir -ConfigOverrides $overrides
+    Write-TestBytes -Path (Join-Path $repo '.gitignore') -Text "calls.txt`n.ipe-logs/`n"
+    $check = @'
+param([string]$Base, [string]$RepoRoot, [string]$Checkpoint)
+$name = [System.IO.Path]::GetFileNameWithoutExtension($PSCommandPath)
+"$name output"
+Add-Content -LiteralPath (Join-Path $RepoRoot 'calls.txt') -Value "$name base=$Base root=$RepoRoot checkpoint=$Checkpoint"
+exit ([int](Get-Content -LiteralPath (Join-Path $PSScriptRoot "$name-exit.txt")))
+'@
+    foreach ($name in $Scripts)
+    {
+        $code = if ($ExitCodes.ContainsKey($name)) { $ExitCodes[$name] } else { 0 }
+        Write-TestBytes -Path (Join-Path $repo "eng\$name.ps1") -Text $check
+        Write-TestBytes -Path (Join-Path $repo "eng\$name-exit.txt") -Text "$code"
+    }
+
+    if ($Slow)
+    {
+        Write-TestBytes -Path (Join-Path $repo 'eng\slow.ps1') -Text "param([string]`$Base, [string]`$RepoRoot, [string]`$Checkpoint)`nStart-Sleep -Seconds 60`n"
+    }
+
+    if ($Tagger)
+    {
+        # Creates the lightweight tag hop/<Checkpoint> while the checks run, so the final 'git tag -a' fails.
+        Write-TestBytes -Path (Join-Path $repo 'eng\tagger.ps1') -Text "param([string]`$Base, [string]`$RepoRoot, [string]`$Checkpoint)`n& git -C `$RepoRoot tag `"hop/`$Checkpoint`"`nexit 0`n"
+    }
+
+    New-TempCommit -Repo $repo -Message 'base'
+    return [pscustomobject]@{ Repo = $repo; ConfigDir = $configDir; Config = $config; Head = (Get-TestRevision $repo); Calls = (Join-Path $repo 'calls.txt') }
+}
+
+function Remove-CheckpointFixture
+{
+    param([AllowNull()][object]$Fixture)
+
+    if ($null -eq $Fixture)
+    {
+        return
+    }
+
+    Remove-TempDir $Fixture.Repo
+    Remove-TempDir $Fixture.ConfigDir
+}
+
+function Invoke-TestCheckpoint
+{
+    # Tags need a tagger identity, and tag.gpgSign=false through GIT_CONFIG_* (never git config). The parameter is not
+    # called Name: Use-TestEnvironment's own $name would shadow it inside the block.
+    param([Parameter(Mandatory)][object]$Fixture, [string]$CheckpointName = 'v1')
+
+    $environment = (Get-TestGitIdentity) + @{ GIT_CONFIG_COUNT = '1'; GIT_CONFIG_KEY_0 = 'tag.gpgSign'; GIT_CONFIG_VALUE_0 = 'false'; IPE_CONFIG = $null }
+    return Use-TestEnvironment -Variables $environment -ScriptBlock {
+        Invoke-Checkpoint -Worktree $Fixture.Repo -Name $CheckpointName -ConfigPath $Fixture.Config
+    }
+}
+
+function Get-TestTagNames
+{
+    param([Parameter(Mandatory)][string]$Repo)
+
+    return , [string[]]@(Invoke-TestGit -Repo $Repo -Arguments @('tag', '--list'))
+}
+
+function Read-TestCheckpointRecord
+{
+    param([Parameter(Mandatory)][object]$Result)
+
+    return ([System.IO.File]::ReadAllText($Result.RecordPath) | ConvertFrom-Json)
+}
+
+function Test-CheckpointTagsHeadWhenEveryCheckPasses
+{
+    Import-IpeForTest
+    $fixture = $null
+    try
+    {
+        $fixture = New-CheckpointFixture -Checkpoint "@{ TagPrefix = 'hop/'; Checks = @(@{ Name = 'a'; Script = 'eng\a.ps1' }, @{ Name = 'b'; Script = 'eng\b.ps1'; TimeoutSeconds = 60 }) }"
+        $head = $fixture.Head
+        $short = Get-TestShortSha -Repo $fixture.Repo -Revision $head
+        $tempBefore = @(Get-ChildItem -LiteralPath ([System.IO.Path]::GetTempPath()) -Filter 'ipe-tag-*.txt' -File -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })
+        $result = Invoke-TestCheckpoint $fixture
+        Assert-Equal 0 $result.ExitCode
+        Assert-Equal $true $result.Tagged
+        Assert-Equal 'hop/v1' $result.Tag
+        Assert-Equal $head $result.Head
+        Assert-Equal 'tag' ([string](Invoke-TestGit -Repo $fixture.Repo -Arguments @('cat-file', '-t', 'hop/v1')))
+        Assert-Equal $head ([string](Invoke-TestGit -Repo $fixture.Repo -Arguments @('rev-parse', 'hop/v1^{commit}')))
+        $raw = (Invoke-Git -Worktree $fixture.Repo -Arguments @('cat-file', 'tag', 'hop/v1')).StdOut
+        $message = $raw.Substring($raw.IndexOf("`n`n", [System.StringComparison]::Ordinal) + 2)
+        Assert-Equal "Checkpoint v1`n`nHEAD: $head`na: pass`nb: pass`n" $message
+        $root = $fixture.Repo.TrimEnd('\')
+        Assert-Equal @("a base=$head root=$root checkpoint=v1", "b base=$head root=$root checkpoint=v1") @(Get-Content -LiteralPath $fixture.Calls)
+        $record = Read-TestCheckpointRecord $result
+        Assert-Equal 'v1' $record.name
+        Assert-Equal 'hop/v1' $record.tag
+        Assert-Equal $head $record.head
+        Assert-Equal 'pass' $record.result
+        Assert-Equal $true $record.tagged
+        Assert-Equal @('a', 'b') @($record.checks | ForEach-Object { $_.name })
+        Assert-Equal @('eng\a.ps1', 'eng\b.ps1') @($record.checks | ForEach-Object { $_.script })
+        Assert-Equal @('pass', 'pass') @($record.checks | ForEach-Object { $_.verdict })
+        Assert-Equal @(0, 0) @($record.checks | ForEach-Object { $_.exitCode })
+        Assert-Equal @($false, $false) @($record.checks | ForEach-Object { $_.timedOut })
+        Assert-Equal @(300, 60) @($record.checks | ForEach-Object { $_.timeoutSeconds })
+        Assert-Equal "checkpoint v1 at $short (hop/v1)" $result.Report[0]
+        Assert-Contains $result.Report 'check a: pass'
+        Assert-Contains $result.Report '  a output'
+        Assert-Contains $result.Report "tag: created hop/v1 on $short"
+        Assert-Contains $result.Report "summary: $($result.SummaryPath)"
+        Assert-Contains $result.Report "record: $($result.RecordPath)"
+        Assert-Equal 'checkpoint: pass' $result.Report[-1]
+        $summary = [System.IO.File]::ReadAllLines($result.SummaryPath)
+        Assert-Contains $summary 'check b: pass'
+        Assert-Equal 'checkpoint: pass' $summary[-1]
+        $tempAfter = @(Get-ChildItem -LiteralPath ([System.IO.Path]::GetTempPath()) -Filter 'ipe-tag-*.txt' -File -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })
+        Assert-Equal $tempBefore $tempAfter ' (a temporary tag message file was left behind)'
+        Assert-Equal $head (Get-TestRevision $fixture.Repo)
+    }
+    finally
+    {
+        Remove-CheckpointFixture $fixture
+    }
+}
+
+function Test-CheckpointFailingCheckLeavesNoTagAndRunsTheRest
+{
+    Import-IpeForTest
+    $fixture = $null
+    try
+    {
+        $fixture = New-CheckpointFixture -Checkpoint "@{ TagPrefix = 'hop/'; Checks = @(@{ Name = 'a'; Script = 'eng\a.ps1' }, @{ Name = 'b'; Script = 'eng\b.ps1' }) }" -ExitCodes @{ a = 1 }
+        $result = Invoke-TestCheckpoint $fixture
+        Assert-Equal 1 $result.ExitCode
+        Assert-Equal $false $result.Tagged
+        Assert-Equal @() (Get-TestTagNames $fixture.Repo)
+        Assert-Equal @('a', 'b') @(Get-Content -LiteralPath $fixture.Calls | ForEach-Object { ($_ -split ' ')[0] })
+        $record = Read-TestCheckpointRecord $result
+        Assert-Equal 'fail' $record.result
+        Assert-Equal $false $record.tagged
+        Assert-Equal @('FAIL (exit 1)', 'pass') @($record.checks | ForEach-Object { $_.verdict })
+        Assert-Equal @(1, 0) @($record.checks | ForEach-Object { $_.exitCode })
+        Assert-Contains $result.Report 'check a: FAIL (exit 1)'
+        Assert-Contains $result.Report 'tag: not created (failed: a)'
+        Assert-Equal 'checkpoint: FAIL (a)' $result.Report[-1]
+    }
+    finally
+    {
+        Remove-CheckpointFixture $fixture
+    }
+}
+
+function Test-CheckpointTagFailureAfterPassingChecksIsRecorded
+{
+    Import-IpeForTest
+    $fixture = $null
+    try
+    {
+        $fixture = New-CheckpointFixture -Checkpoint "@{ TagPrefix = 'hop/'; Checks = @(@{ Name = 'a'; Script = 'eng\a.ps1' }, @{ Name = 'tagger'; Script = 'eng\tagger.ps1' }) }" -Scripts @('a') -Tagger
+        $result = Invoke-TestCheckpoint $fixture
+        Assert-Equal 1 $result.ExitCode
+        Assert-Equal $false $result.Tagged
+        Assert-Equal 'commit' ([string](Invoke-TestGit -Repo $fixture.Repo -Arguments @('cat-file', '-t', 'hop/v1')))
+        $record = Read-TestCheckpointRecord $result
+        Assert-Equal 'fail' $record.result
+        Assert-Equal $false $record.tagged
+        Assert-Equal @('pass', 'pass') @($record.checks | ForEach-Object { $_.verdict })
+        Assert-True (@($result.Report | Where-Object { $_ -like 'tag: not created (git tag failed: *' }).Count -eq 1) "the report does not record the git tag failure: $($result.Report -join ' | ')"
+        Assert-Equal 'checkpoint: FAIL (git tag)' $result.Report[-1]
+        $summary = [System.IO.File]::ReadAllLines($result.SummaryPath)
+        Assert-Contains $summary 'check tagger: pass'
+        Assert-Equal 'checkpoint: FAIL (git tag)' $summary[-1]
+    }
+    finally
+    {
+        Remove-CheckpointFixture $fixture
+    }
+}
+
+function Test-CheckpointTimedOutCheckLeavesNoTag
+{
+    Import-IpeForTest
+    $fixture = $null
+    try
+    {
+        $fixture = New-CheckpointFixture -Checkpoint "@{ TagPrefix = 'hop/'; Checks = @(@{ Name = 'slow'; Script = 'eng\slow.ps1'; TimeoutSeconds = 1 }, @{ Name = 'a'; Script = 'eng\a.ps1' }) }" -Scripts @('a') -Slow
+        $watch = [System.Diagnostics.Stopwatch]::StartNew()
+        $result = Invoke-TestCheckpoint $fixture
+        $watch.Stop()
+        Assert-Equal 1 $result.ExitCode
+        Assert-Equal @() (Get-TestTagNames $fixture.Repo)
+        $record = Read-TestCheckpointRecord $result
+        Assert-Equal 'fail' $record.result
+        Assert-Equal $true $record.checks[0].timedOut
+        Assert-Equal 'FAIL (timed out after 1 s)' $record.checks[0].verdict
+        Assert-Equal 'pass' $record.checks[1].verdict
+        Assert-Equal 1 @(Get-Content -LiteralPath $fixture.Calls).Count
+        Assert-Equal 'checkpoint: FAIL (slow)' $result.Report[-1]
+        Assert-True ($watch.Elapsed.TotalSeconds -lt 30) "the checkpoint took $($watch.Elapsed.TotalSeconds) s, so the 60 s script was not killed at its 1 s timeout"
+    }
+    finally
+    {
+        Remove-CheckpointFixture $fixture
+    }
+}
+
+function Test-CheckpointMissingScriptFails
+{
+    Import-IpeForTest
+    $fixture = $null
+    try
+    {
+        $fixture = New-CheckpointFixture -Checkpoint "@{ TagPrefix = 'hop/'; Checks = @(@{ Name = 'gone'; Script = 'eng\missing.ps1' }, @{ Name = 'a'; Script = 'eng\a.ps1' }) }" -Scripts @('a')
+        $result = Invoke-TestCheckpoint $fixture
+        Assert-Equal 1 $result.ExitCode
+        Assert-Equal @() (Get-TestTagNames $fixture.Repo)
+        $record = Read-TestCheckpointRecord $result
+        Assert-Equal 'fail' $record.result
+        Assert-Equal "FAIL (script missing: $(Join-Path $fixture.Repo 'eng\missing.ps1'))" $record.checks[0].verdict
+        Assert-Equal 'pass' $record.checks[1].verdict
+        Assert-Equal 'checkpoint: FAIL (gone)' $result.Report[-1]
+    }
+    finally
+    {
+        Remove-CheckpointFixture $fixture
+    }
+}
+
+function Test-CheckpointRefusesADirtyTree
+{
+    Import-IpeForTest
+    $fixture = $null
+    try
+    {
+        $fixture = New-CheckpointFixture -Checkpoint "@{ TagPrefix = 'hop/'; Checks = @(@{ Name = 'a'; Script = 'eng\a.ps1' }) }" -Scripts @('a')
+        Write-TestBytes -Path (Join-Path $fixture.Repo 'src\new.txt') -Text "new`n"
+        Assert-Throws { Invoke-TestCheckpoint $fixture } -ErrorId 'Ipe.DirtyTree' -MessageLike '*1 changed path(s): src/new.txt*' | Out-Null
+        Assert-True (-not (Test-Path -LiteralPath $fixture.Calls)) 'a check ran in a dirty tree'
+        Assert-Equal @() (Get-TestTagNames $fixture.Repo)
+    }
+    finally
+    {
+        Remove-CheckpointFixture $fixture
+    }
+}
+
+function Test-CheckpointRefusesAnExistingTag
+{
+    Import-IpeForTest
+    $fixture = $null
+    try
+    {
+        $fixture = New-CheckpointFixture -Checkpoint "@{ TagPrefix = 'hop/'; Checks = @(@{ Name = 'a'; Script = 'eng\a.ps1' }) }" -Scripts @('a')
+        Invoke-TestGit -Repo $fixture.Repo -Arguments @('tag', 'hop/v1') | Out-Null
+        Assert-Throws { Invoke-TestCheckpoint $fixture } -ErrorId 'Ipe.TagExists' -MessageLike '*tag hop/v1 already exists*' | Out-Null
+        Assert-True (-not (Test-Path -LiteralPath $fixture.Calls)) 'a check ran although the tag exists'
+        Assert-Equal @('hop/v1') (Get-TestTagNames $fixture.Repo)
+    }
+    finally
+    {
+        Remove-CheckpointFixture $fixture
+    }
+}
+
+function Test-CheckpointWithoutConfigSectionFails
+{
+    Import-IpeForTest
+    $fixture = $null
+    try
+    {
+        $fixture = New-CheckpointFixture -Scripts @('a')
+        Assert-Throws { Invoke-TestCheckpoint $fixture } -ErrorId 'Ipe.ConfigInvalid' -MessageLike "config *$([System.IO.Path]::GetFileName($fixture.Config)) has no Checkpoint section" | Out-Null
+        Assert-True (-not (Test-Path -LiteralPath $fixture.Calls)) 'a check ran without a Checkpoint section'
+        Assert-Equal @() (Get-TestTagNames $fixture.Repo)
+    }
+    finally
+    {
+        Remove-CheckpointFixture $fixture
+    }
+}
+
+function Test-HelpListsInvokeCheckpoint
+{
+    Import-IpeForTest
+    $help = @(& $script:PwshPath -NoProfile -File $script:IpeEntryPath help Invoke-Checkpoint)
+    Assert-Equal 0 $LASTEXITCODE
+    $nonBlank = @($help | Where-Object { $_.Trim() })
+    Assert-True ($nonBlank.Count -ge 1) 'help Invoke-Checkpoint printed nothing'
+    Assert-True (@($nonBlank | Where-Object { $_ -notlike 'Invoke-Checkpoint *' }).Count -eq 0) "help Invoke-Checkpoint printed other lines: $($nonBlank -join ' | ')"
+    Assert-True (@($nonBlank | Where-Object { $_ -like '*-Worktree*<string>*-Name*<string>*' }).Count -ge 1) 'help Invoke-Checkpoint does not show -Worktree and -Name'
+    $all = @(& $script:PwshPath -NoProfile -File $script:IpeEntryPath help)
+    Assert-Equal 0 $LASTEXITCODE
+    Assert-True (@($all | Where-Object { $_ -like 'Invoke-Checkpoint *' }).Count -eq 1) 'help does not list Invoke-Checkpoint'
 }
 
 function Get-TestFastForwardEnvironment
@@ -805,6 +1469,7 @@ function Test-NewTicketWorktreeCreatesBranchWorktreeDriveAndLedgerRow
         Assert-True (Test-Path -LiteralPath "${letter}:\base.txt") 'the drive does not show the worktree'
         $row = @([System.IO.File]::ReadAllLines($ledger) | Where-Object { $_.StartsWith('| 03 |') })
         Assert-Equal @("| 03 | active | 03 / demo/03-third | $short |  | drive ${letter}: |") $row
+        Assert-Equal 0 @($result.Report | Where-Object { $_.StartsWith('seed') }).Count ' (no WorktreeSeed, no seed lines)'
         Assert-Throws { New-TicketWorktree -RepoRoot $repo -Id '04' -Branch 'demo/03-third' -Base 'main' -ConfigPath $config } -ErrorId 'Ipe.BranchExists' | Out-Null
         Assert-Throws { New-TicketWorktree -RepoRoot $repo -Id '03' -Branch 'demo/03-other' -Base 'main' -ConfigPath $config } -ErrorId 'Ipe.PathExists' | Out-Null
         Assert-Equal 1 @(Invoke-TestGit -Repo $repo -Arguments @('branch', '--list', 'demo/*')).Count ' (a refused call created a branch)'
@@ -815,6 +1480,251 @@ function Test-NewTicketWorktreeCreatesBranchWorktreeDriveAndLedgerRow
         if (Test-Path -LiteralPath $worktree)
         {
             Invoke-TestGit -Repo $repo -Arguments @('worktree', 'remove', '--force', $worktree) | Out-Null
+        }
+
+        Remove-TempDir $repo
+        Remove-TempDir $configDir
+    }
+}
+
+function Test-NewTicketWorktreeSeedsCopiesAndSkipWorktree
+{
+    Import-IpeForTest
+    $repo = New-TempRepo
+    $configDir = New-TempDir
+    $worktree = Join-Path $repo '.worktrees\05'
+    try
+    {
+        $config = New-WorkflowConfig -Directory $configDir -ConfigOverrides @{ UseSubst = '$false'; WorktreeSeed = "@{ Copy = @('deps', 'vendor'); SkipWorktree = @('app.config') }" }
+        Write-TestBytes -Path (Join-Path $repo '.gitignore') -Text "deps/`nvendor/*`n!vendor/keep.txt`n"
+        Write-TestBytes -Path (Join-Path $repo 'app.config') -Text 'committed'
+        Write-TestBytes -Path (Join-Path $repo 'vendor\keep.txt') -Text 'committed'
+        New-TempCommit -Repo $repo -Message 'base'
+        Write-TestBytes -Path (Join-Path $repo 'deps\a\b.txt') -Text 'deep'
+        Write-TestBytes -Path (Join-Path $repo 'deps\c.txt') -Text 'top'
+        Write-TestBytes -Path (Join-Path $repo 'vendor\pkg\lib.dll') -Text 'library'
+        Write-TestBytes -Path (Join-Path $repo 'vendor\keep.txt') -Text 'main edit'
+        $result = New-TicketWorktree -RepoRoot $repo -Id '05' -Branch 'demo/05-seed' -Base 'main' -ConfigPath $config
+        Assert-Equal 0 $result.ExitCode
+        Assert-Equal 'deep' ([System.IO.File]::ReadAllText((Join-Path $worktree 'deps\a\b.txt')))
+        Assert-Equal 'top' ([System.IO.File]::ReadAllText((Join-Path $worktree 'deps\c.txt')))
+        Assert-Equal 'library' ([System.IO.File]::ReadAllText((Join-Path $worktree 'vendor\pkg\lib.dll')))
+        Assert-Equal 'committed' ([System.IO.File]::ReadAllText((Join-Path $worktree 'vendor\keep.txt'))) ' (a tracked file was overwritten)'
+        Assert-True ([string](Invoke-TestGit -Repo $worktree -Arguments @('ls-files', '-v', 'app.config'))).StartsWith('S ') 'app.config is not skip-worktree'
+        Write-TestBytes -Path (Join-Path $worktree 'app.config') -Text 'rewritten by the build'
+        Assert-Equal 0 @(Invoke-TestGit -Repo $worktree -Arguments @('status', '--porcelain', '--untracked-files=all')).Count ' (seeding left changes in git status)'
+        Assert-Contains $result.Report 'seed: deps: copied 2 file(s), kept 0 already in the tree'
+        Assert-Contains $result.Report 'seed: vendor: copied 1 file(s), kept 1 already in the tree'
+        Assert-Contains $result.Report 'seed: skip-worktree app.config'
+        Assert-Contains $result.Report "seed: remove this tree with 'git worktree remove --force $($result.Path)'"
+    }
+    finally
+    {
+        if (Test-Path -LiteralPath $worktree)
+        {
+            Invoke-TestGit -Repo $repo -Arguments @('worktree', 'remove', '--force', $worktree) | Out-Null
+        }
+
+        Remove-TempDir $repo
+        Remove-TempDir $configDir
+    }
+}
+
+function Test-NewTicketWorktreeRunsInstallAfterSeeding
+{
+    Import-IpeForTest
+    $repo = New-TempRepo
+    $configDir = New-TempDir
+    $worktree = Join-Path $repo '.worktrees\05i'
+    try
+    {
+        $config = New-WorkflowConfig -Directory $configDir -ConfigOverrides @{ UseSubst = '$false'; WorktreeSeed = "@{ Copy = @('deps'); Install = @{ Command = @('cmd.exe', '/d', '/c', 'echo ok> installed.txt'); WorkingDirectory = 'web' } }" }
+        Write-TestBytes -Path (Join-Path $repo '.gitignore') -Text "deps/`nweb/installed.txt`n"
+        Write-TestBytes -Path (Join-Path $repo 'web\placeholder.txt') -Text 'committed'
+        New-TempCommit -Repo $repo -Message 'base'
+        Write-TestBytes -Path (Join-Path $repo 'deps\a.txt') -Text 'dep'
+        $result = New-TicketWorktree -RepoRoot $repo -Id '05i' -Branch 'demo/05i-install' -Base 'main' -ConfigPath $config
+        Assert-Equal 0 $result.ExitCode
+        Assert-True (Test-Path -LiteralPath (Join-Path $worktree 'web\installed.txt')) 'the install command did not create its marker file'
+        $seedIndex = [array]::FindIndex([string[]]$result.Report, [Predicate[string]] { param($line) $line -like 'seed: *' })
+        $installIndex = [array]::FindIndex([string[]]$result.Report, [Predicate[string]] { param($line) $line -like 'install: ran *' })
+        Assert-True ($installIndex -gt $seedIndex) 'the install report line does not follow the seed report lines'
+        Assert-True (@($result.Report | Where-Object { $_ -like "install: ran 'cmd.exe /d /c echo ok> installed.txt' in web (*s)" }).Count -eq 1) 'the install report line is missing or malformed'
+    }
+    finally
+    {
+        if (Test-Path -LiteralPath $worktree)
+        {
+            Invoke-TestGit -Repo $repo -Arguments @('worktree', 'remove', '--force', $worktree) | Out-Null
+        }
+
+        Remove-TempDir $repo
+        Remove-TempDir $configDir
+    }
+}
+
+function Test-NewTicketWorktreeFailsWhenInstallFails
+{
+    Import-IpeForTest
+    $repo = New-TempRepo
+    $configDir = New-TempDir
+    $worktree = Join-Path $repo '.worktrees\05f'
+    try
+    {
+        $config = New-WorkflowConfig -Directory $configDir -ConfigOverrides @{ UseSubst = '$false'; WorktreeSeed = "@{ Install = @{ Command = @('cmd.exe', '/d', '/c', 'exit 3'); WorkingDirectory = 'web' } }" }
+        Write-TestBytes -Path (Join-Path $repo 'web\placeholder.txt') -Text 'committed'
+        New-TempCommit -Repo $repo -Message 'base'
+        Assert-Throws { New-TicketWorktree -RepoRoot $repo -Id '05f' -Branch 'demo/05f-install' -Base 'main' -ConfigPath $config } -ErrorId 'Ipe.InstallFailed' -MessageLike '*exit code 3*git worktree remove --force*git branch -D*' | Out-Null
+        Assert-True (Test-Path -LiteralPath $worktree) 'the tree named in the error does not exist'
+    }
+    finally
+    {
+        if (Test-Path -LiteralPath $worktree)
+        {
+            Invoke-TestGit -Repo $repo -Arguments @('worktree', 'remove', '--force', $worktree) | Out-Null
+        }
+
+        if (@(Invoke-TestGit -Repo $repo -Arguments @('branch', '--list', 'demo/05f-install')).Count -gt 0)
+        {
+            Invoke-TestGit -Repo $repo -Arguments @('branch', '-D', 'demo/05f-install') | Out-Null
+        }
+
+        Remove-TempDir $repo
+        Remove-TempDir $configDir
+    }
+}
+
+function Test-NewTicketWorktreeRunsEveryInstallInOrder
+{
+    Import-IpeForTest
+    $repo = New-TempRepo
+    $configDir = New-TempDir
+    $worktree = Join-Path $repo '.worktrees\05l'
+    try
+    {
+        $seed = "@{ Install = @(@{ Command = @('cmd.exe', '/d', '/c', 'echo ok> first.txt'); WorkingDirectory = 'web' }, @{ Command = @('cmd.exe', '/d', '/c', 'echo ok> second.txt'); WorkingDirectory = 'e2e' }) }"
+        $config = New-WorkflowConfig -Directory $configDir -ConfigOverrides @{ UseSubst = '$false'; WorktreeSeed = $seed }
+        Write-TestBytes -Path (Join-Path $repo '.gitignore') -Text "web/first.txt`ne2e/second.txt`n"
+        Write-TestBytes -Path (Join-Path $repo 'web\placeholder.txt') -Text 'committed'
+        Write-TestBytes -Path (Join-Path $repo 'e2e\placeholder.txt') -Text 'committed'
+        New-TempCommit -Repo $repo -Message 'base'
+        $result = New-TicketWorktree -RepoRoot $repo -Id '05l' -Branch 'demo/05l-installs' -Base 'main' -ConfigPath $config
+        Assert-Equal 0 $result.ExitCode
+        Assert-True (Test-Path -LiteralPath (Join-Path $worktree 'web\first.txt')) 'the first install did not create its marker file'
+        Assert-True (Test-Path -LiteralPath (Join-Path $worktree 'e2e\second.txt')) 'the second install did not create its marker file'
+        $firstIndex = [array]::FindIndex([string[]]$result.Report, [Predicate[string]] { param($line) $line -like "install: ran 'cmd.exe /d /c echo ok> first.txt' in web (*s)" })
+        $secondIndex = [array]::FindIndex([string[]]$result.Report, [Predicate[string]] { param($line) $line -like "install: ran 'cmd.exe /d /c echo ok> second.txt' in e2e (*s)" })
+        Assert-True ($firstIndex -ge 0) 'the first install report line is missing or malformed'
+        Assert-True ($secondIndex -gt $firstIndex) 'the second install report line does not follow the first'
+    }
+    finally
+    {
+        if (Test-Path -LiteralPath $worktree)
+        {
+            Invoke-TestGit -Repo $repo -Arguments @('worktree', 'remove', '--force', $worktree) | Out-Null
+        }
+
+        Remove-TempDir $repo
+        Remove-TempDir $configDir
+    }
+}
+
+function Test-NewTicketWorktreeSkipsAMissingInstallDirectoryWhenAllowed
+{
+    Import-IpeForTest
+    $repo = New-TempRepo
+    $configDir = New-TempDir
+    $worktree = Join-Path $repo '.worktrees\05m'
+    try
+    {
+        $seed = "@{ Install = @(@{ Command = @('cmd.exe', '/d', '/c', 'exit 3'); WorkingDirectory = 'tests\e2e'; SkipWhenMissing = `$true }, @{ Command = @('cmd.exe', '/d', '/c', 'echo ok> installed.txt'); WorkingDirectory = 'web' }) }"
+        $config = New-WorkflowConfig -Directory $configDir -ConfigOverrides @{ UseSubst = '$false'; WorktreeSeed = $seed }
+        Write-TestBytes -Path (Join-Path $repo '.gitignore') -Text "web/installed.txt`n"
+        Write-TestBytes -Path (Join-Path $repo 'web\placeholder.txt') -Text 'committed'
+        New-TempCommit -Repo $repo -Message 'base'
+        $result = New-TicketWorktree -RepoRoot $repo -Id '05m' -Branch 'demo/05m-skip' -Base 'main' -ConfigPath $config
+        Assert-Equal 0 $result.ExitCode
+        Assert-Contains $result.Report 'install: skipped (tests\e2e does not exist in this tree)'
+        Assert-True (Test-Path -LiteralPath (Join-Path $worktree 'web\installed.txt')) 'the install after the skipped one did not run'
+    }
+    finally
+    {
+        if (Test-Path -LiteralPath $worktree)
+        {
+            Invoke-TestGit -Repo $repo -Arguments @('worktree', 'remove', '--force', $worktree) | Out-Null
+        }
+
+        Remove-TempDir $repo
+        Remove-TempDir $configDir
+    }
+}
+
+function Test-NewTicketWorktreeRefusesABadSeedBeforeCreatingTheTree
+{
+    Import-IpeForTest
+    $repo = New-TempRepo
+    $configDirs = [System.Collections.Generic.List[string]]::new()
+    try
+    {
+        Write-TestBytes -Path (Join-Path $repo 'base.txt') -Text 'base'
+        Write-TestBytes -Path (Join-Path $repo 'lib\a.txt') -Text 'lib'
+        New-TempCommit -Repo $repo -Message 'base'
+        Write-TestBytes -Path (Join-Path $repo 'loose\a.txt') -Text 'not ignored'
+        $cases = @(
+            @{ Seed = "@{ Copy = @('absent') }"; ErrorId = 'Ipe.SeedSourceMissing' }
+            @{ Seed = "@{ Copy = @('loose') }"; ErrorId = 'Ipe.SeedNotIgnored' }
+            @{ Seed = "@{ SkipWorktree = @('nope.config') }"; ErrorId = 'Ipe.SeedNotTracked' }
+            @{ Seed = "@{ SkipWorktree = @('lib') }"; ErrorId = 'Ipe.SeedNotTracked' }
+        )
+        foreach ($case in $cases)
+        {
+            $configDir = New-TempDir
+            $configDirs.Add($configDir)
+            $config = New-WorkflowConfig -Directory $configDir -ConfigOverrides @{ UseSubst = '$false'; WorktreeSeed = $case.Seed }
+            Assert-Throws { New-TicketWorktree -RepoRoot $repo -Id '06' -Branch 'demo/06-bad' -Base 'main' -ConfigPath $config } -ErrorId $case.ErrorId | Out-Null
+            Assert-Equal 0 @(Invoke-TestGit -Repo $repo -Arguments @('branch', '--list', 'demo/*')).Count " (a refused $($case.Seed) created a branch)"
+            Assert-True (-not (Test-Path -LiteralPath (Join-Path $repo '.worktrees\06'))) "a refused $($case.Seed) created the tree"
+        }
+    }
+    finally
+    {
+        Remove-TempDir $repo
+        foreach ($configDir in $configDirs)
+        {
+            Remove-TempDir $configDir
+        }
+    }
+}
+
+function Test-NewTicketWorktreeRefusesSeededFilesGitDoesNotIgnore
+{
+    Import-IpeForTest
+    $repo = New-TempRepo
+    $configDir = New-TempDir
+    $worktree = Join-Path $repo '.worktrees\07'
+    try
+    {
+        $config = New-WorkflowConfig -Directory $configDir -ConfigOverrides @{ UseSubst = '$false'; WorktreeSeed = "@{ Copy = @('deps') }" }
+        Write-TestBytes -Path (Join-Path $repo '.gitignore') -Text "deps/*`n!deps/note.txt`n"
+        Write-TestBytes -Path (Join-Path $repo 'base.txt') -Text 'base'
+        New-TempCommit -Repo $repo -Message 'base'
+        $first = Get-TestRevision $repo
+        Write-TestBytes -Path (Join-Path $repo 'deps\note.txt') -Text 'tracked later'
+        New-TempCommit -Repo $repo -Message 'note'
+        Write-TestBytes -Path (Join-Path $repo 'deps\lib.dll') -Text 'ignored'
+        Assert-Throws { New-TicketWorktree -RepoRoot $repo -Id '07' -Branch 'demo/07-loose' -Base $first -ConfigPath $config } -ErrorId 'Ipe.SeedNotIgnored' -MessageLike '*deps/note.txt*git worktree remove --force*' | Out-Null
+        Assert-True (Test-Path -LiteralPath $worktree) 'the tree named in the error does not exist'
+    }
+    finally
+    {
+        if (Test-Path -LiteralPath $worktree)
+        {
+            Invoke-TestGit -Repo $repo -Arguments @('worktree', 'remove', '--force', $worktree) | Out-Null
+        }
+
+        if (@(Invoke-TestGit -Repo $repo -Arguments @('branch', '--list', 'demo/07-loose')).Count -gt 0)
+        {
+            Invoke-TestGit -Repo $repo -Arguments @('branch', '-D', 'demo/07-loose') | Out-Null
         }
 
         Remove-TempDir $repo
@@ -899,6 +1809,48 @@ function Test-UpdateLedgerRefusesUnconfirmedWorkflowIdsAndAppendsMissingRows
         $expected = [System.Collections.Generic.List[string]]::new([string[]]$before)
         $expected.Insert($index + 1, '| 04 | pending |  |  |  | new |')
         Assert-Equal $expected.ToArray() (Read-TestLedgerLines $path)
+    }
+    finally
+    {
+        Remove-TempDir $dir
+    }
+}
+
+function Test-UpdateLedgerWritesTheSessionsColumnWhenPresent
+{
+    Import-IpeForTest
+    $dir = New-TempDir
+    try
+    {
+        $path = Join-Path $dir 'ledger.md'
+        $text = @(
+            '# Run ledger'
+            ''
+            '| # | State | Worktree / branch | Source HEAD | Workflows | Sessions | Notes |'
+            '|---|---|---|---|---|---|---|'
+            '| 01 | resolved | demo-01 / demo/01-first | 1111111a | impl wf_0123456789abcdef | sess_old | done |'
+            '| 02 | active | demo-02 / demo/02-second | 3333333c | impl wf_fedcba9876543210 | - | working |'
+            ''
+        ) -join "`r`n"
+        Write-TestBytes -Path $path -Text $text -Bom
+        $before = Read-TestLedgerLines $path
+        $first = Update-Ledger -LedgerPath $path -Ticket '02' -Session 'sess_a'
+        Assert-Equal 0 $first.ExitCode
+        $result = Update-Ledger -LedgerPath $path -Ticket '02' -Session 'sess_b'
+        Assert-Equal 0 $result.ExitCode
+        $expected = [string[]]$before.Clone()
+        $expected[5] = '| 02 | active | demo-02 / demo/02-second | 3333333c | impl wf_fedcba9876543210 | sess_b | working |'
+        Assert-Equal $expected (Read-TestLedgerLines $path)
+        Assert-True (@($result.Report | Where-Object { $_ -like 'session not recorded*' }).Count -eq 0) 'a ledger with a Sessions column reported a skipped session'
+
+        $fixture = Join-Path $dir 'fixture-ledger.md'
+        Write-TestBytes -Path $fixture -Text (Get-TestLedgerText) -Bom
+        $bytes = [System.IO.File]::ReadAllBytes($fixture)
+        $skipped = Update-Ledger -LedgerPath $fixture -Ticket '03' -Session 'sess_x'
+        Assert-Equal 0 $skipped.ExitCode
+        Assert-Equal $bytes ([System.IO.File]::ReadAllBytes($fixture))
+        Assert-Contains $skipped.Report "session not recorded: the ledger table has no 'Sessions' column"
+        Assert-Throws { Update-Ledger -LedgerPath $path -Ticket '02' -Session "sess_a`nsess_b" } -ErrorId 'Ipe.BadArguments' -MessageLike '*-Session must be a single line*' | Out-Null
     }
     finally
     {

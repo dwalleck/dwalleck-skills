@@ -2,7 +2,8 @@
 
 Fill the `<…>` slots. Each prompt is pointers plus the few facts the agent cannot look up; standing rules stay in the
 run's **rules file** and are never restated. A prompt never adds a rule or overrides one: if a ticket needs different
-behaviour, change the rules file first and point to the changed section.
+behaviour, change the rules file first and point to the changed section. Name a toolkit command and point to
+`ipe.ps1 help <Command>` for its parameters instead of restating them.
 
 Fill `<stack skills>` from the installed skills for the project's language and test framework: the test-quality
 skill (anti-patterns, smells), the test-running skill, and the diagnostics and performance skills. Agents load only
@@ -24,10 +25,10 @@ Ticket: <ticket path>. Spec: <spec path>. Builds on: <resolved tickets / handoff
 User decisions that bind this ticket: <pointers>. If the ticket or a decision reads differently from what the code
 shows you, stop and report it as a user decision needed.
 
-Done means: the ticket's checkboxes are met with evidence, the integration tip is merged into your branch,
+Done means: the ticket's checkboxes are met with evidence, the integration tip is in your branch (`Sync-Integration`),
 `Invoke-FullCheck` passes on it, and your handoff is current, pointing to the check's record and including its
-Friction list. Then report ready to merge, with the Friction list. Root then runs the ticket review; fix its findings
-as the rules file's "Reviews" section says, and report ready again under the same Done means.
+Friction list. Then report ready to merge, with the Friction list. Root then runs the ticket review and sends you its
+findings.
 ```
 
 For a split ticket's code track, add: "You are the code track; the host tracks are <agent names and hosts>. Send each
@@ -62,8 +63,8 @@ Merge <ticket or track> and <resolve the ticket | record the merge> on the integ
 Rules: read <rules file> first and follow it (mergers use <merger slot or priority>).
 
 Integration: <path>, branch <branch>, HEAD <sha>, clean. Source: <worktree>, branch <branch>, HEAD <sha>
-(<contains / lacks> the integration tip). Read: <track handoff, review log, evidence index>, ticket review
-<worktree>\CODE-REVIEW.md.
+(<contains / lacks> the integration tip). Read: <track handoff, review log, evidence index>, ticket review rounds
+<run dir>\reviews\<NN>\.
 
 Do:
 1. Check the ticket review against the rules file's "Reviews" section; if it leaves any finding blocking, report each
@@ -83,15 +84,28 @@ that cost time, failed unexpectedly or broke a rule, one line each).
 ## Ticket review
 
 Root's own launch, not a subagent prompt. Prepare the run folder as code-review `references/workflow-route.md` W1-W2
-say, with the diff from `git -C <worktree> diff <base>...<branch>` and this `instructions.md`:
+say, with the diff from `git -C <worktree> diff <base>...<branch>` (a fix-commit review: `git -C <worktree> diff
+<pre-fix HEAD>..<fix HEAD>`) and this `instructions.md`:
 
 ```
 Ticket <NN>: <ticket path>. Spec: <spec path>. Rules: <rules file>.
 ```
 
 Launch per W3 with level `medium` (cross-ticket: `high`, verify_policy `recall`) and findings_cap `all`. Record the
-workflow id from the result with `Update-Ledger -Workflow <id> -WorkflowRole review`. On completion, run
-`Export-ReviewFindings -RunDir <run dir> -Out <worktree>\CODE-REVIEW.md` and send the implementer that pointer.
+workflow id from the result with `Update-Ledger -Workflow <id> -WorkflowRole review`. On completion, export the
+findings to the run directory (the directory that holds the ledger and rules file), one file per round counted from
+1: `Export-ReviewFindings -RunDir <review run folder> -Out <run dir>\reviews\<NN>\<round>.md`. Then send the
+implementer "Review fix".
+
+## Review fix
+
+```
+Ticket <NN> review round <round>: <run dir>\reviews\<NN>\<round>.md lists every finding with its verdict. Ticket
+<NN>'s acceptance criteria (<ticket path>) bound what a fix may add. Fix the findings as the rules file's "Reviews"
+section says. Fix a PLAUSIBLE finding only when the fix stays inside those criteria; otherwise record in your handoff
+why it stays unfixed. A fix that would go beyond the criteria is a user decision needed: report it and leave it
+unmade. Then report ready under the same Done means.
+```
 
 ## Exploration
 
@@ -100,6 +114,8 @@ One note file per question in <dir>, in the form the rules file's "Research note
 ```
 
 ## Decision
+
+State only code facts that root verified or the agent reported.
 
 ```
 Decision <run>-D<n> (supersedes <id> | new): <the settled answer>. Recorded at <path>.

@@ -281,6 +281,12 @@ function Test-RunSummaryXunitFail
     }
 }
 
+function Test-RunSummaryXunitAllSkipped
+{
+    Import-IpeForTest
+    Assert-Summary -Fixture 'xunit-skipped.txt' -Expected @{ Kind = 'xunit'; Found = $true; Total = 1; Failed = 0; Succeeded = 0; Skipped = 1; FailedNames = @(); ZeroTests = $false }
+}
+
 function Test-RunSummaryMsbuildOk
 {
     Import-IpeForTest
@@ -423,6 +429,112 @@ function Test-ConfigExtraChecksIsOptionalAndValidated
         Assert-Throws { Invoke-IpePrivate -ScriptBlock { param($p) Import-IpeConfig -ConfigPath $p } -ArgumentList @($noScript) } -ErrorId 'Ipe.ConfigInvalid' -MessageLike '*missing key ''ExtraChecks`[0`].Script''*' | Out-Null
         $duplicate = New-TestConfig -Directory $dir -Overrides @{ ExtraChecks = "@(@{ Name = 'hygiene'; Script = 'a.ps1' }, @{ Name = 'Hygiene'; Script = 'b.ps1' })" }
         Assert-Throws { Invoke-IpePrivate -ScriptBlock { param($p) Import-IpeConfig -ConfigPath $p } -ArgumentList @($duplicate) } -ErrorId 'Ipe.ConfigInvalid' -MessageLike '*''ExtraChecks`[1`].Name'' duplicates ''Hygiene''*' | Out-Null
+    }
+    finally
+    {
+        Remove-TempDir $dir
+    }
+}
+
+function Test-ConfigCheckpointIsOptionalAndValidated
+{
+    Import-IpeForTest
+    $dir = New-TempDir
+    try
+    {
+        $absent = Invoke-IpePrivate -ScriptBlock { param($p) Import-IpeConfig -ConfigPath $p } -ArgumentList @((New-TestConfig -Directory $dir))
+        Assert-True ($null -eq $absent.Checkpoint) 'absent Checkpoint yields $null'
+        $valid = New-TestConfig -Directory $dir -Overrides @{ Checkpoint = "@{ TagPrefix = 'upgrade/'; Checks = @(@{ Name = 'live'; Script = 'eng\live.ps1' }, @{ Name = 'audit'; Script = 'eng\audit.ps1'; TimeoutSeconds = 30 }) }" }
+        $loaded = Invoke-IpePrivate -ScriptBlock { param($p) Import-IpeConfig -ConfigPath $p } -ArgumentList @($valid)
+        Assert-Equal 'upgrade/' $loaded.Checkpoint.TagPrefix
+        Assert-Equal @('live', 'audit') @($loaded.Checkpoint.Checks | ForEach-Object { $_.Name })
+        Assert-Equal @('eng\live.ps1', 'eng\audit.ps1') @($loaded.Checkpoint.Checks | ForEach-Object { $_.Script })
+        Assert-Equal @(300, 30) @($loaded.Checkpoint.Checks | ForEach-Object { $_.TimeoutSeconds })
+        $cases = @(
+            @{ Value = "@{ Checks = @(@{ Name = 'a'; Script = 'a.ps1' }) }"; Like = '*missing key ''Checkpoint.TagPrefix''*' }
+            @{ Value = "@{ TagPrefix = 'v/'; Checks = @() }"; Like = '*key ''Checkpoint.Checks'' must be table`[`] (non-empty)*' }
+            @{ Value = "@{ TagPrefix = 'v/'; Checks = @(@{ Name = 'a' }) }"; Like = '*missing key ''Checkpoint.Checks`[0`].Script''*' }
+            @{ Value = "@{ TagPrefix = 'v/'; Checks = @(@{ Name = 'a'; Script = 'a.ps1' }, @{ Name = 'A'; Script = 'b.ps1' }) }"; Like = '*''Checkpoint.Checks`[1`].Name'' duplicates ''A''*' }
+            @{ Value = "@{ TagPrefix = 'v/'; Checks = @(@{ Name = 'a'; Script = 'a.ps1'; TimeoutSeconds = 0 }) }"; Like = '*key ''Checkpoint.Checks`[0`].TimeoutSeconds'' must be at least 1, found 0*' }
+            @{ Value = "@{ TagPrefix = 'v/'; Checks = @(@{ Name = 'a'; Script = 'a.ps1' }); Push = `$true }"; Like = '*unknown key ''Checkpoint.Push''*' }
+            @{ Value = "@{ TagPrefix = 'v/'; Checks = @(@{ Name = 'a'; Script = 'a.ps1'; Args = 'x' }) }"; Like = '*unknown key ''Checkpoint.Checks`[0`].Args''*' }
+        )
+        foreach ($case in $cases)
+        {
+            $bad = New-TestConfig -Directory $dir -Overrides @{ Checkpoint = $case.Value }
+            Assert-Throws { Invoke-IpePrivate -ScriptBlock { param($p) Import-IpeConfig -ConfigPath $p } -ArgumentList @($bad) } -ErrorId 'Ipe.ConfigInvalid' -MessageLike $case.Like | Out-Null
+        }
+    }
+    finally
+    {
+        Remove-TempDir $dir
+    }
+}
+
+function Test-ConfigWorktreeSeedIsOptionalAndValidated
+{
+    Import-IpeForTest
+    $dir = New-TempDir
+    try
+    {
+        $absent = Invoke-IpePrivate -ScriptBlock { param($p) Import-IpeConfig -ConfigPath $p } -ArgumentList @((New-TestConfig -Directory $dir))
+        Assert-Equal 0 @($absent.WorktreeSeed.Copy).Count
+        Assert-Equal 0 @($absent.WorktreeSeed.SkipWorktree).Count
+        $valid = New-TestConfig -Directory $dir -Overrides @{ WorktreeSeed = "@{ Copy = @('deps', 'out\Debug') ; SkipWorktree = @('app.config') }" }
+        $loaded = Invoke-IpePrivate -ScriptBlock { param($p) Import-IpeConfig -ConfigPath $p } -ArgumentList @($valid)
+        Assert-Equal @('deps', 'out\Debug') @($loaded.WorktreeSeed.Copy)
+        Assert-Equal @('app.config') @($loaded.WorktreeSeed.SkipWorktree)
+        $copyOnly = New-TestConfig -Directory $dir -Overrides @{ WorktreeSeed = "@{ Copy = @('deps') }" }
+        $loaded = Invoke-IpePrivate -ScriptBlock { param($p) Import-IpeConfig -ConfigPath $p } -ArgumentList @($copyOnly)
+        Assert-Equal @('deps') @($loaded.WorktreeSeed.Copy)
+        Assert-Equal 0 @($loaded.WorktreeSeed.SkipWorktree).Count
+        Assert-True ($null -eq $absent.WorktreeSeed.Install) 'absent WorktreeSeed yields a null Install'
+        Assert-True ($null -eq $loaded.WorktreeSeed.Install) 'WorktreeSeed without Install yields a null Install'
+        $withInstall = New-TestConfig -Directory $dir -Overrides @{ WorktreeSeed = "@{ Copy = @('deps'); Install = @{ Command = @('cmd.exe', '/d', '/c', 'npm', 'ci'); WorkingDirectory = 'web' } }" }
+        $loaded = Invoke-IpePrivate -ScriptBlock { param($p) Import-IpeConfig -ConfigPath $p } -ArgumentList @($withInstall)
+        Assert-Equal @('cmd.exe', '/d', '/c', 'npm', 'ci') @($loaded.WorktreeSeed.Install.Command)
+        Assert-Equal 'web' $loaded.WorktreeSeed.Install.WorkingDirectory
+        Assert-Equal 1 @($loaded.WorktreeSeed.Install).Count
+        Assert-Equal @('package.json', 'package-lock.json') @($loaded.WorktreeSeed.Install[0].Triggers)
+        Assert-Equal $false $loaded.WorktreeSeed.Install[0].SkipWhenMissing
+        $listInstall = New-TestConfig -Directory $dir -Overrides @{ WorktreeSeed = "@{ Install = @(@{ Command = @('npm', 'ci'); WorkingDirectory = 'web' }, @{ Command = @('npm', 'install'); WorkingDirectory = 'tests\e2e'; Triggers = @('deps.txt'); SkipWhenMissing = `$true }) }" }
+        $loaded = Invoke-IpePrivate -ScriptBlock { param($p) Import-IpeConfig -ConfigPath $p } -ArgumentList @($listInstall)
+        $entries = @($loaded.WorktreeSeed.Install)
+        Assert-Equal 2 $entries.Count
+        Assert-Equal @('npm', 'ci') @($entries[0].Command)
+        Assert-Equal 'web' $entries[0].WorkingDirectory
+        Assert-Equal @('package.json', 'package-lock.json') @($entries[0].Triggers)
+        Assert-Equal $false $entries[0].SkipWhenMissing
+        Assert-Equal @('npm', 'install') @($entries[1].Command)
+        Assert-Equal 'tests\e2e' $entries[1].WorkingDirectory
+        Assert-Equal @('deps.txt') @($entries[1].Triggers)
+        Assert-Equal $true $entries[1].SkipWhenMissing
+        $cases = @(
+            @{ Value = "@{ Copy = @('deps'); Link = @('x') }"; Like = '*unknown key ''WorktreeSeed.Link''*' }
+            @{ Value = "'deps'"; Like = '*key ''WorktreeSeed'' must be table*' }
+            @{ Value = '@{ Copy = @(1) }'; Like = '*key ''WorktreeSeed.Copy'' must be string`[`]*' }
+            @{ Value = "@{ Copy = @('deps', 'C:\x') }"; Like = '*key ''WorktreeSeed.Copy`[1`]'' must be a repo-relative path*''C:\x''*' }
+            @{ Value = "@{ SkipWorktree = @('..\x') }"; Like = '*key ''WorktreeSeed.SkipWorktree`[0`]'' must be a repo-relative path*''..\x''*' }
+            @{ Value = "@{ Copy = @('.') }"; Like = '*key ''WorktreeSeed.Copy`[0`]'' must be a repo-relative path*' }
+            @{ Value = "@{ Copy = @('deps'); Install = @{ WorkingDirectory = 'web' } }"; Like = '*missing key ''WorktreeSeed.Install.Command''*' }
+            @{ Value = "@{ Install = @{ Command = @(); WorkingDirectory = 'web' } }"; Like = '*key ''WorktreeSeed.Install.Command'' must be string`[`] (non-empty)*' }
+            @{ Value = "@{ Install = @{ Command = @('npm') } }"; Like = '*missing key ''WorktreeSeed.Install.WorkingDirectory''*' }
+            @{ Value = "@{ Install = @{ Command = @('npm'); WorkingDirectory = 'C:\web' } }"; Like = '*key ''WorktreeSeed.Install.WorkingDirectory'' must be a repo-relative path*''C:\web''*' }
+            @{ Value = "@{ Install = @{ Command = @('npm'); WorkingDirectory = '..\web' } }"; Like = '*key ''WorktreeSeed.Install.WorkingDirectory'' must be a repo-relative path*''..\web''*' }
+            @{ Value = '@{ Install = @() }'; Like = '*key ''WorktreeSeed.Install'' must be table`[`] (non-empty)*' }
+            @{ Value = "@{ Install = @(@{ Command = @('npm'); WorkingDirectory = 'web'; Triggers = @('a/b') }) }"; Like = '*key ''WorktreeSeed.Install`[0`].Triggers`[0`]'' must be a file name*''a/b''*' }
+            @{ Value = "@{ Install = @{ Command = @('npm'); WorkingDirectory = 'web'; Triggers = @('package.json', '..') } }"; Like = '*key ''WorktreeSeed.Install.Triggers`[1`]'' must be a file name*' }
+            @{ Value = "@{ Install = @(@{ Command = @('npm'); WorkingDirectory = 'web'; Triggers = @() }) }"; Like = '*key ''WorktreeSeed.Install`[0`].Triggers'' must be string`[`] (non-empty)*' }
+            @{ Value = "@{ Install = @(@{ Command = @('npm'); WorkingDirectory = 'web'; SkipWhenMissing = 'yes' }) }"; Like = '*key ''WorktreeSeed.Install`[0`].SkipWhenMissing'' must be bool*' }
+            @{ Value = "@{ Install = @(@{ Command = @('npm'); WorkingDirectory = 'web' }, @{ Command = @('npm'); WorkingDirectory = 'e2e'; Trigger = @('x') }) }"; Like = '*unknown key ''WorktreeSeed.Install`[1`].Trigger''*' }
+            @{ Value = "@{ Install = @(@{ Command = @('npm'); WorkingDirectory = 'web' }, @{ Command = @('npm'); WorkingDirectory = 'C:\e2e' }) }"; Like = '*key ''WorktreeSeed.Install`[1`].WorkingDirectory'' must be a repo-relative path*''C:\e2e''*' }
+            @{ Value = "@{ Install = @('npm') }"; Like = '*key ''WorktreeSeed.Install'' must be table`[`] (non-empty)*' }
+        )
+        foreach ($case in $cases)
+        {
+            $bad = New-TestConfig -Directory $dir -Overrides @{ WorktreeSeed = $case.Value }
+            Assert-Throws { Invoke-IpePrivate -ScriptBlock { param($p) Import-IpeConfig -ConfigPath $p } -ArgumentList @($bad) } -ErrorId 'Ipe.ConfigInvalid' -MessageLike $case.Like | Out-Null
+        }
     }
     finally
     {
@@ -661,6 +773,9 @@ function Test-DispatchThroughPwshFileSplitsCommaList
         $output = & $script:PwshPath -NoProfile -File $script:IpeEntryPath Search-Worktree -Worktree $repo -Pattern 'needle' -Path 'a.txt,b.txt'
         Assert-Equal 0 $LASTEXITCODE
         Assert-Equal @('a.txt:1:needle a', 'b.txt:1:needle b', 'matches: 2') @($output)
+        $output = & $script:PwshPath -NoProfile -File $script:IpeEntryPath Search-Worktree -Worktree $repo -Pattern 'needle' -Path a.txt,b.txt
+        Assert-Equal 0 $LASTEXITCODE
+        Assert-Equal @('a.txt:1:needle a', 'b.txt:1:needle b', 'matches: 2') @($output)
         $help = & $script:PwshPath -NoProfile -File $script:IpeEntryPath help
         Assert-Equal 0 $LASTEXITCODE
         Assert-True (@($help | Where-Object { $_ -like 'Use-Drive*' }).Count -ge 1) 'help does not list Use-Drive'
@@ -671,6 +786,24 @@ function Test-DispatchThroughPwshFileSplitsCommaList
     {
         Remove-TempDir $repo
     }
+}
+
+function Test-HelpForOneCommandPrintsOnlyItsSyntax
+{
+    Import-IpeForTest
+    $help = @(& $script:PwshPath -NoProfile -File $script:IpeEntryPath help Commit-Change)
+    Assert-Equal 0 $LASTEXITCODE
+    $nonBlank = @($help | Where-Object { $_.Trim() })
+    Assert-True ($nonBlank.Count -ge 1) 'help Commit-Change printed nothing'
+    Assert-True (@($nonBlank | Where-Object { $_ -notlike 'Commit-Change *' }).Count -eq 0) "help Commit-Change printed other lines: $($nonBlank -join ' | ')"
+    Assert-True (@($nonBlank | Where-Object { $_ -like '*-Paths <string`[`]>*' }).Count -ge 1) 'help Commit-Change does not show -Paths <string[]>'
+    Assert-True (@($help | Where-Object { $_ -like 'Use-Drive*' }).Count -eq 0) 'help Commit-Change lists Use-Drive'
+    $lower = @(& $script:PwshPath -NoProfile -File $script:IpeEntryPath help commit-change)
+    Assert-Equal 0 $LASTEXITCODE
+    Assert-Equal $help $lower
+    $err = & $script:PwshPath -NoProfile -File $script:IpeEntryPath help Bogus-Command 2>&1
+    Assert-Equal 1 $LASTEXITCODE
+    Assert-True ((@($err) -join "`n") -like "*unknown command 'Bogus-Command'*") "unexpected error output: $err"
 }
 
 function Test-UseDriveMapsReusesConflictsAndUnmaps

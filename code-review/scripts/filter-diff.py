@@ -1,13 +1,18 @@
 #!/usr/bin/env python3
-"""Keep only the file sections of a unified git diff whose path matches a glob.
+"""Keep only the file sections of a unified git diff that pass include/exclude globs.
 
-Usage: filter-diff.py IN OUT GLOB [GLOB...]
+Usage: filter-diff.py IN OUT [--exclude GLOB ...] [GLOB ...]
 
-`gh pr diff` can exclude files but has no include filter, so the code-review
-skill uses this to honor a scope restriction such as "only Rust files"
-(`'*.rs'`). A file section starts at a line beginning with `diff --git `. Its
-path is taken from the `b/` side (the `a/` side for a deleted file). A section
-is kept when fnmatch matches its full path or its basename against any glob.
+`gh pr diff` has no include filter, so the code-review skill uses this to honor
+a scope restriction such as "only Rust files" (`'*.rs'`) or "skip
+package-lock.json and *.png" (`--exclude '*package-lock.json' --exclude
+'*.png'`). Bare GLOB arguments are includes; `--exclude GLOB` (or
+`--exclude=GLOB`, repeatable) adds an exclude. At least one include or exclude
+is required. A file section starts at a line beginning with `diff --git `. Its
+path is taken from the `b/` side (the `a/` side for a deleted file). A glob
+matches when fnmatch matches the full path or the basename; fnmatch `*` also
+matches `/`, so `'*-snapshots/*'` excludes a folder. A section is kept when
+there are no includes or it matches one, and it matches no exclude.
 
 Prints `kept K of N files` and exits 0. Exits 2 on a usage error or when IN has
 no `diff --git` header. Bytes are preserved (ESC sequences included).
@@ -42,11 +47,43 @@ def section_path(header, body):
     return header[len(HEADER):].rstrip("\n")
 
 
+def matches(path, base, globs):
+    """Return whether any glob matches the full path or the basename."""
+    return any(fnmatch.fnmatch(path, g) or fnmatch.fnmatch(base, g) for g in globs)
+
+
+def parse_globs(args):
+    """Split arguments into (includes, excludes); return None on a usage error."""
+    includes, excludes = [], []
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "--exclude":
+            if i + 1 >= len(args):
+                return None
+            excludes.append(args[i + 1])
+            i += 2
+            continue
+        if arg.startswith("--exclude="):
+            value = arg[len("--exclude="):]
+            if not value:
+                return None
+            excludes.append(value)
+        else:
+            includes.append(arg)
+        i += 1
+    if not includes and not excludes:
+        return None
+    return includes, excludes
+
+
 def main(argv):
-    if len(argv) < 4:
+    parsed = parse_globs(argv[3:]) if len(argv) >= 3 else None
+    if parsed is None:
         sys.stderr.write(__doc__.split("\n\n")[1] + "\n")
         return 2
-    src, dst, globs = argv[1], argv[2], argv[3:]
+    src, dst = argv[1], argv[2]
+    includes, excludes = parsed
     with open(src, "rb") as fh:
         text = fh.read().decode("utf-8", "surrogateescape")
     lines = text.splitlines(keepends=True)
@@ -68,8 +105,11 @@ def main(argv):
     for section in sections:
         path = section_path(section[0], section[1:])
         base = os.path.basename(path)
-        if any(fnmatch.fnmatch(path, g) or fnmatch.fnmatch(base, g) for g in globs):
-            kept.append(section)
+        if includes and not matches(path, base, includes):
+            continue
+        if matches(path, base, excludes):
+            continue
+        kept.append(section)
 
     out = "".join(preamble) + "".join("".join(s) for s in kept)
     with open(dst, "wb") as fh:
