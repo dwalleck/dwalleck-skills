@@ -153,17 +153,17 @@ function Write-MutationRecord
 
 function Get-CalcRecord
 {
-    param([string]$Id = 'm1', [string]$Status = 'active', [string]$Replace = 'a - b', [int]$ExpectedMatches = 1)
+    param([string]$Id = 'm1', [string]$Status = 'active', [string]$Replace = 'a - b', [int]$ExpectedMatches = 1, [string]$File = 'src/Calc.cs', [string]$Find = 'a + b')
 
     return @"
 id: $Id
 status: $Status
 project: Unit
 filter: '/*/*/CalcTests/*'
-file: src/Calc.cs
+file: $File
 expectedMatches: $ExpectedMatches
 find: |-
-  a + b
+  $Find
 replace: |-
   $Replace
 "@
@@ -337,7 +337,7 @@ function Test-MutationsValidateOnlyChecksCountsWithoutTouchingFiles
         [void](Write-MutationRecord -Directory $fixture.Records -Name 'm1' -FrontMatter (Get-CalcRecord))
         [void](Write-MutationRecord -Directory $fixture.Records -Name 'm2' -FrontMatter (Get-CalcRecord -Id 'm2' -ExpectedMatches 2))
         $before = Get-CalcBytes $fixture
-        $result = Invoke-Mutations -Worktree $fixture.Repo -Feature demo -ValidateOnly -ConfigPath $fixture.Config
+        $result = Invoke-Mutations -Worktree $fixture.Repo -Feature demo -ValidateOnly -ListAll -ConfigPath $fixture.Config
         Assert-Equal 1 $result.ExitCode
         Assert-Equal "records: 2 parsed in $($fixture.Records), 2 selected (2 active, 0 control, 0 stale)" $result.Report[0]
         Assert-Contains $result.Report 'ok   m1: src/Calc.cs matches 1 (expected 1)'
@@ -345,13 +345,155 @@ function Test-MutationsValidateOnlyChecksCountsWithoutTouchingFiles
         Assert-Contains $result.Report 'validate: FAIL'
         Assert-Equal $before (Get-CalcBytes $fixture)
         Assert-Equal 0 $state.Builds.Count
-        $only = Invoke-Mutations -Worktree $fixture.Repo -Feature demo -ValidateOnly -Only @('M1') -ConfigPath $fixture.Config
+        $only = Invoke-Mutations -Worktree $fixture.Repo -Feature demo -ValidateOnly -ListAll -Only @('M1') -ConfigPath $fixture.Config
         Assert-Equal 0 $only.ExitCode
         Assert-Contains $only.Report 'validate: pass'
     }
     finally
     {
         Remove-RunnerTree $fixture
+    }
+}
+
+function Test-MutationsValidateOnlyPrintsOnlyTheFailuresAndOneCountLine
+{
+    Import-IpeForTest
+    Install-RunnerSeams
+    $fixture = $null
+    try
+    {
+        $fixture = New-RunnerTree
+        $state = New-RunnerState
+        [void](Write-MutationRecord -Directory $fixture.Records -Name 'm1' -FrontMatter (Get-CalcRecord))
+        [void](Write-MutationRecord -Directory $fixture.Records -Name 'm2' -FrontMatter (Get-CalcRecord -Id 'm2' -ExpectedMatches 2))
+        $stale = "id: s1`nstatus: stale`nstaleReason: the mutated logic was removed`nproject: Unit`nfile: src/Gone.cs`nexpectedMatches: 1`nfind: |-`n  x`nreplace: ''"
+        [void](Write-MutationRecord -Directory $fixture.Records -Name 's1' -FrontMatter $stale)
+        $result = Invoke-Mutations -Worktree $fixture.Repo -Feature demo -ValidateOnly -ConfigPath $fixture.Config
+        Assert-Equal 1 $result.ExitCode
+        Assert-Equal @('FAIL m2: src/Calc.cs matches 1, expected 2', 'validated 2 edit(s) in 2 record(s): 1 failed, 1 stale') $result.Report
+        Assert-Equal @('m2') $result.FailedIds
+        Assert-Equal 0 $state.Builds.Count
+        $only = Invoke-Mutations -Worktree $fixture.Repo -Feature demo -ValidateOnly -Only @('M1') -ConfigPath $fixture.Config
+        Assert-Equal 0 $only.ExitCode
+        Assert-Equal @('validated 1 edit(s) in 1 record(s): 0 failed, 0 stale') $only.Report
+        Assert-Throws { Invoke-Mutations -Worktree $fixture.Repo -Feature demo -ListAll -ConfigPath $fixture.Config } -ErrorId 'Ipe.BadArguments' -MessageLike '*-ListAll needs -ValidateOnly*' | Out-Null
+    }
+    finally
+    {
+        Remove-RunnerTree $fixture
+    }
+}
+
+function New-AffectedFixture
+{
+    # Six committed records over src/Calc.cs and src/Other.cs, then one commit that: rewrites the line m1 mutates,
+    # deletes the line m3 mutates, adds only a verdict line to m2's record, changes the prose of m5's record and adds
+    # the record m6. m4 mutates a line the commit leaves alone. Returns the fixture with Base (the sha before the commit).
+    $fixture = New-RunnerTree
+    $repo = $fixture.Repo
+    Write-TestBytes -Path (Join-Path $repo 'src\Other.cs') -Text "class Other`r`n{`r`n    int Twice(int a) => a * 2;`r`n    int Half(int a) => a / 2;`r`n}`r`n"
+    [void](Write-MutationRecord -Directory $fixture.Records -Name 'm1' -FrontMatter (Get-CalcRecord))
+    $m2 = Write-MutationRecord -Directory $fixture.Records -Name 'm2' -FrontMatter (Get-CalcRecord -Id 'm2' -File 'src/Other.cs' -Find 'a * 2' -Replace 'a * 3')
+    [void](Write-MutationRecord -Directory $fixture.Records -Name 'm3' -FrontMatter (Get-CalcRecord -Id 'm3' -File 'src/Other.cs' -Find 'int Half(int a) => a / 2;' -Replace 'int Half(int a) => a;'))
+    [void](Write-MutationRecord -Directory $fixture.Records -Name 'm4' -FrontMatter (Get-CalcRecord -Id 'm4' -Find 'class Calc' -Replace 'class Calc2'))
+    $m5 = Write-MutationRecord -Directory $fixture.Records -Name 'm5' -FrontMatter (Get-CalcRecord -Id 'm5' -File 'src/Other.cs' -Find 'class Other' -Replace 'class Other2')
+    New-TempCommit -Repo $repo -Message 'records'
+    $fixture.Base = (Invoke-TestGit -Repo $repo -Arguments @('rev-parse', 'HEAD')).Trim()
+    Write-TestBytes -Path (Join-Path $repo 'src\Calc.cs') -Text "class Calc`r`n{`r`n    int Add(int a, int b) => a + b; // checked`r`n}`r`n"
+    Write-TestBytes -Path (Join-Path $repo 'src\Other.cs') -Text "class Other`r`n{`r`n    int Twice(int a) => a * 2;`r`n}`r`n"
+    [System.IO.File]::AppendAllText($m2, "- Verified 2026-01-01 at abc1234: red, 1 failed of 3 (Unit, filter /*/*/CalcTests/*); restored.`r`n")
+    [System.IO.File]::AppendAllText($m5, "- A note that is not a verdict.`r`n")
+    [void](Write-MutationRecord -Directory $fixture.Records -Name 'm6' -FrontMatter (Get-CalcRecord -Id 'm6' -File 'src/Other.cs' -Find 'int Twice' -Replace 'int Thrice'))
+    New-TempCommit -Repo $repo -Message 'change'
+    return $fixture
+}
+
+function Test-MutationsAffectedSinceSelectsByHunkRemovedLineAndRecordChange
+{
+    Import-IpeForTest
+    Install-RunnerSeams
+    $fixture = $null
+    try
+    {
+        $fixture = New-AffectedFixture
+        $state = New-RunnerState
+        $short = (Invoke-TestGit -Repo $fixture.Repo -Arguments @('rev-parse', '--short', $fixture.Base)).Trim()
+        $result = Invoke-Mutations -Worktree $fixture.Repo -Feature demo -AffectedSince $fixture.Base -ValidateOnly -ConfigPath $fixture.Config
+        Assert-Equal @(
+            "affected since $($fixture.Base) ($short): 4 of 6 record(s) selected, 2 skipped"
+            '  m1: find at line 3 of src/Calc.cs is inside a hunk changed since the ref (+3,1)'
+            '  m3: a hunk of src/Other.cs removed a line equal to its find: int Half(int a) => a / 2;'
+            '  m5: its record file changed since the ref'
+            '  m6: its record file was added since the ref'
+            'FAIL m3: src/Other.cs matches 0, expected 1'
+            'validated 4 edit(s) in 4 record(s): 1 failed, 0 stale'
+        ) $result.Report
+        Assert-Equal 1 $result.ExitCode
+        Assert-Equal 0 $state.Builds.Count
+
+        $none = Invoke-Mutations -Worktree $fixture.Repo -Feature demo -AffectedSince HEAD -NoFinalRebuild -ConfigPath $fixture.Config
+        Assert-Equal 0 $none.ExitCode
+        Assert-Contains $none.Report[0] ': 0 of 6 record(s) selected, 6 skipped'
+        Assert-Equal 'mutations: pass (no record is affected, nothing run)' $none.Report[-1]
+        Assert-Equal 0 $state.Builds.Count
+
+        Assert-Throws { Invoke-Mutations -Worktree $fixture.Repo -Feature demo -AffectedSince 'no-such-ref' -ValidateOnly -ConfigPath $fixture.Config } -ErrorId 'Ipe.GitFailed' | Out-Null
+        Assert-Throws { Invoke-Mutations -Worktree $fixture.Repo -Feature demo -AffectedSince HEAD -RestoreOnly -ConfigPath $fixture.Config } -ErrorId 'Ipe.BadArguments' -MessageLike '*-AffectedSince cannot be combined with -RestoreOnly*' | Out-Null
+    }
+    finally
+    {
+        Remove-RunnerTree $fixture
+    }
+}
+
+function Test-MutationsAffectedSinceNarrowsOnlyAndRunsWhatIsLeft
+{
+    Import-IpeForTest
+    Install-RunnerSeams
+    $fixture = $null
+    try
+    {
+        $fixture = New-AffectedFixture
+        $state = New-RunnerState -TestAction (Get-RedWhenMutated)
+        $result = Invoke-Mutations -Worktree $fixture.Repo -Feature demo -Only @('m1', 'm4') -AffectedSince $fixture.Base -NoFinalRebuild -ConfigPath $fixture.Config
+        Assert-Equal 0 $result.ExitCode
+        Assert-Contains $result.Report[0] ': 1 of 2 record(s) selected, 1 skipped'
+        Assert-Equal @('m1') @($result.Results | ForEach-Object { $_.Id })
+        Assert-Equal 'red' $result.Results[0].Verdict
+        Assert-Equal 1 $state.Tests.Count
+        Assert-Equal 'mutations: pass (1 as expected)' $result.Report[-1]
+    }
+    finally
+    {
+        Remove-RunnerTree $fixture
+    }
+}
+
+function Test-DiffHunksKeepRemovedLinesThatLookLikeFileHeaders
+{
+    Import-IpeForTest
+    $repo = $null
+    try
+    {
+        $repo = New-TempRepo
+        Write-TestBytes -Path (Join-Path $repo 'notes with space.md') -Text "one`n-- two`nthree`n"
+        New-TempCommit -Repo $repo -Message 'base'
+        Write-TestBytes -Path (Join-Path $repo 'notes with space.md') -Text "one`n++ four`nfive`nthree`n"
+        Write-TestBytes -Path (Join-Path $repo 'new.md') -Text "a`n"
+        New-TempCommit -Repo $repo -Message 'change'
+        $files = Invoke-IpePrivate -ScriptBlock { param($Tree) Get-IpeDiffHunks -Worktree $Tree -From 'HEAD~1' } -ArgumentList @($repo)
+        Assert-Equal @('new.md', 'notes with space.md') @($files.Keys | Sort-Object)
+        Assert-Equal $true $files['new.md'].Added
+        $entry = $files['notes with space.md']
+        Assert-Equal $false $entry.Added
+        Assert-Equal 1 $entry.Hunks.Count
+        Assert-Equal @(2, 2) @($entry.Hunks[0].NewStart, $entry.Hunks[0].NewCount)
+        Assert-Equal @('-- two') @($entry.Hunks[0].Removed)
+        Assert-Equal @('++ four', 'five') @($entry.Hunks[0].Added)
+    }
+    finally
+    {
+        Remove-TempDir $repo
     }
 }
 
@@ -565,6 +707,60 @@ function Test-MutationsAppendVerdictsKeepsCrlfAndBom
         $line = "- Verified $date at ${short}: red, 1 failed of 3 (Unit, filter /*/*/CalcTests/*); restored.`r`n"
         $expected = [byte[]]($original + [System.Text.UTF8Encoding]::new($false).GetBytes($line))
         Assert-Equal $expected ([System.IO.File]::ReadAllBytes($record))
+    }
+    finally
+    {
+        Remove-RunnerTree $fixture
+    }
+}
+
+function Test-MutationsCommitVerdictsCommitsTheRecordsAlone
+{
+    Import-IpeForTest
+    Install-RunnerSeams
+    $fixture = $null
+    try
+    {
+        $fixture = New-RunnerTree -ConfigOverrides @{ Commit = "@{ Types = @('feat', 'fix', 'chore'); DenyNames = @('HANDOFF.md'); DenySegments = @('.vs') }" }
+        [void](New-RunnerState -TestAction (Get-RedWhenMutated))
+        $record = Write-MutationRecord -Directory $fixture.Records -Name 'm1' -FrontMatter (Get-CalcRecord)
+        Write-TestBytes -Path (Join-Path $fixture.Repo 'notes.txt') -Text "not part of the run`r`n"
+        $before = (Invoke-TestGit -Repo $fixture.Repo -Arguments @('rev-parse', 'HEAD')).Trim()
+        $short = (Invoke-TestGit -Repo $fixture.Repo -Arguments @('rev-parse', '--short', 'HEAD')).Trim()
+        $result = Use-TestEnvironment -Variables (Get-TestGitIdentity) -ScriptBlock {
+            Invoke-Mutations -Worktree $fixture.Repo -Feature demo -CommitVerdicts '07' -VerdictTrailer 'Co-Authored-By: Someone <someone@example.invalid>' -NoFinalRebuild -ConfigPath $fixture.Config
+        }
+        Assert-Equal 0 $result.ExitCode
+        $after = (Invoke-TestGit -Repo $fixture.Repo -Arguments @('rev-parse', 'HEAD')).Trim()
+        Assert-Equal $after $result.VerdictCommit
+        Assert-Equal $before ((Invoke-TestGit -Repo $fixture.Repo -Arguments @('rev-parse', 'HEAD~1')).Trim())
+        $raw = (Invoke-Git -Worktree $fixture.Repo -Arguments @('cat-file', 'commit', 'HEAD')).StdOut
+        Assert-Equal "chore(07): mutation verdicts at $short`n`nCo-Authored-By: Someone <someone@example.invalid>`n" $raw.Substring($raw.IndexOf("`n`n", [System.StringComparison]::Ordinal) + 2)
+        Assert-Equal @('.scratch/demo/mutations/m1.md') @((Invoke-Git -Worktree $fixture.Repo -Arguments @('diff-tree', '--no-commit-id', '--name-only', '-r', 'HEAD')).Lines)
+        Assert-Equal @('?? notes.txt') @((Invoke-Git -Worktree $fixture.Repo -Arguments @('status', '--porcelain', '--untracked-files=all')).Lines | Where-Object { $_ -notlike '?? .ipe-logs/*' })
+        Assert-Contains $result.Report "verdicts: committed 1 record(s) as $after"
+        Assert-True ((Get-Content -LiteralPath $record -Raw).Contains("at ${short}: red")) 'the committed record has no verdict line'
+    }
+    finally
+    {
+        Remove-RunnerTree $fixture
+    }
+}
+
+function Test-MutationsCommitVerdictsRefusesBadCombinationsBeforeRunning
+{
+    Import-IpeForTest
+    Install-RunnerSeams
+    $fixture = $null
+    try
+    {
+        $fixture = New-RunnerTree
+        [void](New-RunnerState -TestAction (Get-RedWhenMutated))
+        [void](Write-MutationRecord -Directory $fixture.Records -Name 'm1' -FrontMatter (Get-CalcRecord))
+        Assert-Throws { Invoke-Mutations -Worktree $fixture.Repo -Feature demo -CommitVerdicts '07' -NoFinalRebuild -ConfigPath $fixture.Config } -ErrorId 'Ipe.BadArguments' -MessageLike "*commits as 'chore'*" | Out-Null
+        Assert-Throws { Invoke-Mutations -Worktree $fixture.Repo -Feature demo -CommitVerdicts '07' -ValidateOnly -ConfigPath $fixture.Config } -ErrorId 'Ipe.BadArguments' -MessageLike '*-CommitVerdicts cannot be combined*' | Out-Null
+        Assert-Throws { Invoke-Mutations -Worktree $fixture.Repo -Feature demo -VerdictTrailer 'x' -NoFinalRebuild -ConfigPath $fixture.Config } -ErrorId 'Ipe.BadArguments' -MessageLike '*-VerdictTrailer needs -CommitVerdicts*' | Out-Null
+        Assert-Equal @('?? .scratch/demo/mutations/m1.md') @((Invoke-Git -Worktree $fixture.Repo -Arguments @('status', '--porcelain', '--untracked-files=all')).Lines)
     }
     finally
     {

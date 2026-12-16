@@ -44,7 +44,7 @@ ever. Call it by its path: zsh does not split a command line kept in a variable 
 | 0 | pass |
 | 1 | fail, or an error (the message is on stderr) |
 | 2 | drive conflict (`Ipe.DriveConflict`): the requested letter maps another tree or is a real drive |
-| 3 | merge conflict (`Ipe.MergeConflict`, merge left in progress for the merger to resolve) or rebase conflict (`Ipe.RebaseConflict`, rebase aborted, branches unchanged) |
+| 3 | merge conflict (`Ipe.MergeConflict`, merge left in progress for the merger to resolve), mutation records that no longer match the merged tree (Merge-Ticket, merge left in progress for the merger to re-point them), or rebase conflict (`Ipe.RebaseConflict`, rebase aborted, branches unchanged) |
 
 ## Config
 
@@ -131,6 +131,9 @@ Example: a repo's committed config has `UseSubst = $false` for a clone at `C:\sr
 }
 ```
 
+- `Commit.DenyNames`: `'HANDOFF.md'` refuses a file of that name in any directory, without regard to case.
+  `'/HANDOFF.md'` refuses only that path from the repo root. Use the second form when the repo tracks a document of
+  the same name elsewhere (`docs/context/handoff.md`).
 - `Kind` is `xunit` (run with `dotnet test`) or `tunit` (run with `dotnet run --project ... -- --no-ansi --no-progress
   --timeout <TunitInner>`).
 - `NeedsSql` runs the project inside `Use-Sql`. With `NeedsSql` set, a skipped test fails the project unless the
@@ -169,20 +172,42 @@ Every command also takes `-ConfigPath`.
 | `Invoke-Focused -Worktree -Project [-Classes] [-Filter] [-NoBuild] [-TimeoutSeconds] [-Trx] [-Tag] [-AllowSkip]` | Builds and runs one configured project, filtered by class: TUnit `/*/*/(A\|B)/*`, xUnit `FullyQualifiedName~A\|...`. It fails on a test failure, zero tests, or a skip in a `NeedsSql` project. |
 | `Repeat-Tests -Worktree -Project -Runs [-Classes] [-Filter] [-MaxThreads] [-MinThreads] [-Slowest] [-Trx] [-NoBuild]` | Builds once, then runs n times and prints one line per run. Thread caps apply to the child process only. `-Slowest n` prints the slowest tests, read from the TRX files. |
 | `Invoke-FullCheck -Worktree -Base [-Tag] [-Drive]` | Runs a non-incremental solution build, then Compare-Warnings, then every configured project in order with SQL, then Invoke-Format, Test-LineEndings, then each `ExtraChecks` script, and a leaked-database list. Writes `<LogDir>\<tag>-summary.txt` and the full-check record. It never commits. |
-| `Invoke-Mutations -Worktree (-Feature \| -SpecDir) [-Only] [-HangSeconds] [-AppendVerdicts] [-RestoreOnly] [-ValidateOnly] [-NoFinalRebuild]` | Runs the checked-in mutation records. It journals each file, applies the edits, builds, runs the filter under a hang limit and restores the bytes. It refuses a dirty tree and ends with a clean-tree check and a rebuild. `-ValidateOnly` checks match counts only. `-RestoreOnly` restores the journal of a killed run. |
+| `Invoke-Mutations -Worktree (-Feature \| -SpecDir) [-Only] [-AffectedSince <ref>] [-HangSeconds] [-AppendVerdicts] [-CommitVerdicts <Id> [-VerdictTrailer]] [-RestoreOnly] [-ValidateOnly [-ListAll]] [-NoFinalRebuild]` | Runs the checked-in mutation records. It journals each file, applies the edits, builds, runs the filter under a hang limit and restores the bytes. It refuses a dirty tree and ends with a clean-tree check and a rebuild. `-ValidateOnly` checks match counts only: it prints one `FAIL` line for each edit that does not match, then `validated N edit(s) in M record(s): K failed, S stale` (K and S count records); `-ListAll` prints one line per edit and per stale record as well. `-AffectedSince <ref>` runs (or validates) only the records the change `<ref>..HEAD` affects; see "Affected records" below. `-RestoreOnly` restores the journal of a killed run. |
 
 ### Workflow
 
 | Command | Behaviour |
 |---|---|
-| `Commit-Change -Worktree -Id -Paths (-Message \| -MessageFile) [-Base]` | The first line must be `<type>(<Id>): ...`. Refuses denied names, segments and LogDir paths. The staged set must equal `-Paths`. Runs Test-LineEndings and then `git commit -F`. |
-| `Merge-Ticket -Integration -Source -Id (-Feature \| -SpecDir) [-Continue] [-Drive]` | Runs `merge --no-ff --no-commit`. A conflict exits 3, leaves the merge in progress, and resumes with `-Continue`. A tree-equal merge with a passing full-check record skips the checks. Otherwise it runs the full check and the mutations whose files the merge changed. It commits on a pass and runs `merge --abort` on a failure. |
+| `Commit-Change -Worktree -Id -Paths (-Message \| -MessageFile) [-Base]` | The first line must be `<type>(<Id>): ...`. Refuses denied names, segments and LogDir paths. A directory in `-Paths` stands for every changed, deleted or untracked file under it, each checked like a listed path; a deletion already staged with `git rm` is accepted. The staged set must equal `-Paths`. Runs Test-LineEndings and then `git commit -F`. |
+| `Merge-Ticket -Integration -Source -Id (-Feature \| -SpecDir) [-Continue] [-Drive]` | Runs `merge --no-ff --no-commit`. A conflict exits 3, leaves the merge in progress, and resumes with `-Continue`. Then, before any check, every mutation record of the feature that is not stale is validated against the merged tree (the `-ValidateOnly` check); a record that no longer matches also exits 3 with the merge left in progress, see "Merge-Ticket and mutation records" below. A tree-equal merge with a passing full-check record skips the checks. Of the line-ending check the report keeps the header, the problems and the verdict, not one line per passing file. Otherwise it runs the full check and the mutations whose files the merge changed, writes their verdict lines into the records and stages them, so the one merge commit carries them. It commits on a pass and runs `merge --abort` on a failure. |
 | `Merge-Ticket -Integration -Source -Id (-Feature \| -SpecDir) -FastForwardOnly [-Drive]` | Keeps history linear: rebases the source branch onto the integration tip (`git rebase --no-autostash --no-autosquash --no-update-refs <tip sha>` in `-Source`), verifies the rebased HEAD in the source tree, then runs `merge --ff-only <sha>` in `-Integration`. No merge commit, no push. Both trees must be clean worktrees of one repository, `-Integration` on its branch, and no merge or rebase in progress. A rebase conflict runs `git rebase --abort`, checks both branches are back where they were, and exits 3 naming the conflicting files; resolve by rebasing by hand in `-Source`, run the full check, and rerun. A branch with merge commits that would need a rebase is refused (exit 1; a rebase would drop them). Verification follows the full-check record rule below, for the rebased HEAD: a covering record needs only Test-LineEndings; otherwise Invoke-FullCheck (tag `ff-<Id>`) runs, then the mutations whose files the rebase brought in. On a failure the integration branch is untouched, the source branch stays rebased, and the report names the original sha (`RebasedFrom`; `$null` when no rebase ran). A rebase timeout is aborted through the same check (covered by the abort helper's self-test, not by a provoked timeout); a rebase that stops without a conflict is classified `Ipe.GitFailed` (unit-tested only). `-Continue` is rejected. |
 | `Resolve-Ticket -Worktree -TicketFile -Id -CommentFile [-Status] [-NoCommit]` | Sets the status line, ticks the checkboxes, appends the comment under `## Comments`, and commits only that file. |
 | `New-TicketWorktree -RepoRoot -Id -Branch -Base [-Path] [-LedgerPath] [-LedgerKey]` | Runs `git worktree add -b`, maps a drive, and records the ledger row. |
 | `Update-Ledger -LedgerPath -Ticket [-State] [-Worktree] [-SourceHead] [-Workflow -WorkflowRole] [-Note \| -AppendNote]` | Edits one row of the `\| # \| State ...` table and keeps every other byte. Accepts only workflow ids that match `wf_<16 hex>`. |
 | `Export-ReviewFindings -RunDir -Out [-IncludeDropped]` | Writes every kept finding of a code-review run (`verified.json`) to Markdown, with no cap, and adds the failure scenario from `findings.json`. |
 | `ReviewBundle -Worktree -Base -Out [-Tag]` | Writes a reviewer's evidence into `-Out` and never changes the tree: `log.txt` (`git log --format=fuller` of base..HEAD), `diffstat.txt` and a byte-exact `diff.patch` (merge-base..HEAD), `files.md` (each changed file's BOM and line endings before and after, flagged `BOM added`, `BOM removed` or `mixed`), `denied-paths.txt` (changed paths Commit-Change would refuse; `.vs` is always denied), `status.txt` (uncommitted paths, listed, not diffed), `full-check\` (copies of `<LogDir>\*-summary.txt` and `last-full-check.json`) and `index.md` (first line `# Review bundle <Tag>`). Only read-only git runs, with `GIT_OPTIONAL_LOCKS=0`. Exit 0 when the bundle is written (flags and denied paths are findings, not failures), 1 on an error. Runs without a config (LogDir `.ipe-logs`, deny segment `.vs`). Line endings are those of the committed blobs; under `core.autocrlf=true` they are normally LF, so BOM changes are the main finding there. |
+
+### Merge-Ticket and mutation records
+
+After `merge --no-commit` succeeds (and again on every `-Continue`), Merge-Ticket checks each active or control record
+of the feature against the merged tree: every `find` must match `expectedMatches` times, and the edited file must
+exist. When one does not, nothing else runs. The report names each record and why (`FAIL <id>: <file> matches 0,
+expected 1`, `FAIL <id>: <file> not found`, or the read error of a record that cannot be parsed), the exit code is 3
+and the merge stays in progress. To go on:
+
+1. In `-Integration`, re-point each named record: correct its `find` (and `replace`) to the merged code, or set
+   `status: stale` with a `staleReason` when the mutated logic is gone.
+2. Stage the record files with `git add`. `-Continue` refuses unstaged changes.
+3. Run `Merge-Ticket ... -Continue`. It validates again, then runs the full check and the mutations. A record edited in
+   the merge itself (its file differs from both parents) runs again, whichever source file it mutates.
+
+Or give up with `git merge --abort`.
+
+For the records it reruns, Merge-Ticket appends the usual verdict line, with `merge of <source sha> into <tip sha>` in
+place of the commit (the merge has none yet), stages the records and commits them in the merge commit. There is no
+second commit. If the mutations fail, the records are put back before `merge --abort`. Records outside the tree or
+untracked get no verdict line (the report says so). `-FastForwardOnly` makes no merge commit and writes no verdict
+lines; run `Invoke-Mutations -CommitVerdicts` on the source branch for those.
 
 `ReviewBundle -Out` rules, all checked before anything is deleted or written:
 
@@ -247,7 +272,26 @@ edits:
 A `stale` record needs `staleReason: <why the mutated logic no longer exists>`, and the run skips it. Verdicts are
 `red`, `survived`, `build-failed`, `apply-failed`, `hang-killed`, `no-tests` and `error`. `-AppendVerdicts` appends
 `- Verified <yyyy-MM-dd> at <short sha>: <verdict>, <failed> failed of <total> (<project>, filter <filter>); restored.`
-to each record.
+to each record. `-CommitVerdicts <Id>` appends the same lines and then commits the records that ran, alone, as
+`chore(<Id>): mutation verdicts at <short sha>` through Commit-Change (`chore` must be one of `Commit.Types`);
+`-VerdictTrailer '<line>'` adds a trailer to that message. Nothing is committed when the run left the tree changed.
+
+### Affected records
+
+`Invoke-Mutations -AffectedSince <ref>` reads `git diff -U0 <ref> HEAD` of the tree and keeps a record when:
+
+- an edit's `find` text, as it stands in the file at HEAD, lies in an added or rewritten hunk of that edit's `file` (or
+  the file is new);
+- a hunk of that file removed a line equal to a line of the edit's `find` or of its `replace`, leading and trailing
+  blanks apart;
+- or the record's own file was added or changed since the ref. A record that only gained verdict lines
+  (`- Verified ...; restored.`) has not changed, so committed verdicts do not select every record on the next run.
+
+It prints `affected since <ref> (<sha>): N of M record(s) selected, K skipped` and one line per selected record with the
+first reason found. With `-Only` it narrows the listed ids. With `-ValidateOnly` it validates only the selected
+records. When nothing is selected, a run exits 0 with `mutations: pass (no record is affected, nothing run)`. A stale
+record is selected only through its record file. The removed-line rule compares whole lines: a `find` that is part of a
+line is caught by the first rule while the text still exists, and by `-ValidateOnly` once it does not.
 
 ## Full-check record
 

@@ -93,6 +93,108 @@ function Test-CommitChangeRefusesDeniedPathsBadMessagesAndStrayStaging
     }
 }
 
+function Test-CommitChangeRootAnchoredDenyNameRefusesOnlyThatPath
+{
+    # '/HANDOFF.md' denies the file at the repo root and nothing else; a bare name still denies it in any directory.
+    Import-IpeForTest
+    $repo = New-TempRepo
+    $configDir = New-TempDir
+    try
+    {
+        $config = New-TestConfig -Directory $configDir -Overrides @{
+            Commit = "@{ Types = @('feat', 'fix', 'chore'); DenyNames = @('/HANDOFF.md', 'CODE-REVIEW.md'); DenySegments = @('.vs') }"
+        }
+        Write-TestBytes -Path (Join-Path $repo 'src\a.cs') -Text "class A`r`n{`r`n}`r`n"
+        New-TempCommit -Repo $repo -Message 'base'
+        Write-TestBytes -Path (Join-Path $repo 'HANDOFF.md') -Text "# working notes`r`n"
+        Write-TestBytes -Path (Join-Path $repo 'docs\context\handoff.md') -Text "# project handoff`r`n"
+        Write-TestBytes -Path (Join-Path $repo 'docs\CODE-REVIEW.md') -Text "# review`r`n"
+        Assert-Throws { Commit-Change -Worktree $repo -Id '01' -Paths @('HANDOFF.md') -Message 'feat(01): add notes' -ConfigPath $config } -ErrorId 'Ipe.CommitRefused' -MessageLike '*HANDOFF.md is never committed*' | Out-Null
+        Assert-Throws { Commit-Change -Worktree $repo -Id '01' -Paths @('handoff.md') -Message 'feat(01): add notes' -ConfigPath $config } -ErrorId 'Ipe.CommitRefused' -MessageLike '*is never committed*' | Out-Null
+        Assert-Throws { Commit-Change -Worktree $repo -Id '01' -Paths @('docs/CODE-REVIEW.md') -Message 'feat(01): add review' -ConfigPath $config } -ErrorId 'Ipe.CommitRefused' -MessageLike '*docs/CODE-REVIEW.md is named CODE-REVIEW.md*' | Out-Null
+        $result = Use-TestEnvironment -Variables (Get-TestGitIdentity) -ScriptBlock {
+            Commit-Change -Worktree $repo -Id '01' -Paths @('docs/context/handoff.md') -Message 'feat(01): add the project handoff' -ConfigPath $config
+        }
+        Assert-Equal 0 $result.ExitCode
+        Assert-Equal @('docs/context/handoff.md') (Get-TestCommitFiles $repo)
+    }
+    finally
+    {
+        Remove-TempDir $repo
+        Remove-TempDir $configDir
+    }
+}
+
+function Test-CommitChangeTakesADirectoryAsItsChangedFiles
+{
+    Import-IpeForTest
+    $repo = New-TempRepo
+    $configDir = New-TempDir
+    try
+    {
+        $config = New-WorkflowConfig -Directory $configDir
+        Write-TestBytes -Path (Join-Path $repo 'src\a.cs') -Text "class A`r`n{`r`n}`r`n"
+        Write-TestBytes -Path (Join-Path $repo 'src\old.cs') -Text "class Old`r`n{`r`n}`r`n"
+        Write-TestBytes -Path (Join-Path $repo 'src\keep.cs') -Text "class Keep`r`n{`r`n}`r`n"
+        Write-TestBytes -Path (Join-Path $repo 'lib\same.cs') -Text "class Same`r`n{`r`n}`r`n"
+        Write-TestBytes -Path (Join-Path $repo 'other.cs') -Text "class Other`r`n{`r`n}`r`n"
+        New-TempCommit -Repo $repo -Message 'base'
+        $head = Get-TestRevision $repo
+        Write-TestBytes -Path (Join-Path $repo 'src\a.cs') -Text "class A`r`n{`r`n    int X;`r`n}`r`n"
+        Write-TestBytes -Path (Join-Path $repo 'src\sub\new.cs') -Text "class New`r`n{`r`n}`r`n"
+        Remove-Item -LiteralPath (Join-Path $repo 'src\old.cs')
+        Write-TestBytes -Path (Join-Path $repo 'other.cs') -Text "class Other`r`n{`r`n    int Y;`r`n}`r`n"
+
+        Assert-Throws { Commit-Change -Worktree $repo -Id '01' -Paths @('lib') -Message 'feat(01): nothing' -ConfigPath $config } -ErrorId 'Ipe.CommitRefused' -MessageLike '*lib is a directory with no changes*' | Out-Null
+        Write-TestBytes -Path (Join-Path $repo 'src\HANDOFF.md') -Text "# handoff`r`n"
+        Assert-Throws { Commit-Change -Worktree $repo -Id '01' -Paths @('src') -Message 'feat(01): change src' -ConfigPath $config } -ErrorId 'Ipe.CommitRefused' -MessageLike '*src/HANDOFF.md is named HANDOFF.md*' | Out-Null
+        Assert-Equal 0 @((Invoke-Git -Worktree $repo -Arguments @('diff', '--cached', '--name-only')).Lines).Count ' (a refusal staged something)'
+        Remove-Item -LiteralPath (Join-Path $repo 'src\HANDOFF.md')
+
+        $result = Use-TestEnvironment -Variables (Get-TestGitIdentity) -ScriptBlock {
+            Commit-Change -Worktree $repo -Id '01' -Paths @('src') -Message 'feat(01): change src' -ConfigPath $config
+        }
+        Assert-Equal 0 $result.ExitCode
+        Assert-Equal $head (Get-TestRevision $repo 'HEAD~1')
+        Assert-Equal @('src/a.cs', 'src/old.cs', 'src/sub/new.cs') @((Get-TestCommitFiles $repo) | Sort-Object)
+        Assert-Equal @('src/a.cs', 'src/old.cs', 'src/sub/new.cs') @($result.Paths | Sort-Object)
+        Assert-Equal @(' M other.cs') (Get-TestStatus $repo)
+    }
+    finally
+    {
+        Remove-TempDir $repo
+        Remove-TempDir $configDir
+    }
+}
+
+function Test-CommitChangeAcceptsADeletionStagedWithGitRm
+{
+    Import-IpeForTest
+    $repo = New-TempRepo
+    $configDir = New-TempDir
+    try
+    {
+        $config = New-WorkflowConfig -Directory $configDir
+        Write-TestBytes -Path (Join-Path $repo 'src\a.cs') -Text "class A`r`n{`r`n}`r`n"
+        Write-TestBytes -Path (Join-Path $repo 'src\gone.cs') -Text "class Gone`r`n{`r`n}`r`n"
+        New-TempCommit -Repo $repo -Message 'base'
+        Invoke-TestGit -Repo $repo -Arguments @('rm', '-q', 'src/gone.cs') | Out-Null
+        Write-TestBytes -Path (Join-Path $repo 'src\a.cs') -Text "class A`r`n{`r`n    int X;`r`n}`r`n"
+        Assert-Throws { Commit-Change -Worktree $repo -Id '01' -Paths @('src/a.cs', 'src/never.cs') -Message 'feat(01): change a' -ConfigPath $config } -ErrorId 'Ipe.CommitRefused' -MessageLike '*src/never.cs is missing*' | Out-Null
+        $result = Use-TestEnvironment -Variables (Get-TestGitIdentity) -ScriptBlock {
+            Commit-Change -Worktree $repo -Id '01' -Paths @('src/a.cs', 'src/gone.cs') -Message 'feat(01): change a and remove gone' -ConfigPath $config
+        }
+        Assert-Equal 0 $result.ExitCode
+        Assert-Equal @('src/a.cs', 'src/gone.cs') @((Get-TestCommitFiles $repo) | Sort-Object)
+        Assert-Equal 0 (Get-TestStatus $repo).Count
+    }
+    finally
+    {
+        Remove-TempDir $repo
+        Remove-TempDir $configDir
+    }
+}
+
 function Test-CommitChangeCommitsExactlyThePathsWithTheExactMessage
 {
     Import-IpeForTest
@@ -152,11 +254,20 @@ function Install-MergeSeams
         {
             param(
                 [string]$Worktree, [string]$Feature, [string]$SpecDir, [string[]]$Only, [string]$Tag, [string]$Drive,
-                [string]$ConfigPath, [switch]$AllowStaged, [switch]$NoFinalRebuild
+                [string]$ConfigPath, [switch]$AllowStaged, [switch]$NoFinalRebuild, [switch]$AppendVerdicts, [string]$VerdictLabel
             )
 
             $state = $global:IpeMergeTest
-            $state.Mutations.Add([pscustomobject]@{ Only = $Only; SpecDir = $SpecDir; Tag = $Tag; AllowStaged = [bool]$AllowStaged })
+            $state.Mutations.Add([pscustomobject]@{ Only = $Only; SpecDir = $SpecDir; Tag = $Tag; AllowStaged = [bool]$AllowStaged; AppendVerdicts = [bool]$AppendVerdicts; VerdictLabel = $VerdictLabel })
+            if ($AppendVerdicts)
+            {
+                # Like the real run, which writes each verdict line whether or not the verdict is the expected one.
+                foreach ($id in $Only)
+                {
+                    Add-IpeVerdictLine -Path (Join-Path $SpecDir "$id.md") -Line "- Verified 2026-01-01 at ${VerdictLabel}: red, 1 failed of 3 (Unit, filter none); restored."
+                }
+            }
+
             return [pscustomobject]@{ ExitCode = $state.MutationExit; Results = @(); Remnants = [string[]]@(); Report = [string[]]@("fake mutations: $($Only -join ', ')") }
         }
     }
@@ -181,6 +292,13 @@ function Write-WorkflowRecord
 
     $text = "---`r`nid: $Id`r`nstatus: active`r`nproject: Unit`r`nfile: $File`r`nexpectedMatches: 1`r`nfind: |-`r`n  $Find`r`nreplace: ''`r`n---`r`n# $Id`r`n"
     Write-TestBytes -Path (Join-Path $Repo ".scratch\demo\mutations\$Id.md") -Text $text
+}
+
+function Get-TestRecordPath
+{
+    param([Parameter(Mandatory)][string]$Repo, [Parameter(Mandatory)][string]$Id)
+
+    return Join-Path $Repo ".scratch\demo\mutations\$Id.md"
 }
 
 function New-MergeFixture
@@ -391,6 +509,148 @@ function Test-MergeTicketConflictExitsThreeAndContinueCommits
         Assert-Equal @($fixture.PreTip, $fixture.SourceHead) @((Get-TestRevision $fixture.Repo 'HEAD^1'), (Get-TestRevision $fixture.Repo 'HEAD^2'))
         Assert-Equal 'chore(01): merge ticket/01' ((Get-TestCommitMessage $fixture.Repo) -split "`n")[0]
         Assert-True (-not (Test-Path -LiteralPath (Join-Path $fixture.Repo '.git\MERGE_HEAD'))) 'MERGE_HEAD is left after the commit'
+    }
+    finally
+    {
+        Remove-MergeFixture $fixture
+    }
+}
+
+function Test-MergeTicketWritesTheVerdictLinesIntoTheMergeCommit
+{
+    Import-IpeForTest
+    Install-MergeSeams
+    $fixture = $null
+    try
+    {
+        $fixture = New-MergeFixture -IntegrationMoves
+        $state = New-MergeState
+        $result = Invoke-TestMerge -Fixture $fixture
+        Assert-Equal 0 $result.ExitCode
+        $sourceShort = Get-TestShortSha $fixture.Repo $fixture.SourceHead
+        $preShort = Get-TestShortSha $fixture.Repo $fixture.PreTip
+        Assert-Equal @($true, "merge of $sourceShort into $preShort") @($state.Mutations[0].AppendVerdicts, $state.Mutations[0].VerdictLabel)
+        Assert-Contains $result.Report 'mutation records match the merged tree (validated 2 edit(s) in 2 record(s): 0 failed, 0 stale)'
+        Assert-Contains $result.Report 'verdicts: written to 1 record(s) and staged for the merge commit'
+        # One commit, the merge, and it carries the verdict line of the record that ran and of no other.
+        Assert-Equal @($fixture.PreTip, $fixture.SourceHead) @((Get-TestRevision $fixture.Repo 'HEAD^1'), (Get-TestRevision $fixture.Repo 'HEAD^2'))
+        $committed = (Invoke-Git -Worktree $fixture.Repo -Arguments @('show', 'HEAD:.scratch/demo/mutations/m-other.md')).StdOut
+        Assert-True ($committed.EndsWith("# m-other`r`n- Verified 2026-01-01 at merge of $sourceShort into ${preShort}: red, 1 failed of 3 (Unit, filter none); restored.`r`n")) "the committed record has no verdict line: $committed"
+        Assert-Equal @() @((Invoke-Git -Worktree $fixture.Repo -Arguments @('diff', '--name-only', 'HEAD^1', 'HEAD', '--', '.scratch/demo/mutations/m-calc.md')).Lines)
+        Assert-Equal @() (Get-TestStatus $fixture.Repo)
+    }
+    finally
+    {
+        Remove-MergeFixture $fixture
+    }
+}
+
+function Test-MergeTicketFailedMutationsPutTheRecordsBackAndAbort
+{
+    Import-IpeForTest
+    Install-MergeSeams
+    $fixture = $null
+    try
+    {
+        $fixture = New-MergeFixture -IntegrationMoves
+        $state = New-MergeState -MutationExit 1
+        $record = Get-TestRecordPath $fixture.Repo 'm-other'
+        $before = [System.IO.File]::ReadAllBytes($record)
+        $result = Invoke-TestMerge -Fixture $fixture
+        Assert-Equal 1 $result.ExitCode
+        Assert-Equal 1 $state.Mutations.Count
+        Assert-Equal 'merge: FAIL (mutations m-other failed)' $result.Report[-1]
+        Assert-Equal $fixture.PreTip (Get-TestRevision $fixture.Repo)
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $fixture.Repo '.git\MERGE_HEAD'))) 'the merge is still in progress'
+        Assert-Equal $before ([System.IO.File]::ReadAllBytes($record))
+        Assert-Equal @() (Get-TestStatus $fixture.Repo)
+    }
+    finally
+    {
+        Remove-MergeFixture $fixture
+    }
+}
+
+function Test-MergeTicketRecordThatNoLongerMatchesExitsThreeAndContinueValidatesAgain
+{
+    Import-IpeForTest
+    Install-MergeSeams
+    $fixture = $null
+    try
+    {
+        # The ticket rewrites the line 'a + b' and re-points its own record; meanwhile main gained a record on that line.
+        $fixture = New-MergeFixture
+        $state = New-MergeState
+        Write-TestBytes -Path (Join-Path $fixture.Source 'src\Calc.cs') -Text "class Calc`r`n{`r`n    int Add(int a, int b) => b + a;`r`n    int Sub(int a, int b) => a - b;`r`n}`r`n"
+        Write-WorkflowRecord -Repo $fixture.Source -Id 'm-calc' -File 'src/Calc.cs' -Find 'b + a'
+        New-TempCommit -Repo $fixture.Source -Message 'feat(01): swap the operands'
+        Write-WorkflowRecord -Repo $fixture.Repo -Id 'm-late' -File 'src/Calc.cs' -Find 'a + b'
+        New-TempCommit -Repo $fixture.Repo -Message 'test(00): a record on Add'
+        $fixture.SourceHead = Get-TestRevision $fixture.Source
+        $fixture.PreTip = Get-TestRevision $fixture.Repo
+
+        $output = & $script:PwshPath -NoProfile -NonInteractive -File $script:IpeEntryPath Merge-Ticket -Integration $fixture.Repo -Source $fixture.Source -Id 01 -Feature demo -ConfigPath $fixture.Config 2>&1
+        Assert-Equal 3 $LASTEXITCODE
+        $text = ($output | ForEach-Object { "$_" }) -join "`n"
+        Assert-Contains $text 'no longer match the merged tree:'
+        Assert-Contains $text 'FAIL m-late: src/Calc.cs matches 0, expected 1'
+        Assert-Contains $text 'validated 3 edit(s) in 3 record(s): 1 failed, 0 stale'
+        Assert-Contains $text 'merge: STOPPED, left in progress. Re-point each record named above'
+        Assert-NotContains $text 'm-calc'
+        Assert-True (Test-Path -LiteralPath (Join-Path $fixture.Repo '.git\MERGE_HEAD')) 'MERGE_HEAD is missing after the stop'
+        Assert-Equal $fixture.PreTip (Get-TestRevision $fixture.Repo)
+
+        # -Continue validates again: nothing was re-pointed, so it stops again and runs no check.
+        $again = Invoke-TestMerge -Fixture $fixture -Continue
+        Assert-Equal 3 $again.ExitCode
+        Assert-Contains $again.Report 'FAIL m-late: src/Calc.cs matches 0, expected 1'
+        Assert-Equal 0 $state.Checks.Count
+        Assert-True (Test-Path -LiteralPath (Join-Path $fixture.Repo '.git\MERGE_HEAD')) 'MERGE_HEAD is missing after the second stop'
+
+        # A record that cannot be read stops the same way and keeps the merge.
+        Write-TestBytes -Path (Get-TestRecordPath $fixture.Repo 'm-late') -Text "# no front matter`r`n"
+        Invoke-TestGit -Repo $fixture.Repo -Arguments @('add', '.scratch/demo/mutations/m-late.md') | Out-Null
+        $unreadable = Invoke-TestMerge -Fixture $fixture -Continue
+        Assert-Equal 3 $unreadable.ExitCode
+        Assert-True (@($unreadable.Report | Where-Object { $_ -like 'FAIL *m-late.md: no front matter*' }).Count -eq 1) 'the unreadable record is not named'
+
+        Write-WorkflowRecord -Repo $fixture.Repo -Id 'm-late' -File 'src/Calc.cs' -Find 'b + a'
+        Invoke-TestGit -Repo $fixture.Repo -Arguments @('add', '.scratch/demo/mutations/m-late.md') | Out-Null
+        $result = Invoke-TestMerge -Fixture $fixture -Continue
+        Assert-Equal 0 $result.ExitCode
+        Assert-Contains $result.Report 'mutation records match the merged tree (validated 3 edit(s) in 3 record(s): 0 failed, 0 stale)'
+        Assert-Equal 1 $state.Checks.Count
+        # The re-pointed record differs from both parents, so it is the one that runs again.
+        Assert-Equal @('m-late') $state.Mutations[0].Only
+        Assert-Equal @($fixture.PreTip, $fixture.SourceHead) @((Get-TestRevision $fixture.Repo 'HEAD^1'), (Get-TestRevision $fixture.Repo 'HEAD^2'))
+        Assert-Contains (Invoke-Git -Worktree $fixture.Repo -Arguments @('show', 'HEAD:.scratch/demo/mutations/m-late.md')).StdOut '  b + a'
+        Assert-Equal @() (Get-TestStatus $fixture.Repo)
+    }
+    finally
+    {
+        Remove-MergeFixture $fixture
+    }
+}
+
+function Test-MergeRecordCheckCountsAMissingFileAsAFailedRecord
+{
+    Import-IpeForTest
+    $fixture = $null
+    try
+    {
+        $fixture = New-MergeFixture
+        Write-WorkflowRecord -Repo $fixture.Repo -Id 'm-gone' -File 'src/Gone.cs' -Find 'x'
+        $check = Invoke-IpePrivate -ScriptBlock {
+            param($Directory, $Tree, $ConfigPath)
+            Test-IpeMergeRecords -Directory $Directory -Tree $Tree -Config (Import-IpeConfig -ConfigPath $ConfigPath)
+        } -ArgumentList @((Join-Path $fixture.Repo '.scratch\demo\mutations'), $fixture.Repo, $fixture.Config)
+        Assert-Equal $false $check.Passed
+        Assert-Equal @('FAIL m-gone: src/Gone.cs not found', 'validated 3 edit(s) in 3 record(s): 1 failed, 0 stale') $check.Report
+        $none = Invoke-IpePrivate -ScriptBlock {
+            param($Directory, $Tree, $ConfigPath)
+            Test-IpeMergeRecords -Directory $Directory -Tree $Tree -Config (Import-IpeConfig -ConfigPath $ConfigPath)
+        } -ArgumentList @((Join-Path $fixture.Repo '.scratch\other\mutations'), $fixture.Repo, $fixture.Config)
+        Assert-Equal $true $none.Passed
     }
     finally
     {
