@@ -23,13 +23,13 @@ Ticket: <read-only tracker lookup including pinned location and ID>. Spec: <spec
 User decisions that bind this ticket: <pointers>. If the ticket or a decision reads differently from what the code
 shows you, stop and report it as a user decision needed.
 
-Use the rules file's **Implementation and repairs** section for the pre-edit change impact note and for repairs.
+Follow **Implementation and repairs** in the rules file. Refresh **Change impact** before the first edit of each repair batch, including follow-ups.
 For its ownership or interface trigger, read <absolute codebase-design SKILL.md>. Follow Checks and Reviews.
 Report READY FOR REVIEW with integration base, clean candidate HEAD, build and focused results, sensitivity
 evidence, pending joint proof and dated handoff with Friction list.
 For each repair batch include the finding IDs and focused evidence for the new HEAD. Wait for root's review decision.
-When root opens the verification window, follow **Verification evidence** and report READY TO MERGE only with
-the passing full-check record for that reviewed HEAD and an updated handoff. If verification needs a code change, report the failure to root for repair review.
+When root opens the verification window, follow **Mutations** and **Verification evidence**. Report READY TO MERGE only with
+the baseline comparison, passing full-check record for that reviewed HEAD and an updated handoff. If verification needs a code change, report the failure to root for repair review.
 ```
 
 For a split ticket's code track, add: "You are the code track; the host tracks are <agent names and hosts>. Send each
@@ -83,13 +83,13 @@ that cost time, failed unexpectedly or broke a rule, one line each).
 
 ## Ticket review
 
-Root launches `code-review` independently of the implementer. For full reviews use the level and scope from SKILL.md with `--base <base-sha> <head-sha> --max-findings all`. For a bounded repair use the rules file's **Reviews** section and [repair review](../code-review/references/repair-review.md) instead of a level. Include these pointers:
+Root launches `code-review` independently of the implementer. For full reviews use the level and scope from SKILL.md with `--base <base-sha> <head-sha> --max-findings all`. For a bounded repair use the rules file's **Reviews** section instead of a level. Give the reviewer the full [repair assignment](../code-review/references/repair-review.md#assignment-and-result). Include these pointers:
 
 ```
 Ticket <tracker ID>: <read-only tracker lookup including pinned location and ID>. Spec: <spec path>. Rules: <rules file>.
-Scope: <ticket criteria | interactions between named tickets only | complete spec | repair IDs>.
+Scope: <ticket criteria | interactions between named tickets only | complete spec | repair IDs and affected guarantees>.
 Evidence: <checks and handoff>. For repairs: <previous report and focused results>.
-Within the assigned scope, challenge any change impact note against the requirements and affected callers.
+Within scope, establish the affected callers independently and challenge the impact note against the requirements.
 The note is context, not a limit on what to check.
 ```
 

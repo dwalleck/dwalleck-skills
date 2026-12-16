@@ -2614,7 +2614,7 @@ function Format-IpeRunCounts
     return "total $($summary.Total), passed $($summary.Succeeded), failed $($summary.Failed), skipped $($summary.Skipped), exit $($Run.ExitCode)"
 }
 
-function Get-IpeTrxResults
+function Read-IpeTrx
 {
     param([Parameter(Mandatory)][string]$Path)
 
@@ -2631,6 +2631,14 @@ function Get-IpeTrxResults
         $reader.Dispose()
     }
 
+    return $document
+}
+
+function Get-IpeTrxResults
+{
+    param([Parameter(Mandatory)][string]$Path)
+
+    $document = Read-IpeTrx $Path
     $results = [System.Collections.Generic.List[object]]::new()
     foreach ($node in $document.GetElementsByTagName('UnitTestResult'))
     {
@@ -3315,6 +3323,7 @@ function Test-IpeMutationRecords
     $all = [System.Collections.Generic.List[string]]::new()
     $failLines = [System.Collections.Generic.List[string]]::new()
     $failedIds = [System.Collections.Generic.List[string]]::new()
+    $failures = @{}
     $checked = 0
     $mismatched = 0
     $validated = 0
@@ -3357,7 +3366,9 @@ function Test-IpeMutationRecords
             if (-not $failedIds.Contains($record.Id))
             {
                 $failedIds.Add($record.Id)
+                $failures[$record.Id] = [System.Collections.Generic.List[string]]::new()
             }
+            $failures[$record.Id].Add($line)
         }
     }
 
@@ -3379,8 +3390,122 @@ function Test-IpeMutationRecords
 
     return [pscustomobject]@{
         ExitCode = if ($mismatched -eq 0) { 0 } else { 1 }; Records = $Records; Checked = $checked; Mismatched = $mismatched
-        FailedIds = $failedIds.ToArray(); FailLines = $failLines.ToArray(); CountLine = $countLine; Report = $report.ToArray()
+        FailedIds = $failedIds.ToArray(); Failures = $failures; FailLines = $failLines.ToArray(); CountLine = $countLine; Report = $report.ToArray()
     }
+}
+
+function Get-IpeMutationInventory
+{
+    param($Tree, $Config)
+
+    $template = $Config.MutationSpecDir.Replace('\','/').TrimEnd('/')
+    if (!$template.Contains('{feature}')) { throw 'Mutation comparison requires a {feature} directory template' }
+    $pattern = '^' + [regex]::Escape($template).Replace([regex]::Escape('{feature}'), '([^/]+)') + '/[^/]+\.md$'
+    $paths = Split-IpeNul (Invoke-Git $Tree @('ls-files','-z','--cached')).StdOut
+    $features = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($path in $paths)
+    {
+        if ($path -match $pattern) { [void]$features.Add($Matches[1]) }
+    }
+
+    $inventory = [ordered]@{}
+    foreach ($slug in $features)
+    {
+        Assert-IpeName $slug Feature
+        $dir = Join-IpeTreePath $Tree $template.Replace('{feature}', $slug)
+        # A missing target is a per-edit failure, not a reason to stop reading the feature.
+        $records = Read-IpeMutationRecords -Directory $dir -Tree $Tree -Config $Config -AllowMissingFiles
+        $check = Test-IpeMutationRecords -Records $records -Parsed $records.Count -Directory $dir
+        foreach ($record in $records)
+        {
+            $key = "${slug}:$($record.Id)"
+            $inventory.Add($key, [pscustomobject]@{
+                Feature = $slug; Record = $record; Failure = $check.Failures[$record.Id] -join '; '
+            })
+        }
+    }
+    return $inventory
+}
+
+function Compare-MutationBaseline
+{
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$Worktree,
+        [Parameter(Mandatory)][string]$Integration,
+        [Parameter(Mandatory)][ValidatePattern('^[0-9a-f]{40}\z')][string]$Base,
+        [Parameter(Mandatory)][string[]]$Feature,
+        [string[]]$Required = @(),
+        [string]$ConfigPath
+    )
+
+    foreach ($slug in $Feature) { Assert-IpeName $slug Feature }
+    Assert-IpeAbsolutePath $Worktree Worktree
+    Assert-IpeAbsolutePath $Integration Integration
+    $config = Resolve-IpeConfig -Worktree $Worktree -ConfigPath $ConfigPath
+    $head = Get-IpeHead $Worktree
+    $checkPins = {
+        if ((Get-IpeHead $Integration) -cne $Base -or (Get-IpeHead $Worktree) -cne $head) { throw 'Mutation comparison pin mismatch' }
+        foreach ($tree in $Integration, $Worktree)
+        {
+            $journal = Join-Path (Join-IpeTreePath $tree $config.LogDir) $script:MutationJournalName
+            if (Test-Path -LiteralPath $journal) { throw 'Restore the interrupted mutation before comparison' }
+            if ((Get-IpeDirtyPaths -Worktree $tree -Config $config -NoOptionalLocks).Count) { throw 'Mutation comparison requires clean checkouts' }
+        }
+    }
+    & $checkPins
+    $null = Invoke-Git $Worktree @('merge-base','--is-ancestor',$Base,$head)
+    $before = Get-IpeMutationInventory $Integration $config
+    $after = Get-IpeMutationInventory $Worktree $config
+    foreach ($key in $Required)
+    {
+        if (!$after.Contains($key) -or $after[$key].Record.Status -eq 'stale') { throw "Missing or stale required mutation: $key" }
+    }
+    $report = [System.Collections.Generic.List[string]]::new()
+    $report.Add("mutation applicability: $Base ($($before.Count) records) -> $head ($($after.Count) records)")
+    $historical = [System.Collections.Generic.List[string]]::new()
+    $blocking = [System.Collections.Generic.List[string]]::new()
+    foreach ($key in $before.Keys)
+    {
+        if (!$after.Contains($key))
+        {
+            $blocking.Add($key)
+            $report.Add("BLOCK $key removed; retain the record with its retirement reason")
+        }
+        elseif ($after[$key].Record.Status -eq 'stale')
+        {
+            if ($before[$key].Record.Status -ne 'stale') { $report.Add("retired $key (review staleReason)") }
+        }
+        elseif ($before[$key].Failure -and !$after[$key].Failure) { $report.Add("restored $key") }
+    }
+    # Reuse the execution selector's hunk rules. Editing an unrelated function in the same file is not enough.
+    $targets = @($after.Values | Where-Object Failure | ForEach-Object { $_.Record.Edits.File } | Sort-Object -Unique)
+    if ($targets.Count) { $changes = Get-IpeDiffHunks -Worktree $Worktree -From $Base -Pathspec $targets }
+    $blobs = @{}
+    foreach ($key in $after.Keys)
+    {
+        $item = $after[$key]
+        if (!$item.Failure) { continue }
+        $record = $item.Record
+        if ($item.Feature -notin $Feature -and $key -notin $Required -and $before.Contains($key) -and
+            $before[$key].Failure -ceq $item.Failure -and
+            [IO.Path]::GetFileName($before[$key].Record.RecordPath) -ceq [IO.Path]::GetFileName($record.RecordPath) -and
+            (Get-FileHash -LiteralPath $before[$key].Record.RecordPath).Hash -ceq (Get-FileHash -LiteralPath $record.RecordPath).Hash -and
+            !(Get-IpeAffectedReason -Record $record -Tree $Worktree -Files $changes -Blobs $blobs))
+        {
+            $historical.Add($key)
+            $report.Add("HISTORICAL $key $($item.Failure)")
+        }
+        else
+        {
+            $blocking.Add($key)
+            $report.Add("BLOCK $key $($item.Failure)")
+        }
+    }
+    & $checkPins
+    $report.Add("$($blocking.Count) blocking; $($historical.Count) historical failures (not passes); no mutations executed")
+    return [pscustomobject]@{ ExitCode = [int]($blocking.Count -gt 0); Historical = $historical.ToArray()
+        Blocking = $blocking.ToArray(); Report = $report.ToArray() }
 }
 
 function Get-IpeDiffHunks
@@ -3487,6 +3612,7 @@ function Get-IpeAffectedReason
                 continue
             }
 
+            if ($entry.Deleted) { return "$($edit.File) was removed since the ref" }
             if ($entry.Added)
             {
                 return "$($edit.File) was added since the ref"
@@ -4554,7 +4680,8 @@ function Invoke-Mutations
         }
     }
 
-    $records = Read-IpeMutationRecords -Directory $specDirectory -Tree $tree -Config $config
+    # Unselected historical targets may no longer exist. Still parse every record and validate selected targets.
+    $records = Read-IpeMutationRecords -Directory $specDirectory -Tree $tree -Config $config -AllowMissingFiles:($Only.Count -gt 0 -or !!$AffectedSince)
     $selected = Select-IpeMutationRecords -Records $records -Only $Only
     if ($AffectedSince)
     {
@@ -4575,6 +4702,14 @@ function Invoke-Mutations
         return $validation
     }
 
+    foreach ($record in $selected)
+    {
+        if ($record.Status -eq 'stale') { continue }
+        foreach ($edit in $record.Edits)
+        {
+            if (![IO.File]::Exists($edit.Path)) { throw (New-IpeRecordError -Path $record.RecordPath -Problem "file not found: $($edit.File)") }
+        }
+    }
     if ($AffectedSince -and $selected.Count -eq 0)
     {
         $report.Add('mutations: pass (no record is affected, nothing run)')
@@ -6971,6 +7106,59 @@ function ReviewBundle
     }
 }
 
+function Get-IpeTrxFingerprint
+{
+    param([string]$Path)
+    $run = (Read-IpeTrx $Path).DocumentElement
+    $summary = $run.ResultSummary
+    $counts = $summary.Counters
+    if ($run.LocalName -cne 'TestRun' -or $summary.outcome -cnotin 'Completed','Passed' -or
+        [int]$counts.total -le 0 -or $counts.total -ne $counts.passed -or $counts.total -ne $counts.executed)
+    {
+        throw "Incomplete or unsuccessful TRX: $Path"
+    }
+    $definitions = [System.Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+    foreach ($test in $run.TestDefinitions.ChildNodes)
+    {
+        if ($test.LocalName -cne 'UnitTest' -or !$test.id -or !$test.TestMethod.GetAttribute('className') -or
+            !$test.TestMethod.GetAttribute('name') -or !$definitions.TryAdd($test.id, $test.TestMethod))
+        {
+            throw "Missing or duplicate TRX definition: $Path"
+        }
+    }
+    $rows = [System.Collections.Generic.List[string]]::new()
+    foreach ($result in $run.Results.ChildNodes)
+    {
+        $method = $null
+        if ($result.LocalName -cne 'UnitTestResult' -or $result.outcome -cne 'Passed' -or !$result.testName -or
+            !$definitions.Remove($result.testId, [ref]$method)) { throw "Unmatched, duplicate or unsuccessful TRX result: $Path" }
+        $rows.Add((ConvertTo-Json -Compress -InputObject @($result.testId, $method.GetAttribute('className'), $method.GetAttribute('name'), $result.testName)))
+    }
+    if ($definitions.Count -or $rows.Count -ne [int]$counts.total) { throw "Incomplete TRX identity coverage: $Path" }
+    $rows.Sort([StringComparer]::Ordinal)
+    $bytes = [Text.Encoding]::UTF8.GetBytes($rows -join "`n")
+    return [pscustomobject]@{ Count = $rows.Count; Sha256 = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)) }
+}
+
+function Compare-TrxIdentity
+{
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][ValidateCount(2, [int]::MaxValue)][string[]]$Paths)
+
+    $seen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $first = $null
+    foreach ($path in $Paths)
+    {
+        Assert-IpeAbsolutePath $path Paths
+        if (!$seen.Add((Get-IpeNormalPath $path))) { throw 'Expected distinct TRX paths' }
+        $identity = Get-IpeTrxFingerprint $path
+        if (!$first) { $first = $identity }
+        elseif ($first.Sha256 -cne $identity.Sha256) { throw "TRX identities differ: $($Paths[0]) and $path" }
+    }
+    return [pscustomobject]@{ ExitCode = 0; Count = $first.Count; Sha256 = $first.Sha256
+        Report = @("$($first.Count) test identities match in $($Paths.Count) passed reports; SHA256 $($first.Sha256)") }
+}
+
 function Save-VerificationEvidence
 {
     [CmdletBinding()]
@@ -7021,6 +7209,22 @@ function Save-VerificationEvidence
     return [pscustomobject]@{ ExitCode = 0; Directory = $directory; Manifest = $manifest; Report = @($manifest) }
 }
 
+function Save-WorkflowEvidence
+{
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$Payload,
+        [Parameter(Mandatory)][string]$Root,
+        [Parameter(Mandatory)][ValidatePattern('^[0-9a-f]{40}\z')][string]$Revision,
+        [Parameter(Mandatory)][ValidatePattern('^[0-9a-f]{16}\z')][string]$PlanId,
+        [string]$PhaseRoot,
+        [string[]]$Phases = @(),
+        [string[]]$Files = @()
+    )
+    . (Join-Path $script:ModuleRoot 'LocalWorkflow.ps1')
+    Save-IpeWorkflowEvidence @PSBoundParameters
+}
+
 # Keep the optional Parallels runner out of the normal command load path.
 function Invoke-LocalWorkflow
 {
@@ -7043,6 +7247,9 @@ function Invoke-LocalWorkflow
 
 Export-ModuleMember -Function @(
     'Save-VerificationEvidence'
+    'Save-WorkflowEvidence'
+    'Compare-TrxIdentity'
+    'Compare-MutationBaseline'
     'Invoke-LocalWorkflow'
     'Invoke-Git'
     'Search-Worktree'

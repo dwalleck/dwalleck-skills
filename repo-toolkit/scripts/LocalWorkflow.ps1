@@ -140,6 +140,93 @@ function Invoke-IpeWorkflowLeg
         lint = 'pass'; events = $events; checks = $plan.checks; finished = [datetime]::UtcNow.ToString('o') }
 }
 
+# Run separately on each host after the workflow. A failed inspection must not erase a completed leg.
+function Save-IpeWorkflowEvidence
+{
+    param($Payload, $Root, $Revision, $PlanId, $PhaseRoot, [string[]]$Phases = @(), [string[]]$Files = @())
+    Assert-IpeAbsolutePath $Payload Payload
+    Assert-IpeAbsolutePath $Root Root
+    $plan = Get-Content -LiteralPath (Join-Path $Payload 'plan.json') -Raw | ConvertFrom-Json
+    if ($plan.id -cne $PlanId -or $plan.revision -cne $Revision) { throw 'Workflow evidence pin mismatch' }
+    $repo = Join-Path $Payload 'repo'
+    Assert-IpeWorkflowPin $repo $Revision $plan.tree
+    $source = Get-IpeNormalPath $Payload
+    $destination = Get-IpeNormalPath $Root
+    if ((Test-IpeSamePath $source $destination) -or $null -ne (ConvertTo-IpeRepoPath -Roots @($source) -Path $destination))
+    {
+        throw 'Keep the private archive outside the disposable payload'
+    }
+    if ($PhaseRoot -or $Phases.Count -or $Files.Count)
+    {
+        if (!$PhaseRoot -or !$Files.Count -or $Phases.Count -lt 2) { throw 'Supply PhaseRoot, at least two Phases and Files together' }
+        if ($PhaseRoot -cnotmatch '^[.\w-]+(?:/[.\w-]+)*$' -or $PhaseRoot.Split('/') -contains '..') { throw 'Expected a relative phase directory' }
+        foreach ($file in $Files)
+        {
+            if ($file -cnotmatch '^(?:[.\w-]+/)*[.\w*-]+$' -or $file.Split('/') -contains '..') { throw "Expected a relative file selector: $file" }
+        }
+    }
+
+    $platform = if ($IsWindows) { 'windows' } elseif ($IsMacOS) { 'macos' } else { 'local' }
+    $groups = [ordered]@{}
+    $logFiles = @('plan.json','logs/pull_request.json','logs/push.json')
+    $labels = @('lint','pull_request','push')
+    for ($i = 0; $i -lt $plan.checks.Count; $i++) { $labels += "check-$i" }
+    foreach ($label in $labels) { $logFiles += "logs/$label.log", "logs/$label.log.stderr" }
+    $groups.Add('logs', @{Source=$Payload; Files=$logFiles})
+    foreach ($phase in $Phases)
+    {
+        if ($phase -cnotmatch '^[a-z][a-z0-9-]{0,29}\z') { throw "Expected a short phase label: $phase" }
+        $groups.Add($phase, @{Source=(Join-Path $repo "$PhaseRoot/$phase"); Files=$Files})
+    }
+
+    $report = [System.Collections.Generic.List[string]]::new()
+    $manifests = [System.Collections.Generic.List[string]]::new()
+    $suites = @{}
+    $failed = $false
+    foreach ($name in $groups.Keys)
+    {
+        $group = $groups[$name]
+        $found = [ordered]@{}
+        foreach ($selector in $group.Files)
+        {
+            try
+            {
+                $path = Join-Path $group.Source $selector
+                $matchesFound = @(Get-ChildItem -LiteralPath ([IO.Path]::GetDirectoryName($path)) -File -Force `
+                    -Filter ([IO.Path]::GetFileName($path)) -ErrorAction Stop)
+                if ($matchesFound.Count -ne 1) { throw "expected one file, found $($matchesFound.Count)" }
+                $found.Add($selector, $matchesFound[0].FullName)
+            }
+            catch { $failed = $true; $report.Add("FAIL $name $selector : $($_.Exception.Message)") }
+        }
+        if (!$found.Count) { continue }
+        try
+        {
+            $saved = Save-VerificationEvidence -Root $Root -Stage "$platform-$name" -Revision $Revision -Paths @($found.Values)
+            $manifests.Add($saved.Manifest)
+            $report.Add($saved.Manifest)
+            foreach ($selector in $found.Keys)
+            {
+                if ($selector -notlike '*.trx') { continue }
+                $suites[$selector] += @(Join-Path $saved.Directory ([IO.Path]::GetFileName($found[$selector])))
+            }
+        }
+        catch { $failed = $true; $report.Add("FAIL $name archive: $($_.Exception.Message)") }
+    }
+    foreach ($selector in $suites.Keys)
+    {
+        if ($suites[$selector].Count -ne $Phases.Count) { continue } # Missing archives already reported.
+        try
+        {
+            $comparison = Compare-TrxIdentity -Paths $suites[$selector]
+            $report.Add("$selector : $($comparison.Report)")
+        }
+        catch { $failed = $true; $report.Add("FAIL $selector : $($_.Exception.Message)") }
+    }
+    Assert-IpeWorkflowPin $repo $Revision $plan.tree
+    return [pscustomobject]@{ ExitCode = [int]$failed; Report = $report.ToArray(); Manifests = $manifests.ToArray() }
+}
+
 function Start-IpeLocalWorkflow
 {
     param($Worktree, $Revision, $Workflow, $Job, [string[]]$RequiredSteps, [string[]]$Checks = @(), $Vm, $Share, $Out)
@@ -182,7 +269,7 @@ function Start-IpeLocalWorkflow
     $null = Invoke-Git $Worktree @('clone','--quiet','--bare','--depth=1','--single-branch','--no-tags',[uri]::new($Worktree).AbsoluteUri,$source)
     $null = Invoke-Git $source @('config','--remove-section','remote.origin')
     if ((Invoke-Git $source @('rev-parse','HEAD')).StdOut.Trim() -cne $Revision) { throw 'Source moved while cloning' }
-    foreach ($file in 'ipe.psm1','LocalWorkflow.ps1','WorkflowGuest.ps1')
+    foreach ($file in 'ipe.ps1','ipe.psm1','LocalWorkflow.ps1','WorkflowGuest.ps1')
     {
         Copy-Item -LiteralPath (Join-Path $script:ModuleRoot $file) -Destination $payload
     }

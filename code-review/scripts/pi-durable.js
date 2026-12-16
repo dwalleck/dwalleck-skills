@@ -24,9 +24,11 @@ if (stage === 'verify') {
     verdict: {type: 'string', enum: ['RESOLVED', 'OPEN', 'UNCERTAIN']}, evidence: text});
   schema = record({checks: {type: 'array', items: check}, regressionEvidence: text, findings});
 }
+const tools = ['read', 'grep', 'find', 'ls', 'ask', 'report'];
+// The Lens loader can enable writes; lsp_navigation itself can apply edits.
+if (args.lens === true) tools.push('symbol_search', 'read_symbol', 'read_enclosing', 'module_report');
 const results = await runs.all(jobs.map(({key, task}) => ({
-  key, task, agent: 'reviewer', cwd, isolation: 'none', writer: false,
-  tools: ['read', 'grep', 'find', 'ls', 'ask', 'report'], schema
+  key, task, agent: 'reviewer', cwd, isolation: 'none', writer: false, tools, schema
 })));
 // A resumed call can finish normally with just an acknowledgment. Require a report.
 if (results.length !== jobs.length) throw new Error('Incomplete review batch');

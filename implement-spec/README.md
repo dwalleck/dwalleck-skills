@@ -8,7 +8,7 @@ Adapted from [Matt Pocock’s original `implement-spec` skill](https://github.co
 
 1. **Work out what can start.** The coordinating agent reads the spec, checks the tickets against the existing code, and follows dependencies in the issue tracker. It brings unresolved requirements to you before work starts on the affected tickets. Independent work can continue while a decision is pending.
 
-2. **Implement tickets in parallel where possible.** Each implementer works on a separate branch in its own Git worktree. It starts with a test that demonstrates the required behavior, writes the code to make it pass, and runs focused checks. Before requesting review, it brings its branch up to date with the integration branch.
+2. **Advance independent tickets in parallel through implementation, review and repair.** Each implementer works on a separate branch in its own Git worktree. It traces affected callers and behavior before editing, starts with a test that demonstrates the required behavior, writes the code to make it pass, and runs focused checks. Before requesting review, it brings its branch up to date with the integration branch.
 
 3. **Review each change against its requirements.** Independent reviewers check whether the implementation meets the ticket’s acceptance criteria and whether the tests would catch incorrect behavior. The implementer fixes blocking findings, and another reviewer verifies the fixes. The full project checks run on the reviewed revision before it can merge.
 
@@ -20,7 +20,7 @@ Adapted from [Matt Pocock’s original `implement-spec` skill](https://github.co
 
 ## Detailed workflow
 
-**Ready for review** means the candidate builds and focused checks pass. **Ready to merge** means independent review is complete, blockers are resolved, and the full check passes on the reviewed revision. A single reviewer checks bounded repairs. After two unsuccessful repair rounds, the orchestrator stops to reassess.
+**Ready for review** means the candidate builds and focused checks pass. **Ready to merge** means independent review is complete, blockers are resolved, and the full check passes on the reviewed revision. A single reviewer checks the fixes and challenges the affected guarantees across callers. The verification window serializes final checks and integration. The mutation comparison distinguishes unchanged, unrelated historical failures from blocking discrepancies. After two unsuccessful repair rounds, the orchestrator stops to reassess.
 
 The diagram follows one ticket at a time. Independent tickets can run in parallel. Later reviews use the same repair and verification steps. A single-ticket run can reuse its review only when the orchestrator proves equivalent coverage; it still runs post-merge checks.
 
@@ -56,7 +56,7 @@ flowchart TD
         L{Two unsuccessful repair rounds?}
         M[Repair and repeat affected checks]
         N[One independent reviewer checks fixes and regressions]
-        O[Track outstanding non-blocking findings]
+        O[Record dispositions and required follow-ups]
     end
 
     subgraph Integration["5. Verification and Integration"]

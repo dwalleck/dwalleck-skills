@@ -36,7 +36,9 @@ line came from a retro of an earlier run.
 
 ## Implementation and repairs
 
-- **Change impact.** For behavior changes, add a few lines to the existing handoff after exploration and before editing tests or implementation. What changes for which callers? What must they still be able to rely on? What stays out of scope? Trace the paths where partial success, failure, cancellation or cleanup could change the answer. Use relevant project standards to choose examples. Identify the existing tests that protect those guarantees, any gaps, and what observable result would expose a regression. Group equivalent cases. Update the note if a consequential assumption changes. Proceed without routine approval; raise unresolved decisions as usual.
+- **Change impact.** For behavior changes and each repair batch, explore first, then add or refresh a few lines in the existing handoff before editing tests or implementation. State what changes for which callers, what must hold and what stays out of scope. Group equivalent cases; update consequential assumptions as they change. Proceed without routine approval; raise unresolved decisions as usual.
+  - **Structure:** Find affected callers and implementations. Prefer semantic references from the declaration when available; inspect actual uses. Supplement with text search for indirect paths such as generated bindings, SQL, configuration and scripts. Fall back to search and source reads if navigation is unavailable, partial or empty. An empty result alone cannot establish that there are no callers.
+  - **Behavior:** Trace each materially different path to its observable outcome. What can succeed independently? Which failures can coexist? Can an early return, cancellation or cleanup hide another result? Use project standards and realistic caller scenarios. Name the protective tests, gaps and an observation that distinguishes each material regression from correct behavior or a failure for the wrong reason.
 - **Enforcement changes only.** In that note, state the rule, where it takes effect and which operating assumptions it relies on. Name an outcome observable independently of the guard and a negative control that would expose lost enforcement. Prefer checking what the consumer actually used over listing possible overrides. Distinguish supported mistakes from deliberate circumvention without narrowing any security or acceptance requirement.
 - **Fix the cause.** A verified finding establishes the problem, not the proposed solution. For related findings, identify the shared guarantee before patching. Where was it lost, and which callers need it? If the current representation cannot express it or several callers reconstruct the same decision, use `codebase-design` to reconsider ownership and the interface. Prefer an existing owner when it fits. Keep the repair within the approved contract and trace each finding through the fix.
 
@@ -62,6 +64,7 @@ line came from a retro of an earlier run.
 
 ## Verification window
 
+- **Scheduling:** Advance independent lanes through implementation, review and repair as soon as eligible. A pending merge in another lane is not a dependency. Serialize only the verification window and operations that actually share an exclusive resource or require a predecessor's result.
 - Before final checks, root verifies both checkouts are clean and the reviewed candidate contains the current integration tip. Announce the reserved branch, ticket, integration SHA and candidate SHA/tree; record them in the existing ledger. Queue unrelated merges and edits to that checkout (including docs). Other worktrees can continue. This is coordination, not a Git lock.
 - Recheck the pins and clean state before merging. On drift, stop the merge, preserve results, reconcile the delta and repeat invalidated review and checks. Keep exact-tree requirements even for docs. Release the window after the merge and required post-merge checks, or explicitly abandon it and record why if blocked or pausing. Release is not acceptance. Recheck before reserving again.
 
@@ -90,8 +93,7 @@ line came from a retro of an earlier run.
   (`Invoke-Mutations -AffectedSince <base>` selects these); or the change edits an assertion in a test the record's
   filter names (name those with `-Only`). A changed fixture, helper, call site or signature in a test class, a new
   test in it, and an edit elsewhere in the record's file do not make a record affected.
-- Before reporting ready to merge, run `Invoke-Mutations -ValidateOnly` for every feature with records: it proves each `find`
-  still matches and prints only the failures.
+- During the verification window, before ready to merge, run `Compare-MutationBaseline -Worktree <candidate> -Integration <clean integration> -Base <reserved SHA> -Feature <candidate slugs>` once across the tracked inventory. Add `-Required 'feature:id,...'` for additional required records, including those protecting changed assertions. Check both reported pins. Block new, changed, in-scope or affected discrepancies and incomplete comparisons. Account for historical failures separately under project policy; they are neither passes nor authority to ignore an affected guarantee. Preserve the report. Applicability never replaces sensitivity checks. Keep `Merge-Ticket`'s feature check.
 - Check a ticket's mutations into the repo's mutation spec directory in the ticket's last code commit, in a form the
   run's mutation runner reads (file, original text, mutated text, expected match count, test filter), so mergers
   rerun them instead of rewriting them. The runner is `Invoke-Mutations`, and the record format is its front matter
@@ -111,14 +113,14 @@ line came from a retro of an earlier run.
 - A review in the implementer's own context is a self-check, not a review. A ticket's independent review comes from
   root (the `code-review` skill, `max --max-findings all`), outside the implementer's context.
 - Root records the project's review acceptance rule and follow-up procedure here before dispatch. Apply them to
-  every review, including repairs. Preserve the verdict; record the disposition separately, with its reason and
-  repair evidence or verified tracker ID. Only root writes follow-ups. Hold closure if required tracking is missing.
+  every review, including repairs. Preserve the verdict; record each disposition and reason separately, with
+  repair evidence or a verified tracker ID where required. Only root writes follow-ups. Hold closure if required tracking is missing.
   Without a project disposition policy, fix every confirmed finding before merge unless the user records an exception.
   Mergers stop on unresolved blockers.
 - **Bounded repairs:** batch the requested changes. Root runs `code-review repair --base <last-reviewed-sha>
   --findings <prior-report> <repaired-sha>` once per batch with the assigned IDs and focused evidence. Use one
-  fresh independent reviewer for all fixes and regressions, not a new level review. Preserve the original findings
-  and append dispositions. For a new architectural decision, materially expanded scope, changed integration base
+  fresh independent reviewer to check all fixes and challenge the affected guarantees across callers, not a new
+  level review. Preserve the original findings and append dispositions. For a new architectural decision, materially expanded scope, changed integration base
   or invalid prior coverage, require a full review of the affected area against the current base instead.
 - **Convergence:** stop the repair loop when every blocker has an independently verified resolution and no new
   blocker remains. Record non-blocking follow-ups under the project policy; they do not start another round.

@@ -11,10 +11,26 @@ Pin the engine, runtime state location, integration start SHA, authorized scope,
 ## Durable Subagents
 
 - Use a dedicated `DSA_HOME` when a global hold would interfere with other work. Set it **before starting Pi** and reuse it on recovery. Each home has its own `config.json`; use `{"exactCapture":false}` when the parent payload must not be copied. Use fresh contexts, never an exact fork. Do not move an active run into a new home.
-- Root allocates worktrees with `New-TicketWorktree`. Launch one writer per existing tree, e.g. `subagents({action:"run", request:"<run>.<ticket>.impl.1", key:"impl", agent:"worker", cwd:"<absolute ticket tree>", isolation:"none", writer:true, once:true, task:"<filled brief>"})`. The brief explicitly permits scoped toolkit commits, names the integration base and tells the agent to checkpoint and ask on ambiguity. Allow time for the full verification. `once` makes an interrupted, unconfirmed tool effect unknown; it does not make external writes transactional.
+- Root allocates worktrees with `New-TicketWorktree`. Launch one writer per existing tree using the [implementation call](#implementation-call). The brief explicitly permits scoped toolkit commits, names the integration base and tells the agent to checkpoint and ask on ambiguity. Allow time for the full verification. `once` makes an interrupted, unconfirmed tool effect unknown; it does not make external writes transactional.
 - Save the precise submission and returned `wid` or pending `submitted.rid`. A pending receipt is not permission to relaunch. Use the same `request` and unchanged inputs only for a retry of that submission. Each new action needs a distinct ID. Use `subagents({action:"status",wid,full:true})` to reconcile; address individual calls as `<wid>/<key>`. Wait for completion/question notices instead of polling.
 - A worker asks via `ask`. Record `wid`, key, question ID and revision. Only after an authorized decision, use `subagents({action:"send",to:"<wid>/<key>",kind:"answer",qid,rev,message:"<numbered decision>"})`. Verify delivery. `steer` can interrupt an open question. For review repairs on a finished writer use `send` with `kind:"follow-up"` and record the new generation. A follow-up is a new action, not a replay of the original gate.
 - Root invokes the [Pi review route](../code-review/references/pi-route.md) for level reviews and [repair mode](../code-review/references/repair-review.md) for bounded fixes. A repair reviewer is a fresh read-only call, not a follow-up on the writer. Check the actual deliverables: correct source pin, complete review reports, required test records, and handoff. A successful run with just an acknowledgment is **incomplete**. Do not automate merge or tracker closure from a runtime completion event.
+
+### Implementation call
+
+When pi-lens is installed for the worker, request navigation on the initial writer call so it is available for repair follow-ups. `tools` replaces the worker's list: preserve its authorized tools (stock worker shown), never broaden a restricted role. Without Lens, omit `tools` and use the worker defaults. Keep the [reviewer allow-list](../code-review/references/pi-route.md#pin-the-evidence) separate.
+
+```js
+subagents({action:"run", request:"<run>.<ticket>.impl.1", key:"impl", agent:"worker",
+  cwd:"<absolute ticket tree>", isolation:"none", writer:true, once:true,
+  tools:["read","grep","find","ls","bash","edit","write","ask","report",
+    "pi_lens_activate_tools","lsp_navigation","symbol_search","read_symbol","read_enclosing","module_report"],
+  task:"<filled brief>"})
+```
+
+Add this implementation guidance under **Change impact** in the run rules when Lens is available:
+
+> In the assigned worktree use `lsp_navigation` with `operation:"references"`, the declaration's absolute `path`, `line` and `symbol`. If unlisted, try `pi_lens_activate_tools({tools:["lsp_navigation"]})`. Use `implementation` or call hierarchy where supported. Use only read operations for exploration. `symbol_search`, `read_symbol` and `read_enclosing` narrow source reads; `module_report` blast radius is supplementary. Respect project trust and use the text fallback if blocked or incomplete.
 
 ### Hold and resume
 

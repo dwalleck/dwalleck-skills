@@ -31,6 +31,22 @@ test('one read-only reviewer covers the batch and preserves unresolved verdicts'
   assert.deepEqual(result, [{key: 'repair', data: report}]);
 });
 
+test('Lens adds only read-only inspection tools to every review stage', async () => {
+  const tools = ['read', 'grep', 'find', 'ls', 'ask', 'report'];
+  for (const stage of ['find', 'verify', 'sweep', 'repair']) {
+    const data = stage === 'repair' ? report : stage === 'verify'
+      ? {vote: 'CONFIRMED', evidence: 'Guard.cs:4 bypasses empty batches.'} : {findings: []};
+    const calls = [];
+    await run({...args, stage, lens: true}, {all: async jobs => {
+      calls.push(...jobs);
+      return reply(data).all();
+    }});
+    assert.equal(calls.length, 1, stage);
+    assert.equal(calls[0].writer, false, stage);
+    assert.deepEqual(calls[0].tools, [...tools, 'symbol_search', 'read_symbol', 'read_enclosing', 'module_report'], stage);
+  }
+});
+
 test('ambiguous assignments fail before dispatch', async () => {
   const noDispatch = {all: () => assert.fail('unexpected dispatch')};
   await assert.rejects(run({...args, jobs: [job, {...job, key: 'extra'}]}, noDispatch), /one fresh repair/);

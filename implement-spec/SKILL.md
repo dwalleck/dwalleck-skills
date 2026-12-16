@@ -16,7 +16,7 @@ The tracker owns ticket content, dependencies, claims and closure. Root alone wr
 
 Communication to and from subagents should be sparse. Communicate primarily through **context pointers**: to the spec, tickets, research notes, and previous commits. Don't duplicate information already available via pointers.
 
-**Implementer subagents** should be run in the background where possible for maximum concurrency.
+**Concurrent lanes:** Run steps 4–6 per ticket, not in lockstep. Use background dispatch where available. At each notification advance every eligible lane, including reviews and repairs, per the rules file's **Verification window**. Review against the integration revision actually incorporated; reconcile real changes before final verification rather than waiting for a prospective merge.
 
 Keep a **run ledger**: one file, in an out-of-repo directory every subagent can read, from which a fresh session can resume the run. Update it after every merge, every subagent start or stop, and every user decision. Key rows by tracker ID. Record the integration branch tip, execution checkpoints (worktree, branch, HEAD, outstanding evidence), decisions the user made during the run and where each is recorded; and shared resources with their holders. Point to tickets, commits and evidence rather than copying them.
 
@@ -52,7 +52,7 @@ For example, if A and B both block C, and C blocks D and E, A and B each have th
 
 4. Before each dispatch, root claims and starts the ticket through the configured tracker where supported. Verify ownership before creating a worktree; on contention refresh the frontier. Record interrupted launches for recovery rather than redispatch. Use **implementer subagents** in separate worktrees and branches (`New-TicketWorktree`). Each implementer subagent:
    - confirms its worktree is based on the recorded integration revision before starting; stop on mismatch and preserve any edits for reconciliation;
-   - explores the affected code and, for behavior changes, puts **Change impact** in the handoff before editing tests or implementation (rules file, **Implementation and repairs**), then follows `tdd` at the agreed test seams;
+   - follows **Change impact** in the rules file's **Implementation and repairs** before editing for a behavior change or repair batch, then follows `tdd` at the agreed test seams;
    - keeps a dated **handoff** in its worktree current at every checkpoint (commit, test gate, review verdict, report): branch, HEAD, uncommitted paths, attempts with verdicts, resources held, next step, and a **Friction** list (anything that cost time, failed unexpectedly or broke a rule, one line each; retros read it);
    - reports a user decision needed or a real blocker immediately. A reading of a ticket or decision that differs from its words (narrower, broader, or resting on a premise the code disproves) goes to the user via root;
    - incorporates the integration tip, builds, runs focused tests and required sensitivity checks, commits the candidate and reports **ready for review** with its clean HEAD, evidence and handoff. Wait for root before full verification.
@@ -61,7 +61,8 @@ For example, if A and B both block C, and C blocks D and E, A and B each have th
 
 5. On **ready for review**, root runs the independent **ticket review** (`PROMPTS.md`, “Ticket review”): `code-review max --max-findings all --base <base-sha> <ticket-sha>`. Pin the integration tip incorporated by the candidate and verify it is the merge base. Include the authorized acceptance criteria, not just code style. A missing or incomplete review blocks the lane.
 
-   - For steps 5, 7 and 8, apply the rules file's **Reviews** procedure to findings, follow-ups and repairs. After the gate clears, root opens the rules file's **Verification window** and requests **ready to merge**: the implementer runs `Invoke-FullCheck` on the final reviewed candidate and supplies the passing record for that clean HEAD. If a fix changes code, review the fix and verify the new revision before merging.
+   - For steps 5, 7 and 8, apply the rules file's **Reviews** procedure to findings, follow-ups and repairs. After the gate clears, check the current integration tip. If the candidate lacks it, have the implementer incorporate it and review the affected changes against the new base per **Reviews**.
+   - When the rules file's **Verification window** is available, root rechecks the pins, opens the window and requests **ready to merge**: the implementer runs `Invoke-FullCheck` on the final reviewed candidate and supplies the passing record for that clean HEAD. If a fix changes code, review the fix and verify the new revision before merging.
    - Root checks the recorded pins and merges via `Merge-Ticket` per project rules, using a merger subagent when needed. A changed integration base or conflict requires review of the affected integration changes before acceptance. Run the project's post-merge checks on the integrated revision, even for tree-equal merges. Follow **Verification evidence** for both revisions and release the window.
    - Verify integrated acceptance evidence. Keep incomplete joint proof active with its partners and next check recorded. Otherwise record evidence and resolve via the configured tracker (`Resolve-Ticket` only for Markdown; defer PR-driven closure to the PR).
 

@@ -147,7 +147,7 @@ Example: a repo's committed config has `UseSubst = $false` for a clone at `C:\sr
 
 ## Commands
 
-Commands take `-ConfigPath` except `Invoke-LocalWorkflow`, which takes its inputs explicitly. `Show-Files` accepts it and ignores it: it needs no config.
+`Invoke-LocalWorkflow`, `Save-WorkflowEvidence`, `Save-VerificationEvidence` and `Compare-TrxIdentity` take explicit inputs instead of `-ConfigPath`. `Show-Files` accepts it and ignores it: it needs no config.
 
 ### Core and checks
 
@@ -176,16 +176,42 @@ Commands take `-ConfigPath` except `Invoke-LocalWorkflow`, which takes its input
 | `Invoke-Mutations -Worktree (-Feature \| -SpecDir) [-Only] [-AffectedSince <ref>] [-HangSeconds] [-AppendVerdicts] [-CommitVerdicts <Id> [-VerdictTrailer]] [-RestoreOnly] [-ValidateOnly [-ListAll]] [-NoFinalRebuild]` | Runs the checked-in mutation records. It journals each file, applies the edits, builds, runs the filter under a hang limit and restores the bytes. It refuses a dirty tree and ends with a clean-tree check and a rebuild. `-ValidateOnly` checks match counts only: it prints one `FAIL` line for each edit that does not match, then `validated N edit(s) in M record(s): K failed, S stale` (K and S count records); `-ListAll` prints one line per edit and per stale record as well. `-AffectedSince <ref>` runs (or validates) only the records the change `<ref>..HEAD` affects; see "Affected records" below. `-RestoreOnly` restores the journal of a killed run. |
 | `Publish-Project -Worktree -Project <csproj> -Output <dir> [-Configuration Release] [-TimeoutSeconds] [-Tag]` | Runs `dotnet publish <project> --configuration <c> --output <dir>` for one project of the tree, under `Timeouts.BuildSeconds` unless `-TimeoutSeconds` is given, with the log in `<LogDir>\<tag>.log` (tag `publish-<project name>`). `-Output` is absolute and must lie outside every git worktree of the repository (the main checkout and each linked worktree); anything else is refused before dotnet runs. Prints `publish <project> (<configuration>): pass, ...`, `output: <dir>` and `log: <path>`. |
 
+### Compare mutation applicability
+
+```sh
+"$IPE" Compare-MutationBaseline -Worktree "$CANDIDATE" -Integration "$INTEGRATION" \
+  -Base "$RESERVED_SHA" -Feature 'feature-a,feature-b' -Required 'other-feature:01-m2'
+```
+
+Use clean checkout roots in the verification window. Supply the reserved full integration commit, not a branch. The candidate must contain that commit. Name every feature being merged, even one without records. `-Required` is optional: add `feature:id` entries for other required records, especially when a test assertion changed; Git target hunks cannot identify those dependencies. Unknown or stale required IDs fail.
+
+The command validates the tracked `{feature}` inventory in both checkouts with the run configuration. It checks applicability, **not** test sensitivity. A missing target is a per-record failure; malformed inventories, dirty trees, interrupted mutations or changed pins stop comparison. Check the reported pins, inventory counts, restored records and retirements (review `staleReason`). Removed records block. Exit 1 for a blocking discrepancy or comparison error. Exit 0 means no blocking discrepancy, not that all records pass.
+
+`HISTORICAL` requires the same feature, ID, record file and failed edits on both sides, outside the merge features and required IDs, with no affected target hunk under [Affected records](#affected-records). Keep those failures visible and track separately. An unexplained discrepancy is not a baseline exception. Run affected mutations as usual; `-Only` and `-AffectedSince` still parse the inventory but an unselected missing target no longer interrupts them. `Merge-Ticket` retains its strict merged-feature check.
+
 ### Paired local workflow
 
 `Invoke-LocalWorkflow -Worktree <absolute> -Revision <full HEAD SHA> -Workflow .github/workflows/<file>.yml -Job <id> -RequiredSteps 'Build,Test' [-Checks 'eng/first.ps1,eng/second.ps1'] -Vm <name> -Share <absolute> -Out <new private directory>`
 
 Use on macOS **only for reviewed, trusted build/test code and actions**. Native `act` runs as the local user, can access files and the network, and may install SDKs. It is not a sandbox. Use a dedicated non-elevated Windows session, no credentials, operational data or user `act` defaults. Never run an untrusted PR, release job or privileged workflow. `--dryrun` is not a safety boundary. This optional command neither changes VM settings nor starts the VM. It is separate from `Invoke-FullCheck` and never produces a merge record.
 
-- Requires the Parallels CLI, running Windows VM with Tools and a logged-in user. Configure a dedicated read-only custom share named for its directory (`\\Mac\<name>`, letters, digits, `_` or `-`). Use private paths outside checkouts, `umask 077` and an exclusive machine lease. Install Git, PowerShell 7, `act` (tested 0.2.99), `actionlint` (1.7.12), Node and the workflow's prerequisites on both systems. Allow SDK, package and public action downloads. Windows seeds a disposable install directory from the system .NET installation when present, so `setup-dotnet` can reuse a matching SDK without modifying Program Files. Check the SDK actually selected on each host. Keep the toolkit's `LocalWorkflow.ps1` and `WorkflowGuest.ps1` beside `ipe.psm1` in any private toolkit copy.
+- Requires the Parallels CLI, running Windows VM with Tools and a logged-in user. Configure a dedicated read-only custom share named for its directory (`\\Mac\<name>`, letters, digits, `_` or `-`). Use private paths outside checkouts, `umask 077` and an exclusive machine lease. Install Git, PowerShell 7, `act` (tested 0.2.99), `actionlint` (1.7.12), Node and the workflow's prerequisites on both systems. Allow SDK, package and public action downloads. Windows seeds a disposable install directory from the system .NET installation when present, so `setup-dotnet` can reuse a matching SDK without modifying Program Files. Check the SDK actually selected on each host. Keep `ipe.ps1`, `LocalWorkflow.ps1` and `WorkflowGuest.ps1` beside `ipe.psm1` in any private toolkit copy.
 - Supply a clean checkout and the **reviewed** revision, not a moving branch. The command stages a shallow copy of that commit and only the necessary toolkit files, checks the transfer digest, and runs from local disk. Each OS lints the workflow and runs the requested job with `matrix.os` set to its `windows-latest` or `macos-latest` value for synthetic `pull_request` and `push` to `main`. Only this matrix shape is supported. List exact required step names, not their IDs. Optional tracked PowerShell checks run in order without arguments in the disposable checkout after both events. Each event has a 30-minute timeout and each check 10 minutes. Allow time for both hosts.
 - Require exit 0 **and** a matching `local-workflow.json` in `-Out`. It records the pins, plan, architectures, successful steps and guest directory. Inspect actual logs for project-specific assertions: `<Out>/payload/logs` and the guest's `<guest>/logs` contain `lint.log`, `pull_request.log`, `push.log`, zero-based `check-N.log` and `.stderr` files. On failure inspect `windows.log` and `.stderr` as well. Preserve evidence privately; remove disposable SDKs, caches and clones when finished. Normal exit removes the staged ZIP; after an interruption check the guest for a surviving job and remove only that run's transfer file before retrying in a fresh directory.
 - This tests local behavior, not hosted checkout, branch filters, token permissions, repository protections, cancellation, signing, release authority or deployment. Follow the project's independent hosted acceptance rules.
+
+### Host-local evidence and test identity
+
+After a completed local workflow, run this **on each host**, before removing its disposable directory. Use that host's verified toolkit, a private archive root outside the payload and Git, and the matching receipt's `plan.id` and full revision. The payload is `<Out>/payload` on macOS or the `guest` directory expanded on Windows. No remote reads, shared-folder return channel or rerun of the workflow.
+
+```sh
+"$IPE" Save-WorkflowEvidence -Payload "$PAYLOAD" -Root "$ARCHIVE" -Revision "$REV" -PlanId "$ID"
+"$IPE" Compare-TrxIdentity -Paths "$FIRST_TRX,$SECOND_TRX,$THIRD_TRX"
+```
+
+`Save-WorkflowEvidence` checks the plan and clean checkout pins and archives the plan, event inputs, lint, event and check logs including stderr. To inspect multiple phases also supply `-PhaseRoot 'relative/to/repo' -Phases 'before,after' -Files 'summary.json,tests/Unit_*.trx'`. Use trusted synthetic outputs only. Each selector must match one file per phase; use `/` and optional `*` in the filename only. Basenames within a group must be unique. Each `*.trx` selector compares one suite across phases **from the archived copies**. Each group uses [Save-VerificationEvidence](#save-verification-evidence). A missing file, ambiguous match, failed archive or test discrepancy returns nonzero; preserve successful observations and partial archives, never infer completeness from a manifest. Keep the command output with the receipt. Retry the inspection from intact inputs, not a successful build. If inputs are gone, decide which required outcomes lack proof before rerunning work.
+
+`Compare-TrxIdentity` also runs independently. Use distinct absolute paths for the same suite. It requires complete passing TRX files with one result per definition and compares order-independent identities (test ID, class, method, result test name), printing counts and a digest, not test names. Different identities fail even with equal totals. Equal sets do not establish that a required control was ever discovered. Verify named controls, phase provenance and project-specific requirements separately. Neither command creates a merge record or adds an everyday check.
 
 ### Save verification evidence
 
