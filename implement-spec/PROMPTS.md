@@ -28,8 +28,8 @@ For its ownership or interface trigger, read <absolute codebase-design SKILL.md>
 Report READY FOR REVIEW with integration base, clean candidate HEAD, build and focused results, sensitivity
 evidence, pending joint proof and dated handoff with Friction list.
 For each repair batch include the finding IDs and focused evidence for the new HEAD. Wait for root's review decision.
-When root requests final verification, report READY TO MERGE only with the passing full-check record for that reviewed
-HEAD and an updated handoff. If verification needs a code change, report the failure to root for repair review.
+When root opens the verification window, follow **Verification evidence** and report READY TO MERGE only with
+the passing full-check record for that reviewed HEAD and an updated handoff. If verification needs a code change, report the failure to root for repair review.
 ```
 
 For a split ticket's code track, add: "You are the code track; the host tracks are <agent names and hosts>. Send each
@@ -48,10 +48,11 @@ Track dir <path>. Ticket: <read-only tracker lookup including pinned location an
 <path>.
 
 For each pinned candidate the code track sends you: confirm the pin, run the scenarios, and report to the code track
-the pin, a pass or fail per scenario, and the evidence paths. Between candidates, release the host and end your turn.
+the pin, required scenario results and evidence paths. Separate investigative probes per **Verification evidence**.
+Between candidates, release the host and end your turn.
 Keep a dated handoff in your track dir, including its Friction list.
 
-Done means: every scenario passes on the code track's final pin. Then report to the code track, with the Friction list.
+Done means: every required scenario passes on the code track's final pin and no material uncertainty remains. Then report to the code track, with the Friction list.
 ```
 
 ## Merger

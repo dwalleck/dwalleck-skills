@@ -60,6 +60,16 @@ line came from a retro of an earlier run.
 - Give every test command its own timeout, shorter than the tool call's timeout, so a hang fails the run instead of
   killing the script mid-step. Every toolkit command does this, with the limits from the config's `Timeouts`.
 
+## Verification window
+
+- Before final checks, root verifies both checkouts are clean and the reviewed candidate contains the current integration tip. Announce the reserved branch, ticket, integration SHA and candidate SHA/tree; record them in the existing ledger. Queue unrelated merges and edits to that checkout (including docs). Other worktrees can continue. This is coordination, not a Git lock.
+- Recheck the pins and clean state before merging. On drift, stop the merge, preserve results, reconcile the delta and repeat invalidated review and checks. Keep exact-tree requirements even for docs. Release the window after the merge and required post-merge checks, or explicitly abandon it and record why if blocked or pausing. Release is not acceptance. Recheck before reserving again.
+
+## Verification evidence
+
+- **Required** checks come from the spec, acceptance criteria, owner decisions and project rules. Missing, failed or invalid required proof holds the affected gate. **Investigative** probes answer a specific open question. Report their results separately, including missing observations and limits. If a probe fails, use other valid evidence or retry only if the question still matters. A failed probe is neither a failed product check nor a pass. Hold acceptance for an unresolved material risk or unproven requirement, not merely an absent optional capture.
+- Before working logs can be reused or deleted, archive each final attempt's relevant files with `Save-VerificationEvidence` under the private run directory. Separate candidate, integration and retry results. Link the returned manifests in the existing handoff or ledger. Use fresh working paths, never redirect output into an archive, and leave finalized manifests unchanged. An archive proves which bytes were saved, not that a check passed.
+
 ## End-to-end evidence
 
 - Run the final end-to-end (native) evidence once, after the last review verdict and the integration-tip merge. Before

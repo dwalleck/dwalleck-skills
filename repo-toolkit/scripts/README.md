@@ -187,6 +187,21 @@ Use on macOS **only for reviewed, trusted build/test code and actions**. Native 
 - Require exit 0 **and** a matching `local-workflow.json` in `-Out`. It records the pins, plan, architectures, successful steps and guest directory. Inspect actual logs for project-specific assertions: `<Out>/payload/logs` and the guest's `<guest>/logs` contain `lint.log`, `pull_request.log`, `push.log`, zero-based `check-N.log` and `.stderr` files. On failure inspect `windows.log` and `.stderr` as well. Preserve evidence privately; remove disposable SDKs, caches and clones when finished. Normal exit removes the staged ZIP; after an interruption check the guest for a surviving job and remove only that run's transfer file before retrying in a fresh directory.
 - This tests local behavior, not hosted checkout, branch filters, token permissions, repository protections, cancellation, signing, release authority or deployment. Follow the project's independent hosted acceptance rules.
 
+### Save verification evidence
+
+`Save-VerificationEvidence -Root <existing private run directory> -Stage <label> -Revision <full commit SHA> -Paths <absolute files>`
+
+Archive completed logs **before** reusing a working path or removing a checkout. Example with a pinned revision and the full-check tag used for that run:
+
+```sh
+"$IPE" Save-VerificationEvidence -Root "$RUN" -Stage candidate -Revision "$REV" \
+  -Paths "$LOGS/$TAG-record.json,$LOGS/$TAG-summary.txt"
+```
+
+Use a private directory outside Git and a short stage label such as `candidate`, `integration` or `native-windows`. Each call creates a fresh `<stage>-<short SHA>-<unique ID>/`, even for a retry. Files are copied by basename without overwriting; missing files, duplicate names and `manifest.json` are refused. Save hosts with overlapping filenames separately. Only supply relevant, safe files, not credentials, caches or entire payloads.
+
+On success the command prints the path of `manifest.json`, written last with the supplied stage, full revision and SHA-256 of each copy. Keep that directory immutable: never use it for working output. On failure preserve the inputs and retry into a new attempt. This is a snapshot, not a check result: verify the original pins and verdicts separately. Existing working files such as `last-full-check.json` retain their normal behavior.
+
 ### Workflow
 
 | Command | Behaviour |

@@ -6971,6 +6971,56 @@ function ReviewBundle
     }
 }
 
+function Save-VerificationEvidence
+{
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$Root,
+        [Parameter(Mandatory)][ValidatePattern('^[a-z][a-z0-9-]{0,39}\z')][string]$Stage,
+        [Parameter(Mandatory)][ValidatePattern('^[0-9a-f]{40}\z')][string]$Revision,
+        [Parameter(Mandatory)][string[]]$Paths
+    )
+
+    Assert-IpeAbsolutePath -Path $Root -Name 'Root'
+    $rootPath = Get-IpeNormalPath $Root
+    if (-not [System.IO.Directory]::Exists($rootPath) -or [System.IO.File]::Exists((Join-Path $rootPath 'manifest.json')))
+    {
+        throw (New-IpeErrorRecord -ErrorId 'Ipe.BadArguments' -Message 'Use an existing private run directory, not a sealed attempt' -Category InvalidArgument)
+    }
+    if ((Invoke-Git -Worktree $rootPath -Arguments @('rev-parse', '--git-dir') -AllowExitCodes @(0, 128)).ExitCode -eq 0)
+    {
+        throw (New-IpeErrorRecord -ErrorId 'Ipe.BadArguments' -Message 'Keep evidence outside Git checkouts' -Category InvalidArgument)
+    }
+
+    $names = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    [void]$names.Add('manifest.json')
+    foreach ($path in $Paths)
+    {
+        Assert-IpeAbsolutePath -Path $path -Name 'Paths'
+        if (-not [System.IO.File]::Exists($path) -or -not $names.Add([System.IO.Path]::GetFileName($path)))
+        {
+            throw (New-IpeErrorRecord -ErrorId 'Ipe.BadArguments' -Message "Expected an existing file with a unique, non-reserved name: $path" -Category InvalidArgument)
+        }
+    }
+
+    # Working logs can be reused. Freeze their bytes in a different directory even on a retry of the same pin.
+    $directory = Join-Path $rootPath "$Stage-$($Revision.Substring(0, 8))-$([guid]::NewGuid().ToString('N'))"
+    $null = New-Item -ItemType Directory -Path $directory
+    $files = foreach ($path in $Paths)
+    {
+        $name = [System.IO.Path]::GetFileName($path)
+        $copy = Join-Path $directory $name
+        [System.IO.File]::Copy($path, $copy, $false)
+        [ordered]@{ name = $name; sha256 = (Get-FileHash -LiteralPath $copy -Algorithm SHA256).Hash }
+    }
+
+    # Publish the manifest last. A partial attempt is not a receipt and is never reused.
+    $manifest = Join-Path $directory 'manifest.json'
+    [ordered]@{ stage = $Stage; revision = $Revision; files = @($files) } | ConvertTo-Json -Depth 4 |
+        Out-File -LiteralPath $manifest -NoClobber -Encoding utf8NoBOM
+    return [pscustomobject]@{ ExitCode = 0; Directory = $directory; Manifest = $manifest; Report = @($manifest) }
+}
+
 # Keep the optional Parallels runner out of the normal command load path.
 function Invoke-LocalWorkflow
 {
@@ -6992,6 +7042,7 @@ function Invoke-LocalWorkflow
 }
 
 Export-ModuleMember -Function @(
+    'Save-VerificationEvidence'
     'Invoke-LocalWorkflow'
     'Invoke-Git'
     'Search-Worktree'

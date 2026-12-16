@@ -1232,6 +1232,84 @@ function Get-TestBundleEnvironment
     return (Get-TestGitIdentity) + @{ GIT_CONFIG_COUNT = '1'; GIT_CONFIG_KEY_0 = 'core.autocrlf'; GIT_CONFIG_VALUE_0 = 'false'; IPE_CONFIG = $null }
 }
 
+function Test-VerificationEvidenceKeepsEachAttemptWhenMergeLogIsReused
+{
+    Import-IpeForTest
+    $root = New-TempDir
+    try
+    {
+        $log = Join-Path $root 'merge.log'
+        $revision = 'a' * 40
+        Write-TestBytes -Path $log -Text "reconciliation`r`n"
+        $first = Save-VerificationEvidence -Root $root -Stage candidate -Revision $revision -Paths $log
+        $manifest = [System.IO.File]::ReadAllText($first.Manifest)
+        $record = $manifest | ConvertFrom-Json
+        Assert-Equal $revision $record.revision
+        Assert-Equal 'candidate' $record.stage
+        Assert-Equal 'merge.log' $record.files[0].name
+        Assert-Equal (Get-FileHash -LiteralPath $log).Hash $record.files[0].sha256
+
+        Write-TestBytes -Path $log -Text 'retry'
+        $retry = Save-VerificationEvidence -Root $root -Stage candidate -Revision $revision -Paths $log
+        Assert-True ($first.Directory -ne $retry.Directory)
+        Write-TestBytes -Path $log -Text 'integration'
+        $merged = Save-VerificationEvidence -Root $root -Stage integration -Revision ('b' * 40) -Paths $log
+        Assert-Equal 'integration' ([System.IO.File]::ReadAllText((Join-Path $merged.Directory 'merge.log')))
+        Assert-Equal 'retry' ([System.IO.File]::ReadAllText((Join-Path $retry.Directory 'merge.log')))
+        Assert-Equal "reconciliation`r`n" ([System.IO.File]::ReadAllText((Join-Path $first.Directory 'merge.log')))
+        Assert-Equal $manifest ([System.IO.File]::ReadAllText($first.Manifest))
+    }
+    finally { Remove-TempDir $root }
+}
+
+function Test-VerificationEvidenceCliArchivesMultipleFilesOnlyOutsideGit
+{
+    Import-IpeForTest
+    $root = New-TempDir
+    $repo = New-TempRepo
+    try
+    {
+        $log = Join-Path $repo 'workflow run.log'
+        Write-TestBytes -Path $log -Text 'test passed'
+        Write-TestBytes -Path "$log.stderr" -Text ''
+        $revision = 'c' * 40
+        Assert-Throws { Save-VerificationEvidence -Root $repo -Stage candidate -Revision $revision -Paths $log } -ErrorId 'Ipe.BadArguments' | Out-Null
+
+        $manifest = & $script:PwshPath -NoProfile -File $script:IpeEntryPath Save-VerificationEvidence -Root $root -Stage native-windows -Revision $revision -Paths "$log,$log.stderr"
+        Assert-Equal 0 $LASTEXITCODE
+        $record = [System.IO.File]::ReadAllText($manifest) | ConvertFrom-Json
+        Assert-Equal @('workflow run.log', 'workflow run.log.stderr') @($record.files.name)
+        Assert-Equal (Get-FileHash -LiteralPath "$log.stderr").Hash $record.files[1].sha256
+        Assert-Throws { Save-VerificationEvidence -Root (Split-Path -Parent $manifest) -Stage integration -Revision $revision -Paths $log } -ErrorId 'Ipe.BadArguments' | Out-Null
+    }
+    finally
+    {
+        Remove-TempDir $repo
+        Remove-TempDir $root
+    }
+}
+
+function Test-VerificationEvidenceRejectsMissingAndConflictingInputsBeforeSaving
+{
+    Import-IpeForTest
+    $root = New-TempDir
+    try
+    {
+        $argsForSave = @{ Root = $root; Stage = 'candidate'; Revision = 'a' * 40 }
+        $log = Join-Path $root 'merge.log'
+        Write-TestBytes -Path $log -Text 'original'
+        foreach ($relative in 'other/merge.log', 'manifest.json')
+        {
+            $other = Join-Path $root $relative
+            Write-TestBytes -Path $other -Text 'conflict'
+            Assert-Throws { Save-VerificationEvidence @argsForSave -Paths $log,$other } -ErrorId 'Ipe.BadArguments' | Out-Null
+        }
+        Assert-Throws { Save-VerificationEvidence @argsForSave -Paths $log,(Join-Path $root 'missing.log') } -ErrorId 'Ipe.BadArguments' | Out-Null
+        Assert-Equal @('other') @(Get-ChildItem -LiteralPath $root -Directory -Name)
+    }
+    finally { Remove-TempDir $root }
+}
+
 function Test-ReviewBundleWritesEveryPartAndLeavesTheTreeUntouched
 {
     Import-IpeForTest
