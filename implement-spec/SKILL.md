@@ -52,7 +52,7 @@ For example, if A and B both block C, and C blocks D and E, A and B each have th
 
 4. Before each dispatch, root claims and starts the ticket through the configured tracker where supported. Verify ownership before creating a worktree; on contention refresh the frontier. Record interrupted launches for recovery rather than redispatch. Use **implementer subagents** in separate worktrees and branches (`New-TicketWorktree`). Each implementer subagent:
    - confirms its worktree is based on the recorded integration revision before starting; stop on mismatch and preserve any edits for reconciliation;
-   - follows the `tdd` skill to build the ticket at the agreed test seams;
+   - explores the affected code and, for behavior changes, puts **Change impact** in the handoff before editing tests or implementation (rules file, **Implementation and repairs**), then follows `tdd` at the agreed test seams;
    - keeps a dated **handoff** in its worktree current at every checkpoint (commit, test gate, review verdict, report): branch, HEAD, uncommitted paths, attempts with verdicts, resources held, next step, and a **Friction** list (anything that cost time, failed unexpectedly or broke a rule, one line each; retros read it);
    - reports a user decision needed or a real blocker immediately. A reading of a ticket or decision that differs from its words (narrower, broader, or resting on a premise the code disproves) goes to the user via root;
    - incorporates the integration tip, builds, runs focused tests and required sensitivity checks, commits the candidate and reports **ready for review** with its clean HEAD, evidence and handoff. Wait for root before full verification.

@@ -14,7 +14,7 @@ This checks a batch of fixes, not the whole ticket. Use one fresh read-only revi
 
 Give the reviewer absolute paths for the earlier report, full repair delta, project rules, applicable requirements and focused check evidence. Include the exact ID list and this brief:
 
-> For each assigned ID, trace the original failure or cost through the fix. Check the relevant assertions, focused results and any required negative control. Cite the location and evidence for `RESOLVED`, `OPEN` or `UNCERTAIN`. Inspect the entire delta for regressions, including deleted assertions and unintended effects on callers. Read unchanged code only for context. Report what you checked even when no regression is found. No new cleanup pass. If the change exceeds this assignment or needed inputs are inaccessible, stop and explain why. Do not edit files, launch workers or update the tracker.
+> For each assigned ID, trace the original failure or cost through the fix. Check the relevant assertions, focused results and any required negative control. Cite the location and evidence for `RESOLVED`, `OPEN` or `UNCERTAIN`. Inspect the entire delta for regressions, including deleted assertions and unintended effects on callers. Where the fix changes a shared decision, check a contrasting case that would expose a fix tailored only to the reported example. Use existing tests or trace the path in code. Read unchanged code only for context. Report what you checked even when no regression is found. No new cleanup pass. If the change exceeds this assignment or needed inputs are inaccessible, stop and explain why. Do not edit files, launch workers or update the tracker.
 
 Return one object, for example:
 

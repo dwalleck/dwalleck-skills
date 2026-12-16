@@ -5,7 +5,7 @@ description: Test-driven development. Use when the user wants to build features 
 
 # Test-Driven Development
 
-TDD is the red → green loop. This skill is the reference that makes that loop produce tests worth keeping: what a good test is, where tests go, the anti-patterns, and the rules of the loop. Every section applies on every cycle: consult them before and during the loop, not after.
+Work one behavior at a time: red → green → refactor.
 
 When exploring the codebase, read `GLOSSARY.md` (if it exists) so test names and interface vocabulary match the project's domain language, and respect ADRs in the area you're touching.
 
@@ -33,6 +33,8 @@ When the shape of that interface is itself in question (how deep the module is, 
 
 ## Rules of the loop
 
-- **Red before green.** Write the failing test first, then only enough code to pass it. Don't anticipate future tests or add speculative features.
-- **One slice at a time.** One seam, one test, one minimal implementation per cycle.
-- **Refactoring is not part of the loop.** It belongs to the review stage (see the `code-review` skill), not the red → green implementation cycle.
+Before changing existing behavior, trace the affected caller and its tests. What must change, and what must still be true? If two cases need different outcomes, choose examples that expose the difference. Reuse existing coverage; work through new examples one at a time.
+
+- **Red.** Write or reuse a test that fails for the missing behavior. For a bug, reproduce the actual failure. A test that already passes can protect a guarantee, but it doesn't demonstrate the fix.
+- **Green.** Implement the simplest rule that explains the example and preserves the required behavior. Stop at that rule: no special case for the fixture, no generalization for imagined requirements.
+- **Refactor when useful.** While green, simplify the code you touched if it obscures the rule or duplicates a decision. Rerun the affected tests. A change to what callers observe starts a new red, not a refactor.

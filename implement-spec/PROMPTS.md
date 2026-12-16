@@ -23,8 +23,10 @@ Ticket: <read-only tracker lookup including pinned location and ID>. Spec: <spec
 User decisions that bind this ticket: <pointers>. If the ticket or a decision reads differently from what the code
 shows you, stop and report it as a user decision needed.
 
-Follow the rules file's Checks and Reviews sections. Report READY FOR REVIEW with integration base, clean candidate
-HEAD, build and focused results, sensitivity evidence, pending joint proof and dated handoff with Friction list.
+Use the rules file's **Implementation and repairs** section for the pre-edit change impact note and for repairs.
+For its ownership or interface trigger, read <absolute codebase-design SKILL.md>. Follow Checks and Reviews.
+Report READY FOR REVIEW with integration base, clean candidate HEAD, build and focused results, sensitivity
+evidence, pending joint proof and dated handoff with Friction list.
 For each repair batch include the finding IDs and focused evidence for the new HEAD. Wait for root's review decision.
 When root requests final verification, report READY TO MERGE only with the passing full-check record for that reviewed
 HEAD and an updated handoff. If verification needs a code change, report the failure to root for repair review.
@@ -86,6 +88,8 @@ Root launches `code-review` independently of the implementer. For full reviews u
 Ticket <tracker ID>: <read-only tracker lookup including pinned location and ID>. Spec: <spec path>. Rules: <rules file>.
 Scope: <ticket criteria | interactions between named tickets only | complete spec | repair IDs>.
 Evidence: <checks and handoff>. For repairs: <previous report and focused results>.
+Within the assigned scope, challenge any change impact note against the requirements and affected callers.
+The note is context, not a limit on what to check.
 ```
 
 On Pi follow `code-review/references/pi-route.md`. On Kiro for full reviews use the workflow route when available, record its ID from the receipt with `Update-Ledger -Workflow <id> -WorkflowRole review` and export its findings with `Export-ReviewFindings -RunDir <run dir> -Out <worktree>/CODE-REVIEW.md`. Root supplies the complete report path to the implementer; keep a copy per reviewed revision next to the ledger.

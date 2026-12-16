@@ -34,6 +34,12 @@ line came from a retro of an earlier run.
 - Commit only with `Commit-Change`. A directory in `-Paths` stands for its changed files.
 - Search worktrees and paths outside the workspace with `Search-Worktree`.
 
+## Implementation and repairs
+
+- **Change impact.** For behavior changes, add a few lines to the existing handoff after exploration and before editing tests or implementation. What changes for which callers? What must they still be able to rely on? What stays out of scope? Trace the paths where partial success, failure, cancellation or cleanup could change the answer. Use relevant project standards to choose examples. Identify the existing tests that protect those guarantees, any gaps, and what observable result would expose a regression. Group equivalent cases. Update the note if a consequential assumption changes. Proceed without routine approval; raise unresolved decisions as usual.
+- **Enforcement changes only.** In that note, state the rule, where it takes effect and which operating assumptions it relies on. Name an outcome observable independently of the guard and a negative control that would expose lost enforcement. Prefer checking what the consumer actually used over listing possible overrides. Distinguish supported mistakes from deliberate circumvention without narrowing any security or acceptance requirement.
+- **Fix the cause.** A verified finding establishes the problem, not the proposed solution. For related findings, identify the shared guarantee before patching. Where was it lost, and which callers need it? If the current representation cannot express it or several callers reconstruct the same decision, use `codebase-design` to reconsider ownership and the interface. Prefer an existing owner when it fits. Keep the repair within the approved contract and trace each finding through the fix.
+
 ## Checks
 
 - **Ready for review:** build and run focused checks (`Invoke-Focused` builds by default) plus the ticket's
@@ -107,6 +113,8 @@ line came from a retro of an earlier run.
 - **Convergence:** stop the repair loop when every blocker has an independently verified resolution and no new
   blocker remains. Record non-blocking follow-ups under the project policy; they do not start another round.
   An unchanged head needs no repeat review and cannot clear an outstanding blocker by itself.
+- **Recurring defects:** when a second review round finds a verified product defect in the same mechanism, root compares fixing the underlying rule or representation with another local patch before dispatching that repair. Follow the mechanism across review stages in the run, even if the first repair passed. Cite the earlier findings and the choice in the existing repair brief. A local fix can still be right. Unrelated work continues.
+- **Repeated checker changes:** before extending a checker again, name the required outcome an ordinary test, real caller or platform check still misses. If none, keep the simpler proof. Preserve mandatory checks and unique regression coverage. A hypothetical way around a checker doesn't by itself establish a product defect.
 - **Two unsuccessful rounds:** count a completed repair batch that leaves or introduces a blocker as one failed
   round for that gate. Record the count, IDs, head and evidence in the ledger; a resume, new ID or changed reviewer
   does not reset it. After two, stop automatic repairs on that lane. Reassess the cause and record a changed
