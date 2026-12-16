@@ -15,15 +15,23 @@ in the repo's config file. The module names no repo and no machine.
 - git 2.38 or later (Merge-Ticket -FastForwardOnly uses rebase --no-update-refs).
 - The .NET SDK the repo builds with. `Remove-LeakedTestDatabases` runs `cleanup-test-databases.cs` as a file-based
   app (`dotnet run --file`), so it needs .NET 10 or later.
-- Windows for `Use-Drive` (subst) and `Stop-TestHosts`. On other systems Use-Drive returns the tree unchanged, and
-  Stop-TestHosts throws NotSupported.
+- Windows, macOS or Linux. Drive mapping (`Use-Drive`, `UseSubst`, `DrivePool`, `Stop-TestHosts -Drive`) is a
+  Windows workaround for long paths: on other systems Use-Drive returns the tree unchanged, commands run in the tree
+  itself, and Stop-TestHosts takes `-Path` only (it reads the process list from `ps`).
 
 ## Running
 
 ```
-pwsh -NoProfile -File .kiro\skills\repo-toolkit\scripts\ipe.ps1 <Command> -Name value [-Switch] ...
-pwsh -NoProfile -File .kiro\skills\repo-toolkit\scripts\ipe.ps1 help
+pwsh -NoProfile -File <repo-toolkit>/scripts/ipe.ps1 <Command> -Name value [-Switch] ...
+pwsh -NoProfile -File <repo-toolkit>/scripts/ipe.ps1 help
 ```
+
+`<repo-toolkit>` is this skill's folder, wherever it is installed: `.kiro/skills/repo-toolkit` in a repo, or
+`~/.claude/skills/repo-toolkit`. Write it with forward slashes, which every shell and OS accepts.
+
+From zsh, bash or sh, call the wrapper `<repo-toolkit>/scripts/ipe <Command> ...` instead. It adds
+`-NonInteractive` and closes stdin, so a missing mandatory parameter is an error and not a prompt that waits for
+ever. Call it by its path: zsh does not split a command line kept in a variable into words.
 
 - Pass every path as an absolute path.
 - A `[string[]]` parameter takes one comma-delimited string, for example `-Only 'a-1,b-2'` or
@@ -44,11 +52,15 @@ Commands look for the config in this order:
 
 1. `-ConfigPath <abs>`.
 2. `$env:IPE_CONFIG`.
-3. `<main repo root>\.kiro\repo-toolkit.psd1`, then the older name `<main repo root>\.kiro\implement-spec.psd1`. The
+3. `<main repo root>/.repo-toolkit.psd1`, then the fallbacks `<main repo root>/.kiro/repo-toolkit.psd1` and the
+   older name `<main repo root>/.kiro/implement-spec.psd1`. The
    main repo root is the parent of `git rev-parse --git-common-dir` for `-Worktree`, so a worktree finds the main
-   checkout's config even when the config is not committed. If both names exist, the command fails with
+   checkout's config even when the config is not committed. If more than one of them exists, the command fails with
    `Ipe.ConfigAmbiguous` ("both ... exist; delete one"), also for the commands that run without a config
    (Test-LineEndings, ReviewBundle). `-ConfigPath` and `IPE_CONFIG` skip this lookup.
+
+Paths in the config may separate with `\` or `/`; both work on every OS. The path of the config itself, like any
+path typed in a shell command, needs `/` off Windows.
 
 The config is validated when it is loaded. A missing key, a wrong type or an unknown key throws an error that names
 the key. Relative paths resolve against the targeted tree. `Sql.ConnectionFile` goes through environment-variable
@@ -59,9 +71,9 @@ printed or logged.
 
 Machine values (a deep clone that needs subst, another SQL port, slower timeouts) go in a **local overlay** beside the
 base file instead of in the committed config. The overlay is the base file's sibling `<stem>.local.psd1`
-(`repo-toolkit.local.psd1` beside `repo-toolkit.psd1`, `implement-spec.local.psd1` beside `implement-spec.psd1`,
+(`.repo-toolkit.local.psd1` beside `.repo-toolkit.psd1`, `repo-toolkit.local.psd1` beside `repo-toolkit.psd1`, `implement-spec.local.psd1` beside `implement-spec.psd1`,
 `foo.local.psd1` beside a `-ConfigPath foo.psd1`), for all three lookup routes. It is optional; without one the base
-applies as it is. Add `.kiro/*.local.psd1` to the repo's `.gitignore`: the overlay belongs to one machine.
+applies as it is. Add `.repo-toolkit.local.psd1` (or `.kiro/*.local.psd1`) to the repo's `.gitignore`: the overlay belongs to one machine.
 
 | Overlay key | Type | Merge |
 |---|---|---|
@@ -144,7 +156,7 @@ Every command also takes `-ConfigPath`.
 | `Get-RunSummary -Path [-Kind auto\|tunit\|xunit\|msbuild]` | Parses a test or build log: totals, failed names, zero tests, warnings and errors. |
 | `Use-Drive -Worktree [-Drive] [-Unmap]` | Maps the tree to a free `DrivePool` letter, or reuses an existing mapping. A conflict exits 2. `-Unmap` removes only this tree's mapping. With `UseSubst = $false`, it returns the tree unchanged. |
 | `Use-Sql (-ScriptBlock \| -Check) [-Worktree]` | Runs `Sql.StartCommand`, probes `Sql.Server` over TCP, and sets `Sql.EnvVar` from `ConnectionFile` for the block only. A missing file fails closed. The value is never printed. |
-| `Stop-TestHosts (-Drive \| -Path) [-ListOnly]` | Lists or kills processes whose command line or executable is under the drive or path, with their child processes. |
+| `Stop-TestHosts (-Drive \| -Path) [-ListOnly]` | Lists or kills processes whose command line or executable is under the drive or path, with their child processes. `-Drive` is Windows only; elsewhere pass `-Path <tree>`. |
 | `Test-LineEndings -Worktree -Base [-Path] [-Fix]` | Checks changed and untracked text files against `-Base`. A BOM change fails, and so do mixed CRLF/LF endings. A whole-file rewrite is a warning. `-Fix` normalises mixed files and keeps each file's BOM. |
 | `Invoke-Format -Worktree -Base [-Paths] [-Drive]` | Runs `dotnet format whitespace` and then `style` with `--verify-no-changes` on the changed `*.cs` files, or on `-Paths`, filtered through `FormatExclusions`. An empty file set passes. A `Required references did not load` diagnostic on stderr fails the pass even at exit zero. Check the named log, restore and SDK selection before retrying. Only the formatter child gets `DOTNET_CLI_UI_LANGUAGE=en-US`. |
 | `Compare-Warnings -Worktree -BuildLog [-RepoRoot]` | Runs `Warnings.Script` on a build log. A missing script throws `Ipe.WarningsScriptMissing`. |
@@ -259,12 +271,12 @@ An implementer's handoff points to this record instead of restating the results.
 ## Self-tests
 
 ```
-pwsh -NoProfile -File .kiro\skills\repo-toolkit\scripts\tests\Run-SelfTests.ps1 [-Name <wildcard>]
+pwsh -NoProfile -File <repo-toolkit>/scripts/tests/Run-SelfTests.ps1 [-Name <wildcard>]
 ```
 
 The runner prints `PASS`/`FAIL` for each test and a total, and exits 1 on any failure. Tests that change git state run
-only in throwaway repos under `%TEMP%`. Fixtures are synthetic. The log fixtures are `fixtures\*.txt`, because repos
+only in throwaway repos under the temp directory. Off Windows the drive-mapping tests check that nothing is mapped. Fixtures are synthetic. The log fixtures are `fixtures\*.txt`, because repos
 often gitignore `*.log`.
 
 Run one self-test run at a time. Two copies of the toolkit (for example the skills repo's and a repo's `.kiro\skills`
-copy) share the test drive letter `Z:` and the `dotnet run` file cache, so concurrent runs collide.
+copy) share the test drive letter `Z:` (on Windows) and the `dotnet run` file cache, so concurrent runs collide.

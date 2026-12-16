@@ -51,8 +51,9 @@ $script:TimeoutsSchema = [ordered]@{
     GitSeconds = 'int'; SubstSeconds = 'int'; SqlStartSeconds = 'int'; SqlProbeSeconds = 'int'; CleanupSeconds = 'int'
     FocusedSeconds = 'int'; MutationHangSeconds = 'int'
 }
-# Default config file names under <main repo root>\.kiro, newest first; the second is the pre-repo-toolkit name.
-$script:ConfigFileNames = @('repo-toolkit.psd1', 'implement-spec.psd1')
+# Default config files under <main repo root>, in lookup order: the neutral location, then the .kiro fallbacks
+# (the last is the pre-repo-toolkit name).
+$script:ConfigFileNames = @('.repo-toolkit.psd1', '.kiro/repo-toolkit.psd1', '.kiro/implement-spec.psd1')
 # A base config's local overlay is its sibling <stem>.local.psd1. It may set only these machine keys: a $null value
 # is a top-level key typed by $script:ConfigSchema, a schema is a section whose listed keys may be set.
 $script:OverlaySuffix = '.local.psd1'
@@ -105,11 +106,61 @@ function Assert-IpeAbsolutePath
     }
 }
 
+function Resolve-IpeLinks
+{
+    # Off Windows a tree is often reached through a symlink (/var is /private/var on macOS) while git reports the
+    # resolved path. Resolves every link in the path, so both spellings compare equal. Parts that do not exist stay
+    # as given.
+    param([Parameter(Mandatory)][string]$Path)
+
+    $pending = $Path
+    for ($hop = 0; $hop -lt 40; $hop++)
+    {
+        $root = [System.IO.Path]::GetPathRoot($pending)
+        $parts = $pending.Substring($root.Length).Split([char[]]@('/'), [System.StringSplitOptions]::RemoveEmptyEntries)
+        $current = $root
+        $target = $null
+        for ($i = 0; $i -lt $parts.Count; $i++)
+        {
+            $current = [System.IO.Path]::Combine($current, $parts[$i])
+            try
+            {
+                $link = [System.IO.DirectoryInfo]::new($current).ResolveLinkTarget($true)
+            }
+            catch [System.IO.IOException], [System.UnauthorizedAccessException]
+            {
+                return $pending
+            }
+
+            if ($null -ne $link)
+            {
+                $rest = if ($i + 1 -lt $parts.Count) { $parts[($i + 1)..($parts.Count - 1)] -join '/' } else { '' }
+                $target = if ($rest) { [System.IO.Path]::Combine($link.FullName, $rest) } else { $link.FullName }
+                break
+            }
+        }
+
+        if ($null -eq $target)
+        {
+            return $pending
+        }
+
+        $pending = [System.IO.Path]::GetFullPath($target)
+    }
+
+    return $pending
+}
+
 function Get-IpeNormalPath
 {
     param([Parameter(Mandatory)][string]$Path)
 
     $full = [System.IO.Path]::GetFullPath($Path)
+    if (-not $IsWindows)
+    {
+        $full = Resolve-IpeLinks -Path $full
+    }
+
     $root = [System.IO.Path]::GetPathRoot($full)
     if ($full.Length -gt $root.Length)
     {
@@ -613,6 +664,12 @@ function Import-IpeConfig
 
     $configDirectory = [System.IO.Path]::GetDirectoryName((Get-IpeNormalPath $ConfigPath))
     $connectionFile = [System.Environment]::ExpandEnvironmentVariables($data.Sql.ConnectionFile)
+    if (-not $IsWindows)
+    {
+        # A config written on Windows separates with backslashes, like every other path in it.
+        $connectionFile = $connectionFile.Replace('\', '/')
+    }
+
     if (-not [System.IO.Path]::IsPathFullyQualified($connectionFile))
     {
         $connectionFile = [System.IO.Path]::GetFullPath([System.IO.Path]::Combine($configDirectory, $connectionFile))
@@ -674,7 +731,7 @@ function Resolve-IpeConfig
         $root = Get-IpeMainRepoRoot -Worktree $Worktree
         if ($root)
         {
-            $candidates = @($script:ConfigFileNames | ForEach-Object { Join-Path $root '.kiro' $_ })
+            $candidates = @($script:ConfigFileNames | ForEach-Object { Join-IpeTreePath -Root $root -Relative $_ })
             $found = @($candidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf })
             if ($found.Count -gt 1)
             {
@@ -694,7 +751,7 @@ function Resolve-IpeConfig
     }
 
     $looked = if ($candidates.Count -gt 0) { " (looked for $($candidates -join ' and '))" } else { '' }
-    throw (New-IpeErrorRecord -ErrorId 'Ipe.ConfigNotFound' -Message "no config: pass -ConfigPath, set IPE_CONFIG, or create <main repo root>\.kiro\repo-toolkit.psd1 (or the older <main repo root>\.kiro\implement-spec.psd1)$looked" -Category ObjectNotFound)
+    throw (New-IpeErrorRecord -ErrorId 'Ipe.ConfigNotFound' -Message "no config: pass -ConfigPath, set IPE_CONFIG, or create <main repo root>/.repo-toolkit.psd1 (or the fallbacks <main repo root>/.kiro/repo-toolkit.psd1 and <main repo root>/.kiro/implement-spec.psd1)$looked" -Category ObjectNotFound)
 }
 
 function ConvertFrom-IpeBytes
@@ -1724,6 +1781,39 @@ function Use-Sql
     }
 }
 
+function Get-IpeProcessTable
+{
+    # Every process as ProcessId, ParentProcessId, Name, CommandLine, ExecutablePath: Win32_Process on Windows, ps
+    # elsewhere (where the command line starts with the executable, so ExecutablePath stays empty).
+    if ($IsWindows)
+    {
+        return @(Get-CimInstance -ClassName Win32_Process | ForEach-Object {
+                [pscustomobject]@{
+                    ProcessId = [int]$_.ProcessId; ParentProcessId = [int]$_.ParentProcessId; Name = [string]$_.Name
+                    CommandLine = [string]$_.CommandLine; ExecutablePath = [string]$_.ExecutablePath
+                }
+            })
+    }
+
+    $result = Invoke-IpeProcess -FilePath 'ps' -ArgumentList @('-axww', '-o', 'pid=,ppid=,args=') -WorkingDirectory ([System.IO.Path]::GetTempPath()) -TimeoutSeconds 30
+    if ($result.TimedOut -or $result.ExitCode -ne 0)
+    {
+        throw (New-IpeErrorRecord -ErrorId 'Ipe.ProcessListFailed' -Message "ps failed (exit $($result.ExitCode)): $($result.StdErr)")
+    }
+
+    return @(foreach ($line in (Split-IpeLines $result.StdOut))
+        {
+            if ($line -match '^\s*(\d+)\s+(\d+)\s+(.*)$')
+            {
+                $commandLine = $Matches[3]
+                [pscustomobject]@{
+                    ProcessId = [int]$Matches[1]; ParentProcessId = [int]$Matches[2]
+                    Name = [System.IO.Path]::GetFileName(($commandLine -split '\s+', 2)[0]); CommandLine = $commandLine; ExecutablePath = ''
+                }
+            }
+        })
+}
+
 function Stop-TestHosts
 {
     [CmdletBinding(DefaultParameterSetName = 'Drive')]
@@ -1734,22 +1824,26 @@ function Stop-TestHosts
         [string]$ConfigPath
     )
 
-    if (-not $IsWindows)
-    {
-        throw [System.PlatformNotSupportedException]::new('Stop-TestHosts needs Win32_Process and runs on Windows only')
-    }
-
     if ($PSCmdlet.ParameterSetName -eq 'Drive')
     {
+        if (-not $IsWindows)
+        {
+            throw [System.PlatformNotSupportedException]::new('Stop-TestHosts -Drive runs on Windows only; pass -Path <tree>')
+        }
+
         $needle = "$(ConvertTo-IpeDriveLetter $Drive):\"
+        $needles = @($needle)
     }
     else
     {
         Assert-IpeAbsolutePath -Path $Path -Name 'Path'
         $needle = Get-IpeNormalPath $Path
+        # A process may have been started through the unresolved spelling of a symlinked path.
+        $given = [System.IO.Path]::GetFullPath($Path).TrimEnd([char[]]@('\', '/'))
+        $needles = @(@($needle, $given) | Where-Object { $_ } | Select-Object -Unique)
     }
 
-    $all = @(Get-CimInstance -ClassName Win32_Process)
+    $all = @(Get-IpeProcessTable)
     $byId = @{}
     foreach ($process in $all)
     {
@@ -1764,10 +1858,22 @@ function Stop-TestHosts
     }
 
     [void]$protected.Add($PID)
-    $matched = @($all | Where-Object {
-            -not $protected.Contains([int]$_.ProcessId) -and (
-                ($_.CommandLine -and $_.CommandLine.IndexOf($needle, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) -or
-                ($_.ExecutablePath -and $_.ExecutablePath.IndexOf($needle, [System.StringComparison]::OrdinalIgnoreCase) -ge 0))
+    $matched = @(foreach ($process in $all)
+        {
+            if ($protected.Contains([int]$process.ProcessId))
+            {
+                continue
+            }
+
+            foreach ($candidate in $needles)
+            {
+                if (($process.CommandLine -and $process.CommandLine.IndexOf($candidate, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) -or
+                    ($process.ExecutablePath -and $process.ExecutablePath.IndexOf($candidate, [System.StringComparison]::OrdinalIgnoreCase) -ge 0))
+                {
+                    $process
+                    break
+                }
+            }
         })
 
     $report = [System.Collections.Generic.List[string]]::new()

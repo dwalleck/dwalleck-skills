@@ -1,0 +1,8 @@
+#!/bin/sh
+# Runs one repo-toolkit command from any POSIX shell (zsh, bash, sh):
+#   <repo-toolkit>/scripts/ipe <Command> -Name value [-Switch] ...
+# -NonInteractive makes a missing mandatory parameter an error instead of a prompt that waits for ever, and stdin is
+# closed for the same reason. Call this script by its path; a command line kept in a shell variable is not split
+# into words by zsh.
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P) || exit 1
+exec pwsh -NoProfile -NonInteractive -File "$here/ipe.ps1" "$@" </dev/null

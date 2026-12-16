@@ -419,7 +419,7 @@ function Test-MutationsFailingTestsAreRedAndRestored
         $only = $result.Results[0]
         Assert-Equal @('m1', 'red', 'red', $true, 1, 3) @($only.Id, $only.Verdict, $only.Expected, $only.AsExpected, $only.Failed, $only.Total)
         Assert-Equal $before (Get-CalcBytes $fixture)
-        Assert-Equal "$($fixture.Letter):\" $state.Tests[0].Root
+        Assert-Equal $(if ($IsWindows) { "$($fixture.Letter):\" } else { $fixture.Repo }) $state.Tests[0].Root
         Assert-Equal '/*/*/CalcTests/*' $state.Tests[0].Filter
         Assert-Equal '30s' $state.Tests[0].InnerTimeout
         Assert-Equal 90 $state.Tests[0].TimeoutSeconds
@@ -428,7 +428,7 @@ function Test-MutationsFailingTestsAreRedAndRestored
         Assert-Contains $result.Report 'final rebuild: pass (Unit)'
         Assert-Contains $result.Report 'tree: clean (src, tests)'
         Assert-True (-not (Test-Path -LiteralPath (Join-Path $fixture.Repo '.ipe-logs\mutation-journal.json'))) 'the journal was left behind'
-        Assert-True (-not ((& subst) -join "`n").Contains("$($fixture.Letter):\")) 'the drive is still mapped'
+        Assert-True (-not ((Get-TestSubstLines) -join "`n").Contains("$($fixture.Letter):\")) 'the drive is still mapped'
     }
     finally
     {
@@ -666,7 +666,7 @@ function Test-FullCheckPassesAndWritesSummaryAndRecord
         Assert-Equal @($true, $true, $true) @($state.Tests | ForEach-Object { $_.NoBuild })
         Assert-Equal @($true, $true, $true) @($state.Tests | ForEach-Object { $_.SqlSet })
         Assert-Equal $head (Invoke-TestGit -Repo $fixture.Repo -Arguments @('rev-parse', 'HEAD')).Trim()
-        Assert-True (-not ((& subst) -join "`n").Contains("$($fixture.Letter):\")) 'the drive is still mapped'
+        Assert-True (-not ((Get-TestSubstLines) -join "`n").Contains("$($fixture.Letter):\")) 'the drive is still mapped'
     }
     finally
     {

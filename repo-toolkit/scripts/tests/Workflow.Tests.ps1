@@ -759,10 +759,18 @@ function Test-NewTicketWorktreeCreatesBranchWorktreeDriveAndLedgerRow
         Assert-Equal $base $result.Base
         Assert-True (Test-Path -LiteralPath (Join-Path $worktree 'base.txt')) 'the worktree was not checked out'
         Assert-Contains @(Invoke-TestGit -Repo $repo -Arguments @('worktree', 'list', '--porcelain')) 'branch refs/heads/demo/03-third'
-        Assert-Equal $letter $result.Drive
-        Assert-True (Test-Path -LiteralPath "${letter}:\base.txt") 'the drive does not show the worktree'
         $row = @([System.IO.File]::ReadAllLines($ledger) | Where-Object { $_.StartsWith('| 03 |') })
-        Assert-Equal @("| 03 | active | 03 / demo/03-third | $short |  | drive ${letter}: |") $row
+        if ($IsWindows)
+        {
+            Assert-Equal $letter $result.Drive
+            Assert-True (Test-Path -LiteralPath "${letter}:\base.txt") 'the drive does not show the worktree'
+            Assert-Equal @("| 03 | active | 03 / demo/03-third | $short |  | drive ${letter}: |") $row
+        }
+        else
+        {
+            Assert-Equal $null $result.Drive
+            Assert-Equal @("| 03 | active | 03 / demo/03-third | $short |  | no drive |") $row
+        }
         Assert-Throws { New-TicketWorktree -RepoRoot $repo -Id '04' -Branch 'demo/03-third' -Base 'main' -ConfigPath $config } -ErrorId 'Ipe.BranchExists' | Out-Null
         Assert-Throws { New-TicketWorktree -RepoRoot $repo -Id '03' -Branch 'demo/03-other' -Base 'main' -ConfigPath $config } -ErrorId 'Ipe.PathExists' | Out-Null
         Assert-Equal 1 @(Invoke-TestGit -Repo $repo -Arguments @('branch', '--list', 'demo/*')).Count ' (a refused call created a branch)'

@@ -185,6 +185,12 @@ function New-TempDir
 {
     $path = Join-Path ([System.IO.Path]::GetTempPath()) "ipe-selftest-$([guid]::NewGuid().ToString('N'))"
     [void][System.IO.Directory]::CreateDirectory($path)
+    if (-not $IsWindows)
+    {
+        # The temp root is a symlink on macOS (/var is /private/var); the toolkit and git report the resolved path.
+        $path = [string](& realpath $path)
+    }
+
     return $path
 }
 
@@ -330,10 +336,38 @@ function Write-TestBytes
     [System.IO.File]::WriteAllBytes($Path, [byte[]]$bytes)
 }
 
+function Get-TestSubstLines
+{
+    # The subst mappings, one line each; none off Windows, where there is no drive mapping.
+    if (-not $IsWindows)
+    {
+        return @()
+    }
+
+    return @(& subst)
+}
+
+function Get-TestStartProcessOptions
+{
+    # Start-Process takes -WindowStyle on Windows only.
+    if ($IsWindows)
+    {
+        return @{ WindowStyle = 'Hidden' }
+    }
+
+    return @{}
+}
+
 function Get-FreeTestDriveLetter
 {
     # A letter that is neither a real drive, a PowerShell drive nor a subst mapping. Searched from the end of the
     # alphabet so tests stay clear of the letters a repo config usually pools first.
+    # Off Windows nothing is mapped; the letter only fills the config's DrivePool.
+    if (-not $IsWindows)
+    {
+        return 'Z'
+    }
+
     $used = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
     foreach ($drive in [System.IO.DriveInfo]::GetDrives())
     {
@@ -348,7 +382,7 @@ function Get-FreeTestDriveLetter
         }
     }
 
-    foreach ($line in (& subst))
+    foreach ($line in (Get-TestSubstLines))
     {
         if ($line -match '^([A-Za-z]):')
         {
@@ -383,7 +417,7 @@ function Remove-TestSubst
         return
     }
 
-    foreach ($line in (& subst))
+    foreach ($line in (Get-TestSubstLines))
     {
         if ($line -match "^${Letter}:\\: => (.+)$" -and $Matches[1].TrimEnd('\') -ieq $Target.TrimEnd('\'))
         {

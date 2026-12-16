@@ -29,7 +29,7 @@ function Test-ProcessTimeoutKillsChildAndGrandchild
     $pidFile = Join-Path $dir 'pids.txt'
     $childScript = Join-Path $dir 'child.ps1'
     $body = @"
-`$grandchild = Start-Process -FilePath '$($script:PwshPath)' -ArgumentList '-NoProfile', '-Command', 'Start-Sleep -Seconds 120' -PassThru -WindowStyle Hidden
+`$grandchild = Start-Process -FilePath '$($script:PwshPath)' -ArgumentList '-NoProfile', '-Command', 'Start-Sleep -Seconds 120' -PassThru$(if ($IsWindows) { ' -WindowStyle Hidden' })
 Set-Content -LiteralPath '$pidFile' -Value "`$PID`n`$(`$grandchild.Id)"
 Start-Sleep -Seconds 120
 "@
@@ -528,6 +528,38 @@ function Test-ConfigResolvesNewNameFirstAndRefusesBothNames
     }
 }
 
+function Test-ConfigResolvesNeutralLocationBeforeKiro
+{
+    Import-IpeForTest
+    $repo = New-TempRepo
+    try
+    {
+        Write-TestBytes -Path (Join-Path $repo 'readme.md') -Text "x`n"
+        New-TempCommit -Repo $repo -Message 'base'
+        $neutral = New-TestConfig -Directory $repo -FileName '.repo-toolkit.psd1'
+        Use-TestEnvironment -Variables @{ IPE_CONFIG = $null } -ScriptBlock {
+            $config = Invoke-IpePrivate -ScriptBlock { param($w) Resolve-IpeConfig -Worktree $w } -ArgumentList @($repo)
+            Assert-True ($config.ConfigPath -ieq $neutral) "resolved $($config.ConfigPath), expected $neutral"
+            $overlay = Join-Path $repo '.repo-toolkit.local.psd1'
+            Write-TestBytes -Path $overlay -Text '@{ UseSubst = $false }'
+            $overlaid = Invoke-IpePrivate -ScriptBlock { param($w) Resolve-IpeConfig -Worktree $w } -ArgumentList @($repo)
+            Assert-Equal $false $overlaid.UseSubst
+            Assert-True ($overlaid.OverlayPath -ieq $overlay) "OverlayPath $($overlaid.OverlayPath), expected $overlay"
+            $kiro = Join-Path $repo '.kiro'
+            [void][System.IO.Directory]::CreateDirectory($kiro)
+            $fallback = New-TestConfig -Directory $kiro -FileName 'repo-toolkit.psd1'
+            Assert-Throws { Invoke-IpePrivate -ScriptBlock { param($w) Resolve-IpeConfig -Worktree $w } -ArgumentList @($repo) } -ErrorId 'Ipe.ConfigAmbiguous' -MessageLike '*.repo-toolkit.psd1*.kiro*repo-toolkit.psd1*delete one*' | Out-Null
+            Remove-Item -LiteralPath $neutral, $overlay -Force
+            $config = Invoke-IpePrivate -ScriptBlock { param($w) Resolve-IpeConfig -Worktree $w } -ArgumentList @($repo)
+            Assert-True ($config.ConfigPath -ieq $fallback) "resolved $($config.ConfigPath), expected $fallback"
+        }
+    }
+    finally
+    {
+        Remove-TempDir $repo
+    }
+}
+
 function Test-ConfigOverlayOverMalformedBaseSectionReportsTheBaseKey
 {
     Import-IpeForTest
@@ -608,6 +640,16 @@ function Test-UseDriveMapsReusesConflictsAndUnmaps
     {
         $config = New-TestConfig -Directory $first -Overrides @{ DrivePool = "@('$letter')" }
         $mapped = Use-Drive -Worktree $first -ConfigPath $config
+        if (-not $IsWindows)
+        {
+            # No drive mapping off Windows: the tree comes back unchanged, and -Unmap has nothing to remove.
+            Assert-Equal $null $mapped.Drive
+            Assert-Equal $first $mapped.Root
+            Assert-Equal $false $mapped.Created
+            Assert-Equal 0 (Use-Drive -Worktree $first -Unmap -ConfigPath $config).ExitCode
+            return
+        }
+
         Assert-Equal $letter $mapped.Drive
         Assert-Equal "${letter}:\" $mapped.Root
         Assert-Equal $true $mapped.Created
@@ -638,12 +680,12 @@ function Test-UseDriveReturnsTheTreeWhenUseSubstIsOff
     try
     {
         $config = New-TestConfig -Directory $dir -Overrides @{ UseSubst = '$false' }
-        $before = @(& subst)
+        $before = @(Get-TestSubstLines)
         $mapped = Use-Drive -Worktree $dir -ConfigPath $config
         Assert-Equal $null $mapped.Drive
         Assert-Equal (Get-Item -LiteralPath $dir).FullName.TrimEnd('\') $mapped.Root.TrimEnd('\')
         Assert-Equal $false $mapped.Created
-        Assert-Equal $before @(& subst)
+        Assert-Equal $before @(Get-TestSubstLines)
     }
     finally
     {
@@ -703,13 +745,22 @@ function Test-StopTestHostsKillsProcessesOnTheDrive
         Write-TestBytes -Path (Join-Path $dir 'sleep.ps1') -Text "Start-Sleep -Seconds 120`n"
         $config = New-TestConfig -Directory $dir -Overrides @{ DrivePool = "@('$letter')" }
         [void](Use-Drive -Worktree $dir -ConfigPath $config)
-        $process = Start-Process -FilePath $script:PwshPath -ArgumentList @('-NoProfile', '-File', "${letter}:\sleep.ps1") -PassThru -WindowStyle Hidden
-        $listed = Stop-TestHosts -Drive $letter -ListOnly
+        # Windows finds the processes by the mapped drive; elsewhere there is no drive, so by the tree's path.
+        $root = if ($IsWindows) { "${letter}:\" } else { $dir }
+        $target = if ($IsWindows) { @{ Drive = $letter } } else { @{ Path = $dir } }
+        $options = Get-TestStartProcessOptions
+        $process = Start-Process -FilePath $script:PwshPath -ArgumentList @('-NoProfile', '-File', (Join-Path $root 'sleep.ps1')) -PassThru @options
+        $listed = Stop-TestHosts @target -ListOnly
         Assert-Contains @($listed.Processes | ForEach-Object { $_.ProcessId }) $process.Id
         Assert-Equal 0 $listed.Killed
         Start-Sleep -Milliseconds 500
         Assert-True (-not $process.HasExited) '-ListOnly killed the process'
-        $stopped = Stop-TestHosts -Drive $letter
+        $stopped = Stop-TestHosts @target
+        if (-not $IsWindows)
+        {
+            Assert-Throws { Stop-TestHosts -Drive $letter } -MessageLike '*Windows only*' | Out-Null
+        }
+
         Assert-True ($stopped.Killed -ge 1) 'nothing was killed'
         Assert-True ($process.WaitForExit(15000)) 'the process is still running'
     }
