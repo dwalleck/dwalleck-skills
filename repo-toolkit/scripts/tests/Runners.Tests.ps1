@@ -36,7 +36,7 @@ function Install-RunnerSeams
             $skipped = [int]$outcome['Skipped']
             $zero = [bool]$outcome['ZeroTests']
             $exitCode = if ($outcome.ContainsKey('ExitCode')) { [int]$outcome['ExitCode'] } elseif ($failed -gt 0) { 2 } else { 0 }
-            [System.IO.File]::WriteAllText($LogPath, "fake test run`n")
+            [System.IO.File]::WriteAllText($LogPath, $(if ($outcome['Log']) { [string]$outcome['Log'] } else { "fake test run`n" }))
             if ($TrxPath -and $outcome['Trx'])
             {
                 $rows = foreach ($entry in $outcome['Trx'])
@@ -837,6 +837,7 @@ function Test-FullCheckPassesAndWritesSummaryAndRecord
         Assert-Equal 0 $result.ExitCode
         $summary = [System.IO.File]::ReadAllLines($result.SummaryPath)
         Assert-Contains $summary "head: $head"
+        Assert-Contains $summary "build (non-incremental): pass, 0 error(s), 0 warning(s), 0.1 s; log $(Join-Path $fixture.Repo '.ipe-logs\full-check-build.console.log')"
         Assert-Contains $summary 'warnings: pass'
         Assert-Contains $summary 'project Alpha (xunit): passed 5, failed 0, skipped 0, total 5, exit 0, 0.2 s - pass'
         Assert-Contains $summary 'project Beta (tunit): passed 3, failed 0, skipped 0, total 3, exit 0, 0.2 s - pass'
@@ -1093,6 +1094,7 @@ function Test-FullCheckBuildErrorStopsBeforeTests
         Assert-Equal 1 $result.ExitCode
         Assert-Equal 0 $state.Tests.Count
         $summary = [System.IO.File]::ReadAllLines($result.SummaryPath)
+        Assert-Contains $summary "build (non-incremental): FAIL (exit 1), 1 error(s), 0 warning(s), 0.1 s; log $(Join-Path $fixture.Repo '.ipe-logs\full-check-build.console.log')"
         Assert-Contains $summary 'project Alpha (xunit): not run'
         Assert-Contains $summary 'warnings: not run'
         Assert-Equal 'overall: FAIL (build)' $summary[-1]
@@ -1129,6 +1131,138 @@ function Test-FocusedFailsOnSkippedSqlTestsUnlessAllowed
     finally
     {
         Remove-RunnerTree $fixture
+    }
+}
+
+function Test-FirstFailureReadsTheMessageUnderTheFirstFailedTest
+{
+    Import-IpeForTest
+    $read = {
+        param([string]$Fixture, [string]$Kind, [int]$Max = 20)
+        Invoke-IpePrivate -ScriptBlock { param($Path, $LogKind, $Limit) Get-IpeFirstFailure -Path $Path -Kind $LogKind -MaxLines $Limit } -ArgumentList @((Join-Path $script:FixturesRoot $Fixture), $Kind, $Max)
+    }
+    $tunit = & $read 'tunit-fail.txt' 'tunit'
+    Assert-Equal 'Create_RejectsEmptyName' $tunit.Name
+    Assert-Equal @('AssertionException: Expected to be false', 'but found true', '  at Contoso.Tests.Orders.OrderTests.Create_RejectsEmptyName()') $tunit.Lines
+    Assert-Equal 0 $tunit.More
+
+    # The shape TUnit 1.x writes under Microsoft.Testing.Platform: a blank line inside the message, then the stack.
+    $long = & $read 'tunit-fail-long.txt' 'tunit'
+    Assert-Equal 'Total_AddsEveryLine(order-0001, 3)' $long.Name
+    Assert-Equal 20 $long.Lines.Count
+    Assert-Equal @('TUnit.Engine.Exceptions.TestFailedException: [Test Failure] AssertionException: Expected to be equal to "30.00"', 'but received "20.00"', '', 'at Assert.That(order.Total()).IsEqualTo(expected)') @($long.Lines | Select-Object -First 4)
+    Assert-Equal 4 $long.More
+    Assert-Equal @(2, 22) @((& $read 'tunit-fail-long.txt' 'tunit' 2).Lines.Count, (& $read 'tunit-fail-long.txt' 'tunit' 2).More)
+
+    $xunit = & $read 'xunit-fail.txt' 'xunit'
+    Assert-Equal 'Contoso.Unit.Tests.InvoiceTests.Total_IncludesTax' $xunit.Name
+    Assert-Equal @('Error Message:', ' Assert.Equal() Failure: Values differ', 'Stack Trace:', '   at Contoso.Unit.Tests.InvoiceTests.Total_IncludesTax()') $xunit.Lines
+
+    Assert-Equal $null (& $read 'tunit-pass.txt' 'tunit')
+    Assert-Equal $null (& $read 'no-such-log.txt' 'tunit')
+}
+
+function Test-FocusedPrintsTheFirstFailureMessageAndTheLogPath
+{
+    Import-IpeForTest
+    Install-RunnerSeams
+    $fixture = $null
+    try
+    {
+        $fixture = New-RunnerTree -FullCheck
+        $log = [System.IO.File]::ReadAllText((Join-Path $script:FixturesRoot 'tunit-fail-long.txt'))
+        [void](New-RunnerState -TestAction (Get-FullCheckAction -Overrides @{ Gamma = @{ Total = 8; Failed = 2; FailedNames = @('Total_AddsEveryLine(order-0001, 3)', 'Create_RejectsEmptyName'); Log = $log } }))
+        $result = Use-TestEnvironment -Variables @{ IPE_CONFIG = $null } -ScriptBlock {
+            Invoke-Focused -Worktree $fixture.Repo -Project Gamma -Classes @('OrderTests') -ConfigPath $fixture.Config
+        }
+        Assert-Equal 1 $result.ExitCode
+        $report = @($result.Report)
+        Assert-Equal 26 $report.Count
+        Assert-Equal 'failed: Total_AddsEveryLine(order-0001, 3)' $report[1]
+        Assert-Equal '  TUnit.Engine.Exceptions.TestFailedException: [Test Failure] AssertionException: Expected to be equal to "30.00"' $report[2]
+        Assert-Equal '  but received "20.00"' $report[3]
+        Assert-Equal '  at Assert.That(order.Total()).IsEqualTo(expected)' $report[5]
+        Assert-Equal '  ... 4 more line(s) in the log' $report[22]
+        Assert-Equal 'failed: Create_RejectsEmptyName' $report[23]
+        Assert-Equal "log: $(Join-Path $fixture.Repo '.ipe-logs\focused-Gamma.log')" $report[24]
+        Assert-Equal 'focused: FAIL (2 failed)' $report[-1]
+    }
+    finally
+    {
+        Remove-RunnerTree $fixture
+    }
+}
+
+function Test-PublishProjectRefusesAnOutputInsideAnyWorktree
+{
+    Import-IpeForTest
+    Install-RunnerSeams
+    & (Get-Module ipe) {
+        function script:Invoke-IpePublish
+        {
+            param([string]$Root, [string]$ProjectPath, [string]$Output, [string]$Configuration, [string]$LogPath, [int]$TimeoutSeconds)
+
+            $state = $global:IpeRunnerTest
+            $state.Publishes.Add([pscustomobject]@{ Root = $Root; ProjectPath = $ProjectPath; Output = $Output; Configuration = $Configuration; TimeoutSeconds = $TimeoutSeconds })
+            [System.IO.File]::WriteAllText($LogPath, "fake publish`n")
+            return [pscustomobject]@{
+                ExitCode = $state.PublishExit; TimedOut = $false; ElapsedSeconds = 0.3; LogPath = $LogPath
+                Summary = [pscustomobject]@{ Errors = $state.PublishExit; Warnings = 0 }
+            }
+        }
+    }
+    $fixture = $null
+    $outside = $null
+    try
+    {
+        $fixture = New-RunnerTree
+        $outside = New-TempDir
+        $state = New-RunnerState
+        $state.Publishes = [System.Collections.Generic.List[object]]::new()
+        $state.PublishExit = 0
+        Write-TestBytes -Path (Join-Path $fixture.Repo 'src\App\App.csproj') -Text "<Project />`n"
+        $linked = Join-Path $outside 'wt'
+        Invoke-TestGit -Repo $fixture.Repo -Arguments @('worktree', 'add', '-q', '-b', 'other', $linked, 'main') | Out-Null
+        $publish = {
+            param([string]$Output, [string]$Project = 'src/App/App.csproj', [string]$Configuration)
+            $arguments = @{ Worktree = $fixture.Repo; Project = $Project; Output = $Output; ConfigPath = $fixture.Config }
+            if ($Configuration)
+            {
+                $arguments.Configuration = $Configuration
+            }
+
+            Use-TestEnvironment -Variables @{ IPE_CONFIG = $null } -ScriptBlock { Publish-Project @arguments }
+        }
+        foreach ($inside in @($fixture.Repo, (Join-Path $fixture.Repo 'out'), (Join-Path $fixture.Repo 'src\App\bin\publish'), $linked, (Join-Path $linked 'out')))
+        {
+            Assert-Throws { & $publish $inside } -ErrorId 'Ipe.BadArguments' -MessageLike '*is inside the git worktree*' | Out-Null
+        }
+
+        Assert-Throws { & $publish (Join-Path $outside 'app') 'src/App/Missing.csproj' } -ErrorId 'Ipe.BadArguments' -MessageLike '*is not a project file in*' | Out-Null
+        Assert-Throws { & $publish 'relative/out' } -ErrorId 'Ipe.RelativePath' | Out-Null
+        Assert-Equal 0 $state.Publishes.Count
+
+        $target = Join-Path $outside 'app'
+        $result = & $publish $target
+        Assert-Equal 0 $result.ExitCode
+        Assert-Equal @(
+            'publish src/App/App.csproj (Release): pass, 0 error(s), 0 warning(s), 0.3 s'
+            "output: $target"
+            "log: $(Join-Path $fixture.Repo '.ipe-logs\publish-App.log')"
+        ) $result.Report
+        Assert-Equal @('Release', $target, 60) @($state.Publishes[0].Configuration, $state.Publishes[0].Output, $state.Publishes[0].TimeoutSeconds)
+        Assert-True ($state.Publishes[0].ProjectPath.Replace('\', '/').EndsWith('/src/App/App.csproj')) 'the project path is not under the root'
+        Assert-True (-not ((Get-TestSubstLines) -join "`n").Contains("$($fixture.Letter):\")) 'the drive is still mapped'
+
+        $state.PublishExit = 1
+        $failed = & $publish $target 'src/App/App.csproj' 'Debug'
+        Assert-Equal 1 $failed.ExitCode
+        Assert-Equal 'publish src/App/App.csproj (Debug): FAIL (exit 1), 1 error(s), 0 warning(s), 0.3 s' $failed.Report[0]
+    }
+    finally
+    {
+        Remove-RunnerTree $fixture
+        Remove-TempDir $outside
     }
 }
 

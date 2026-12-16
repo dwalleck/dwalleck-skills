@@ -1440,6 +1440,63 @@ function Search-Worktree
     }
 }
 
+function Show-Files
+{
+    # Prints each file under a one-line header, so nobody writes shell separators between cat calls. Needs no config;
+    # -ConfigPath is accepted like on every command and ignored. A relative path resolves against the current directory.
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string[]]$Paths,
+        [ValidateRange(1, 2147483647)][int]$Head,
+        [string]$ConfigPath
+    )
+
+    $base = (Get-Location -PSProvider FileSystem).ProviderPath
+    $report = [System.Collections.Generic.List[string]]::new()
+    $missing = [System.Collections.Generic.List[string]]::new()
+    foreach ($path in $Paths)
+    {
+        $full = [System.IO.Path]::GetFullPath($path, $base)
+        if (Test-Path -LiteralPath $full -PathType Container)
+        {
+            $missing.Add($path)
+            $report.Add("--- $path (a directory, not shown)")
+            continue
+        }
+
+        if (-not (Test-Path -LiteralPath $full -PathType Leaf))
+        {
+            $missing.Add($path)
+            $report.Add("--- $path (missing)")
+            continue
+        }
+
+        try
+        {
+            $lines = Split-IpeLines ([System.IO.File]::ReadAllText($full))
+        }
+        catch [System.IO.IOException], [System.UnauthorizedAccessException]
+        {
+            $missing.Add($path)
+            $report.Add("--- $path (unreadable: $($_.Exception.Message))")
+            continue
+        }
+
+        if ($Head -gt 0 -and $lines.Count -gt $Head)
+        {
+            $report.Add("--- $path ($($lines.Count) lines, first $Head shown)")
+            $report.AddRange([string[]]@($lines | Select-Object -First $Head))
+        }
+        else
+        {
+            $report.Add("--- $path ($($lines.Count) lines)")
+            $report.AddRange([string[]]$lines)
+        }
+    }
+
+    return [pscustomobject]@{ ExitCode = 0; Shown = $Paths.Count - $missing.Count; Missing = $missing.ToArray(); Report = $report.ToArray() }
+}
+
 function Edit-File
 {
     [CmdletBinding()]
@@ -3891,12 +3948,12 @@ function Get-IpeFullCheckSummary
     $build = $State.Build
     if ($null -eq $build)
     {
-        $lines.Add('build: not run')
+        $lines.Add('build (non-incremental): not run')
     }
     else
     {
         $buildVerdict = if ($build.TimedOut) { 'FAIL (timed out)' } elseif ($build.ExitCode -ne 0) { "FAIL (exit $($build.ExitCode))" } else { 'pass' }
-        $lines.Add("build: $buildVerdict, $($build.Summary.Errors) error(s), $($build.Summary.Warnings) warning(s), $($build.ElapsedSeconds) s; log $($build.LogPath)")
+        $lines.Add("build (non-incremental): $buildVerdict, $($build.Summary.Errors) error(s), $($build.Summary.Warnings) warning(s), $($build.ElapsedSeconds) s; log $($build.LogPath)")
     }
 
     $lines.Add($(if ($State.WarningsVerdict) { $State.WarningsVerdict } else { 'warnings: not run' }))
@@ -3975,6 +4032,55 @@ function Get-IpeFullCheckSummary
     $overall = if ($Passed) { 'overall: pass' } else { "overall: FAIL ($($State.Failures -join ', '))" }
     $lines.Add($overall)
     return , $lines.ToArray()
+}
+
+function Get-IpeFirstFailure
+{
+    # The first failed test of a test log and the message under it: the indented lines that follow its 'failed <name>
+    # (<time>)' line (TUnit) or its 'Failed <name> [<time>]' line (xUnit), without their common indentation and at most
+    # MaxLines of them. $null when the log names no failed test.
+    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$Kind, [int]$MaxLines = 20)
+
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf))
+    {
+        return $null
+    }
+
+    $header = if ($Kind -eq 'xunit') { '^\s+Failed (\S+) \[' } else { '^failed (.+) \(([^()]*)\)\s*$' }
+    $lines = Split-IpeLines ([regex]::Replace([System.IO.File]::ReadAllText($Path), $script:AnsiPattern, ''))
+    for ($i = 0; $i -lt $lines.Count; $i++)
+    {
+        if ($lines[$i] -notmatch $header)
+        {
+            continue
+        }
+
+        $name = $Matches[1]
+        $body = [System.Collections.Generic.List[string]]::new()
+        for ($j = $i + 1; $j -lt $lines.Count -and $lines[$j] -match '^\s' -and $lines[$j] -notmatch $header; $j++)
+        {
+            $body.Add($lines[$j].TrimEnd())
+        }
+
+        while ($body.Count -gt 0 -and $body[$body.Count - 1] -eq '')
+        {
+            $body.RemoveAt($body.Count - 1)
+        }
+
+        $indent = [int]::MaxValue
+        foreach ($line in $body)
+        {
+            if ($line -ne '')
+            {
+                $indent = [math]::Min($indent, $line.Length - $line.TrimStart().Length)
+            }
+        }
+
+        $shown = [string[]]@($body | Select-Object -First $MaxLines | ForEach-Object { if ($_ -eq '') { '' } else { $_.Substring($indent) } })
+        return [pscustomobject]@{ Name = $name; Lines = $shown; More = [math]::Max(0, $body.Count - $MaxLines) }
+    }
+
+    return $null
 }
 
 function Invoke-Focused
@@ -4060,9 +4166,25 @@ function Invoke-Focused
 
     $verdict = Get-IpeProjectVerdict -Project $row -Run $focusedRun -AllowEmpty $false -AllowSkip ([bool]$AllowSkip)
     $report.Add("focused $($row.Name) ($($row.Kind)) filter ${filterText}: $(Format-IpeRunCounts -Run $focusedRun), $($focusedRun.ElapsedSeconds) s")
+    $firstFailure = if ($focusedRun.Summary.FailedNames.Count -gt 0) { Get-IpeFirstFailure -Path $focusedRun.LogPath -Kind $row.Kind } else { $null }
     foreach ($name in $focusedRun.Summary.FailedNames)
     {
         $report.Add("failed: $name")
+        if ($null -ne $firstFailure -and $firstFailure.Name -ceq $name)
+        {
+            # The message of the first failure only, so a run with many failures stays short; the rest is in the log.
+            foreach ($line in $firstFailure.Lines)
+            {
+                $report.Add("  $line")
+            }
+
+            if ($firstFailure.More -gt 0)
+            {
+                $report.Add("  ... $($firstFailure.More) more line(s) in the log")
+            }
+
+            $firstFailure = $null
+        }
     }
 
     $report.Add("log: $($focusedRun.LogPath)")
@@ -4574,6 +4696,128 @@ function Invoke-Mutations
         VerdictCommit = $verdictCommit
         Report = $report.ToArray()
     }
+}
+
+function Invoke-IpePublish
+{
+    param(
+        [Parameter(Mandatory)][string]$Root,
+        [Parameter(Mandatory)][string]$ProjectPath,
+        [Parameter(Mandatory)][string]$Output,
+        [Parameter(Mandatory)][string]$Configuration,
+        [Parameter(Mandatory)][string]$LogPath,
+        [Parameter(Mandatory)][int]$TimeoutSeconds
+    )
+
+    # -nodeReuse:false so a killed publish leaves no MSBuild node processes behind.
+    $arguments = [string[]]@('publish', $ProjectPath, '--configuration', $Configuration, '--output', $Output, '-nodeReuse:false')
+    $process = Invoke-IpeProcess -FilePath 'dotnet' -ArgumentList $arguments -WorkingDirectory $Root -TimeoutSeconds $TimeoutSeconds -LogPath $LogPath
+    return [pscustomobject]@{
+        ExitCode = $process.ExitCode
+        TimedOut = $process.TimedOut
+        ElapsedSeconds = $process.ElapsedSeconds
+        LogPath = $LogPath
+        Summary = Get-RunSummary -Path $LogPath -Kind msbuild
+    }
+}
+
+function Get-IpeWorktreeRoots
+{
+    # Every worktree of the repository that Worktree belongs to (the main checkout and the linked ones).
+    param([Parameter(Mandatory)][string]$Worktree)
+
+    $roots = [System.Collections.Generic.List[string]]::new()
+    foreach ($line in (Invoke-Git -Worktree $Worktree -Arguments @('worktree', 'list', '--porcelain')).Lines)
+    {
+        if ($line.StartsWith('worktree ', [System.StringComparison]::Ordinal))
+        {
+            $roots.Add((Get-IpeNormalPath $line.Substring(9)))
+        }
+    }
+
+    return , $roots.ToArray()
+}
+
+function Publish-Project
+{
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$Worktree,
+        [Parameter(Mandatory)][string]$Project,
+        [Parameter(Mandatory)][string]$Output,
+        [string]$Configuration = 'Release',
+        [int]$TimeoutSeconds,
+        [string]$Tag,
+        [string]$Drive,
+        [string]$ConfigPath
+    )
+
+    Assert-IpeAbsolutePath -Path $Worktree -Name 'Worktree'
+    Assert-IpeAbsolutePath -Path $Output -Name 'Output'
+    Assert-IpeName -Value $Configuration -Name 'Configuration'
+    $tree = Get-IpeNormalPath $Worktree
+    $config = Resolve-IpeConfig -Worktree $tree -ConfigPath $ConfigPath
+    $projectPath = Get-IpeNormalPath (Join-IpeTreePath -Root $tree -Relative $Project)
+    $projectRelative = ConvertTo-IpeRepoPath -Roots @($tree) -Path $projectPath
+    if ($null -eq $projectRelative -or -not (Test-Path -LiteralPath $projectPath -PathType Leaf))
+    {
+        throw (New-IpeErrorRecord -ErrorId 'Ipe.BadArguments' -Message "-Project '$Project' is not a project file in $tree" -Category InvalidArgument)
+    }
+
+    # Published files inside a worktree would show up as untracked files there, or be committed by accident.
+    $outputPath = Get-IpeNormalPath $Output
+    if (Test-Path -LiteralPath $outputPath -PathType Leaf)
+    {
+        throw (New-IpeErrorRecord -ErrorId 'Ipe.BadArguments' -Message "-Output $outputPath is a file" -Category InvalidArgument)
+    }
+
+    foreach ($root in (Get-IpeWorktreeRoots -Worktree $tree))
+    {
+        if ((Test-IpeSamePath $root $outputPath) -or $null -ne (ConvertTo-IpeRepoPath -Roots @($root) -Path $outputPath))
+        {
+            throw (New-IpeErrorRecord -ErrorId 'Ipe.BadArguments' -Message "-Output $outputPath is inside the git worktree $root; publish to a directory outside every worktree of the repository" -Category InvalidArgument)
+        }
+    }
+
+    if (-not $Tag)
+    {
+        $Tag = "publish-$([System.IO.Path]::GetFileNameWithoutExtension($projectPath))"
+    }
+
+    Assert-IpeName -Value $Tag -Name 'Tag'
+    if (-not $TimeoutSeconds)
+    {
+        $TimeoutSeconds = $config.Timeouts.BuildSeconds
+    }
+
+    $logPath = Join-Path (Get-IpeLogDirectory -Tree $tree -Config $config) "$Tag.log"
+    $driveArguments = @{ Worktree = $tree; ConfigPath = $config.ConfigPath }
+    if ($Drive)
+    {
+        $driveArguments.Drive = $Drive
+    }
+
+    $mapping = Use-Drive @driveArguments
+    try
+    {
+        $publish = Invoke-IpePublish -Root $mapping.Root -ProjectPath (Join-IpeTreePath -Root $mapping.Root -Relative $projectRelative) -Output $outputPath -Configuration $Configuration -LogPath $logPath -TimeoutSeconds $TimeoutSeconds
+    }
+    finally
+    {
+        if ($mapping.Created)
+        {
+            [void](Use-Drive -Worktree $tree -Drive $mapping.Drive -Unmap -ConfigPath $config.ConfigPath)
+        }
+    }
+
+    $passed = -not $publish.TimedOut -and $publish.ExitCode -eq 0
+    $verdict = if ($publish.TimedOut) { "FAIL (timed out after $TimeoutSeconds s)" } elseif ($publish.ExitCode -ne 0) { "FAIL (exit $($publish.ExitCode))" } else { 'pass' }
+    $report = [string[]]@(
+        "publish $projectRelative ($Configuration): $verdict, $($publish.Summary.Errors) error(s), $($publish.Summary.Warnings) warning(s), $($publish.ElapsedSeconds) s"
+        "output: $outputPath"
+        "log: $logPath"
+    )
+    return [pscustomobject]@{ ExitCode = if ($passed) { 0 } else { 1 }; Output = $outputPath; LogPath = $logPath; Report = $report }
 }
 
 # Workflow: commits, merges, tickets, worktrees, the run ledger and review findings ----------------------------------
@@ -6730,6 +6974,7 @@ function ReviewBundle
 Export-ModuleMember -Function @(
     'Invoke-Git'
     'Search-Worktree'
+    'Show-Files'
     'Edit-File'
     'Get-RunSummary'
     'Use-Drive'
@@ -6743,6 +6988,7 @@ Export-ModuleMember -Function @(
     'Repeat-Tests'
     'Invoke-FullCheck'
     'Invoke-Mutations'
+    'Publish-Project'
     'Commit-Change'
     'Merge-Ticket'
     'Resolve-Ticket'

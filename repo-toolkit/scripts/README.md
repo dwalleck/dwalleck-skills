@@ -147,7 +147,7 @@ Example: a repo's committed config has `UseSubst = $false` for a clone at `C:\sr
 
 ## Commands
 
-Every command also takes `-ConfigPath`.
+Every command takes `-ConfigPath`. `Show-Files` accepts it and ignores it: it needs no config.
 
 ### Core and checks
 
@@ -155,6 +155,7 @@ Every command also takes `-ConfigPath`.
 |---|---|
 | `Invoke-Git -Worktree -Arguments [-TimeoutSeconds] [-AllowExitCodes] [-Bytes] [-Environment]` | Runs git with long paths on. Throws with git's stderr when the exit code is not allowed. |
 | `Search-Worktree -Worktree -Pattern [-Path] [-Fixed] [-IgnoreCase]` | Runs `git grep -n -I --untracked -E` and supports `\|` alternation. Searches worktrees and paths outside the workspace. No match returns an empty result with exit 0. |
+| `Show-Files -Paths 'a,b,c' [-Head <n>]` | Prints each file under a one-line header, `--- <path> (<n> lines)`, or `--- <path> (<n> lines, first <h> shown)` when `-Head` cuts it. Use it instead of `cat` calls with shell separators between them. A missing file prints `--- <path> (missing)` (a directory `(a directory, not shown)`) and the other files are still printed; the exit code is 0 either way. A relative path resolves against the current directory. |
 | `Edit-File -Path -Find -Replace -ExpectCount [-Occurrence]` | Replaces ordinal text and keeps the file's BOM and newline style. If the match count differs from `-ExpectCount`, it throws `Ipe.MatchCount` and leaves the file untouched. |
 | `Get-RunSummary -Path [-Kind auto\|tunit\|xunit\|msbuild]` | Parses a test or build log: totals, failed names, zero tests, warnings and errors. |
 | `Use-Drive -Worktree [-Drive] [-Unmap]` | Maps the tree to a free `DrivePool` letter, or reuses an existing mapping. A conflict exits 2. `-Unmap` removes only this tree's mapping. With `UseSubst = $false`, it returns the tree unchanged. |
@@ -169,10 +170,11 @@ Every command also takes `-ConfigPath`.
 
 | Command | Behaviour |
 |---|---|
-| `Invoke-Focused -Worktree -Project [-Classes] [-Filter] [-NoBuild] [-TimeoutSeconds] [-Trx] [-Tag] [-AllowSkip]` | Builds and runs one configured project, filtered by class: TUnit `/*/*/(A\|B)/*`, xUnit `FullyQualifiedName~A\|...`. It fails on a test failure, zero tests, or a skip in a `NeedsSql` project. |
+| `Invoke-Focused -Worktree -Project [-Classes] [-Filter] [-NoBuild] [-TimeoutSeconds] [-Trx] [-Tag] [-AllowSkip]` | Builds and runs one configured project, filtered by class: TUnit `/*/*/(A\|B)/*`, xUnit `FullyQualifiedName~A\|...`. It fails on a test failure, zero tests, or a skip in a `NeedsSql` project. Under the first `failed: <name>` line it prints that test's message from the log, indented, at most 20 lines (then `... <n> more line(s) in the log`); the other failed tests are named only, and `log: <path>` follows. |
 | `Repeat-Tests -Worktree -Project -Runs [-Classes] [-Filter] [-MaxThreads] [-MinThreads] [-Slowest] [-Trx] [-NoBuild]` | Builds once, then runs n times and prints one line per run. Thread caps apply to the child process only. `-Slowest n` prints the slowest tests, read from the TRX files. |
-| `Invoke-FullCheck -Worktree -Base [-Tag] [-Drive]` | Runs a non-incremental solution build, then Compare-Warnings, then every configured project in order with SQL, then Invoke-Format, Test-LineEndings, then each `ExtraChecks` script, and a leaked-database list. Writes `<LogDir>\<tag>-summary.txt` and the full-check record. It never commits. |
+| `Invoke-FullCheck -Worktree -Base [-Tag] [-Drive]` | Runs a non-incremental solution build (the summary line says so: `build (non-incremental): pass, ...`), then Compare-Warnings, then every configured project in order with SQL, then Invoke-Format, Test-LineEndings, then each `ExtraChecks` script, and a leaked-database list. Writes `<LogDir>\<tag>-summary.txt` and the full-check record. It never commits. |
 | `Invoke-Mutations -Worktree (-Feature \| -SpecDir) [-Only] [-AffectedSince <ref>] [-HangSeconds] [-AppendVerdicts] [-CommitVerdicts <Id> [-VerdictTrailer]] [-RestoreOnly] [-ValidateOnly [-ListAll]] [-NoFinalRebuild]` | Runs the checked-in mutation records. It journals each file, applies the edits, builds, runs the filter under a hang limit and restores the bytes. It refuses a dirty tree and ends with a clean-tree check and a rebuild. `-ValidateOnly` checks match counts only: it prints one `FAIL` line for each edit that does not match, then `validated N edit(s) in M record(s): K failed, S stale` (K and S count records); `-ListAll` prints one line per edit and per stale record as well. `-AffectedSince <ref>` runs (or validates) only the records the change `<ref>..HEAD` affects; see "Affected records" below. `-RestoreOnly` restores the journal of a killed run. |
+| `Publish-Project -Worktree -Project <csproj> -Output <dir> [-Configuration Release] [-TimeoutSeconds] [-Tag]` | Runs `dotnet publish <project> --configuration <c> --output <dir>` for one project of the tree, under `Timeouts.BuildSeconds` unless `-TimeoutSeconds` is given, with the log in `<LogDir>\<tag>.log` (tag `publish-<project name>`). `-Output` is absolute and must lie outside every git worktree of the repository (the main checkout and each linked worktree); anything else is refused before dotnet runs. Prints `publish <project> (<configuration>): pass, ...`, `output: <dir>` and `log: <path>`. |
 
 ### Workflow
 

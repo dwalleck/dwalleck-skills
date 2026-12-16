@@ -132,6 +132,46 @@ function Test-SearchWorktreeHandlesAlternationAndNoMatch
     }
 }
 
+function Test-ShowFilesPrintsEachFileUnderAHeaderAndGoesOnPastAMissingOne
+{
+    Import-IpeForTest
+    $directory = $null
+    try
+    {
+        $directory = New-TempDir
+        $first = Join-Path $directory 'a.txt'
+        $empty = Join-Path $directory 'b.txt'
+        $missing = Join-Path $directory 'c.txt'
+        Write-TestBytes -Path $first -Text "one`r`ntwo`r`n`r`nfour`r`n" -Bom
+        Write-TestBytes -Path $empty -Text ''
+        $all = Show-Files -Paths @($first, $missing, $empty, $directory)
+        Assert-Equal 0 $all.ExitCode
+        Assert-Equal @("--- $first (4 lines)", 'one', 'two', '', 'four', "--- $missing (missing)", "--- $empty (0 lines)", "--- $directory (a directory, not shown)") $all.Report
+        Assert-Equal @($missing, $directory) $all.Missing
+        $head = Show-Files -Paths @($first, $empty) -Head 2
+        Assert-Equal @("--- $first (4 lines, first 2 shown)", 'one', 'two', "--- $empty (0 lines)") $head.Report
+
+        # Through the entry point, from a directory with no repo and no config: a comma list, one path relative.
+        $output = Use-TestEnvironment -Variables @{ IPE_CONFIG = $null } -ScriptBlock {
+            Push-Location -LiteralPath $directory
+            try
+            {
+                @(& $script:PwshPath -NoProfile -NonInteractive -File $script:IpeEntryPath Show-Files -Paths "a.txt,$missing" -Head 1 2>&1 | ForEach-Object { "$_" })
+                Assert-Equal 0 $LASTEXITCODE
+            }
+            finally
+            {
+                Pop-Location
+            }
+        }
+        Assert-Equal @('--- a.txt (4 lines, first 1 shown)', 'one', "--- $missing (missing)") $output
+    }
+    finally
+    {
+        Remove-TempDir $directory
+    }
+}
+
 function Test-EditFileKeepsBomAndCrlf
 {
     Import-IpeForTest
