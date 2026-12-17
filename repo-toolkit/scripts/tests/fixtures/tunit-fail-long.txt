@@ -1,7 +1,7 @@
 failed Total_AddsEveryLine(order-0001, 3) (14ms)
   TUnit.Engine.Exceptions.TestFailedException: [Test Failure] AssertionException: Expected to be equal to "30.00"
   but received "20.00"
-  
+
   at Assert.That(order.Total()).IsEqualTo(expected)
     at Contoso.Tests.Orders.OrderTests.Total_AddsEveryLine(String id, Int32 lines) in /src/tests/Contoso.Tests/Orders/OrderTests.cs:24
     at Contoso.Tests.Orders.OrderSteps.Step01() in /src/tests/Contoso.Tests/Orders/OrderSteps.cs:11
@@ -26,7 +26,7 @@ failed Total_AddsEveryLine(order-0001, 3) (14ms)
 failed Create_RejectsEmptyName (12ms)
   TUnit.Engine.Exceptions.TestFailedException: [Test Failure] AssertionException: Expected to be false
   but found true
-  
+
   at Assert.That(order.IsValid).IsFalse()
     at Contoso.Tests.Orders.OrderTests.Create_RejectsEmptyName() in /src/tests/Contoso.Tests/Orders/OrderTests.cs:13
        --- TUnit internals omitted (run with --detailed-stacktrace for full trace) ---

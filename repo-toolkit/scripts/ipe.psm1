@@ -4351,7 +4351,7 @@ function Get-IpeFirstFailure
 
         $name = $Matches[1]
         $body = [System.Collections.Generic.List[string]]::new()
-        for ($j = $i + 1; $j -lt $lines.Count -and $lines[$j] -match '^\s' -and $lines[$j] -notmatch $header; $j++)
+        for ($j = $i + 1; $j -lt $lines.Count -and (($lines[$j] -eq '') -or $lines[$j] -match '^\s') -and $lines[$j] -notmatch $header; $j++)
         {
             $body.Add($lines[$j].TrimEnd())
         }
