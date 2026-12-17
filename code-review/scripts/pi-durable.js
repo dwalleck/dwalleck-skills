@@ -1,9 +1,14 @@
 // Durable Subagents workflow body. Root owns the diff, deduplication and verdict policy.
 // Each invocation is one independent batch, not a ticket or an approval.
-const { stage, jobs, cwd, findingIds } = args;
+const { stage, jobs, cwd, findingIds, models } = args;
+const stages = ['find', 'verify', 'sweep', 'repair'];
 const blank = x => typeof x !== 'string' || !x.trim();
-if (!['find', 'verify', 'sweep', 'repair'].includes(stage) || !cwd || !Array.isArray(jobs) || !jobs.length)
+if (!stages.includes(stage) || !cwd || !Array.isArray(jobs) || !jobs.length)
   throw new Error('Expected a review stage, checkout and nonempty jobs');
+// Validate the entire route up front: a missing later stage must not inherit the host model.
+if (models !== undefined && (!models || Object.keys(models).length !== stages.length ||
+    stages.some(s => typeof models[s] !== 'string' || !/^[^\s/]+\/[^\s/][^\s]*$/.test(models[s]))))
+  throw new Error('Expected models with a concrete provider/id for find, verify, sweep and repair');
 if ((stage === 'sweep' || stage === 'repair') && jobs.length !== 1)
   throw new Error(`Use one fresh ${stage} reviewer`);
 if (stage === 'repair' && (!Array.isArray(findingIds) || !findingIds.length || findingIds.some(blank) ||
@@ -28,7 +33,8 @@ const tools = ['read', 'grep', 'find', 'ls', 'ask', 'report'];
 // The Lens loader can enable writes; lsp_navigation itself can apply edits.
 if (args.lens === true) tools.push('symbol_search', 'read_symbol', 'read_enclosing', 'module_report');
 const results = await runs.all(jobs.map(({key, task}) => ({
-  key, task, agent: 'reviewer', cwd, isolation: 'none', writer: false, tools, schema
+  key, task, agent: 'reviewer', cwd, isolation: 'none', writer: false, tools, schema,
+  ...(models === undefined ? {} : {model: models[stage]})
 })));
 // A resumed call can finish normally with just an acknowledgment. Require a report.
 if (results.length !== jobs.length) throw new Error('Incomplete review batch');

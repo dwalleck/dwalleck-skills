@@ -17,13 +17,30 @@ For [repair mode](repair-review.md), pin the evidence as above. Run **one** job 
 - Durable: use `args: {stage: "repair", cwd, findingIds: ["max-1:C3"], jobs: [{key: "repair", task}]}` with the actual assigned IDs in both `findingIds` and the brief. Require `report` with `outcome: "ok"` and the repair object as `data`, or failure if blocked.
 - pi-subagents: use a single fresh read-only reviewer with an output artifact containing the same repair object.
 
+## Conditional efficiency
+
+Use the full matrix unless this is an `implement-spec` **max** review with `conditional efficiency` pinned in the run rules. An explicit request for all angles takes precedence. Root decides from the pinned diff and acceptance criteria **before** dispatch, including tests and scripts:
+
+- **Keep** the efficiency finder for a resource requirement or a change to buffering, resource lifetime, significant scans, repeated I/O, startup or hot paths, concurrency or transaction/lock duration. Keep it when uncertain.
+- **Omit only `efficiency`** when none applies. For example, correcting a message literal can qualify; adding a lookup per message does not. All findings still count, including efficiency issues raised by other reviewers.
+
+Record the decision, concrete reason and expected keys with the patch hash. Use the actual `5+5` or `5+4` in Run and put the reason in Notes. On recovery require the recorded set; a missing or failed worker is never an omission. Decide afresh for each changed scope, including the full final diff. If a missed trigger surfaces, complete the efficiency review on the same pin and reconcile candidates, votes and sweep before accepting. Repair mode is unchanged.
+
 ## Full reviews — run the stages in order
 
-1. **find** — one fresh reviewer per angle in the level matrix. Give it the intro, [finder rules](finder-rules.md), exactly one angle file, and candidate cap. Expect all eight keys (ten at max), including explicit empty lists. Save each result by key.
+1. **find** — one fresh reviewer per selected angle. Give it the intro, [finder rules](finder-rules.md), exactly one angle file, and candidate cap. Require each expected key, including explicit empty lists. Save each result by key.
 2. **verify** — root [deduplicates](dedup.md). Give each remaining candidate its own new reviewer with the [verifier prompt and applicable rubric](verify.md), source context, and no other candidates. Skip only for zero candidates. Require a vote with evidence before applying the policy. Missing or malformed reports are infrastructure failures, not votes.
 3. **sweep** — at max even with no candidates, give a fresh reviewer the [gap sweep](gap-sweep.md), finder rules and kept list. Label additions `unverified (sweep)`.
 
 ### Durable
+
+**Model selection.** Without a requested route, omit `models` to preserve normal reviewer selection. For a pinned route, record the complete map in the run rules and pass that same `args.models` on **every** call, including repair and recovery. Use concrete `provider/id[:thinking]` values from the operator, not pools, agent guesses or reviewed files. Check authorization for every provider before sending any material. Example shape:
+
+```json
+{"models":{"find":"provider/finder","verify":"provider/verifier","sweep":"provider/finder","repair":"provider/finder"}}
+```
+
+The script sets the model per reviewer; a workflow-level `model` is not a substitute. Record each worker's actual model from Durable status with the workflow ID and keys. If a pinned model is unavailable, differs, or cannot be confirmed, hold that stage and report it. Never silently omit the map, switch providers or treat missing results as approval.
 
 For each stage, call `subagents` with the absolute path to [pi-durable.js](../scripts/pi-durable.js) as `workflow` and `args: {stage, cwd, jobs}`. `cwd` is the absolute review checkout. Each job is `{key, task}` with a unique stable angle or candidate key and the complete brief. Use a stable, unique `request` per review/stage/batch, using the same request and inputs only for the same submission. Record the returned workflow ID (pending `rid` is not a second submission). Example task suffixes that override the general reviewer's prose format:
 

@@ -47,6 +47,8 @@ Parse `/skill:code-review` in Pi, `/code-review` elsewhere, or the caller's inst
 | high | 3+5 angles → 1-vote verify (recall-biased) | same 8 | up to 6 | recall | no | 10 |
 | max | 5+5 angles → 1-vote verify → sweep | A, B, C, D, E + the same 5 (10) | up to 8 | max | yes, up to 8 more | 15 |
 
+For Pi `implement-spec` runs with [conditional efficiency](references/pi-route.md#conditional-efficiency) pinned, apply that decision before dispatching `max` finders. Only the dedicated efficiency finder can be omitted; all other matrix settings stand.
+
 Default cap applies to diff, path and PR targets; branch targets and
 implement-spec reviews default to `all` (see Arguments).
 

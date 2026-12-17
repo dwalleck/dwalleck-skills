@@ -22,6 +22,7 @@ test('one read-only reviewer covers the batch and preserves unresolved verdicts'
   assert.equal(calls.length, 1);
   const [worker] = calls;
   assert.equal(worker.agent, 'reviewer');
+  assert.equal(Object.hasOwn(worker, 'model'), false);
   assert.equal(worker.writer, false);
   assert.equal(worker.task, job.task);
   assert.deepEqual(worker.tools, ['read', 'grep', 'find', 'ls', 'ask', 'report']);
@@ -44,6 +45,30 @@ test('Lens adds only read-only inspection tools to every review stage', async ()
     assert.equal(calls.length, 1, stage);
     assert.equal(calls[0].writer, false, stage);
     assert.deepEqual(calls[0].tools, [...tools, 'symbol_search', 'read_symbol', 'read_enclosing', 'module_report'], stage);
+  }
+});
+
+const models = {
+  find: 'first/finder:high', verify: 'second/verifier', sweep: 'third/sweep', repair: 'fourth/repair'
+};
+
+test('every reviewer uses the concrete model pinned for its stage', async () => {
+  for (const [stage, model] of Object.entries(models)) {
+    const jobs = stage === 'verify' || stage === 'find' ? [job, {...job, key: 'other'}] : [job];
+    const data = stage === 'verify' ? {vote: 'REFUTED', evidence: 'Guard.cs:4 rejects empty batches.'}
+      : stage === 'repair' ? report : {findings: []};
+    await run({...args, stage, models, jobs}, {all: async calls => {
+      assert.deepEqual(calls.map(c => c.model), jobs.map(() => model), stage);
+      return calls.map(({key}) => ({key, status: 'ok', ok: true, data}));
+    }});
+  }
+});
+
+test('invalid routes stop before any dispatch, including a missing later stage', async () => {
+  const noDispatch = {all: () => assert.fail('unexpected dispatch')};
+  for (const invalid of [null, {}, {find: models.find}, {...models, typo: 'first/model'},
+    ...['', 'pool', 'first/', '/model', 'first/model second/model', 42].map(verify => ({...models, verify}))]) {
+    await assert.rejects(run({...args, stage: 'find', models: invalid}, noDispatch), /models/);
   }
 });
 
