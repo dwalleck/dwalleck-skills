@@ -32,9 +32,27 @@ the `run_workflow` result. It lists every finding of the reviews in steps 5, 7 a
 
 To pause the run, when the run starts from an earlier session's handoff, or after an unplanned stop with no handoff, read [PAUSE-RESUME.md](PAUSE-RESUME.md).
 
+**Run safety gates**: Root records the tracker identity, authorized scope, integration branch, and full base revision
+before dispatch. It recomputes the frontier after every merge and on resume, and names the fixed foundation wave before
+parallel work. Every worktree, review, build, test, and evidence result carries exact base/head/tree pins. A branch name
+or moving working tree does not satisfy a gate.
+
+Before an implementer edits, it writes a change-impact note naming affected callers, interfaces, existing tests, and
+compatibility risks. When several findings share a cause, fix that cause once and re-check every affected finding. A
+bounded repair review carries finding IDs, the previous report, exact base/head, patch hash, focused evidence, and a
+negative control; escalate to a full review when scope, architecture, base, or coverage changes.
+
+Root reserves one verification window for the reviewed candidate. Required evidence proves acceptance on that pinned tree;
+investigative evidence records uncertainty but does not replace a verdict. Archive snapshots with
+`Save-VerificationEvidence`, then keep the archive immutable. Before resuming or merging, reconcile the tracker, ledger,
+frontier, ownership, candidate pins, review rounds, mutation records, evidence paths, and verification-window reservation.
+After two unsuccessful repair rounds, pause for reassessment rather than guessing.
+
 ## Steps
 
-1. Read the spec and tickets to understand the task graph. Name the **shared-foundation wave** in the ledger: the tickets that the most other tickets are blocked by.
+1. Read the spec and tickets to understand the task graph. Confirm the tracker identity and authorized scope, pin the
+integration base, and name the **shared-foundation wave**: the earliest tickets that block the most scoped work. Compute
+the initial frontier from the tracker; a ticket outside scope or with an unresolved blocker is not eligible.
 
 2. (optional) Use an **exploration subagent** to conduct any exploration required by the tickets - relevant codebase files or external documentation. Ensure the exploration subagent can save files - it should save its markdown notes in a directory outside the repo, accessible by all future subagents, in the form the rules file's "Research notes" section gives. This lets **implementer subagents** focus on implementation rather than exploration. Before ticket 01, run a short **spike** (a throwaway test in a scratch folder) for every `unverified` framework behaviour the plan relies on and for every seam a ticket says to test, and update the note. The spike shows the seam can be exercised as the ticket asks; when it cannot, root puts the ticket to the user as a decision before dispatching it.
 

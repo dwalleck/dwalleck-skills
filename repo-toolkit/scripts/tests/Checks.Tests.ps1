@@ -269,3 +269,48 @@ function Test-CleanupAppExitsTwoWhenTheVariableIsMissing
         Assert-Contains $result.StdErr 'environment variable IPE_SELFTEST_CLEANUP is not set'
     }
 }
+
+
+function Test-FormatRejectsUnloadedReferencesDespiteZeroExit
+{
+    Import-IpeForTest
+    $tree = New-TempDir
+    try
+    {
+        $config = New-TestConfig -Directory $tree -Overrides @{ UseSubst = '$false' }
+        Write-TestBytes -Path (Join-Path $tree 'A.cs') -Text "class A { }`n"
+        & (Get-Module ipe) {
+            function script:Invoke-IpeProcess
+            {
+                param($FilePath, $ArgumentList, $WorkingDirectory, $TimeoutSeconds, $LogPath, $Environment)
+                if ($FilePath -ne 'dotnet' -or $ArgumentList[0] -ne 'format') { throw "Unexpected command: $FilePath $ArgumentList" }
+                [void][System.IO.Directory]::CreateDirectory((Split-Path -Parent $LogPath))
+                $message = 'A different warning.'
+                if ($ArgumentList[1] -eq 'style' -and (Test-Path -LiteralPath (Join-Path $WorkingDirectory 'missing')))
+                {
+                    $message += "`nRequired references did not load for Contoso or referenced project. Run ``dotnet restore`` prior to formatting."
+                }
+                [System.IO.File]::WriteAllText($LogPath, '')
+                [System.IO.File]::WriteAllText("$LogPath.stderr", $message)
+                return [pscustomobject]@{ ExitCode = 0; TimedOut = $false }
+            }
+        }
+        $arguments = @{ Worktree = $tree; Base = 'HEAD'; Paths = @('A.cs'); ConfigPath = $config }
+        $marker = Join-Path $tree 'missing'
+        Write-TestBytes -Path $marker -Text 'missing references'
+        $failed = Invoke-Format @arguments
+        Assert-Equal 1 $failed.ExitCode
+        Assert-Contains $failed.Report 'format whitespace: pass'
+        Assert-Contains $failed.Report "format style: FAIL (required references did not load; see $($failed.Passes[1].LogPath).stderr)"
+        Assert-Equal 'format: FAIL' $failed.Report[-1]
+
+        Remove-Item -LiteralPath $marker
+        $recovered = Invoke-Format @arguments
+        Assert-Equal 0 $recovered.ExitCode
+        Assert-Contains $recovered.Report 'format style: pass'
+    }
+    finally
+    {
+        Remove-TempDir $tree
+    }
+}

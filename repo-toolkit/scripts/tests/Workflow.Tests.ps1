@@ -201,11 +201,18 @@ function Install-MergeSeams
         {
             param(
                 [string]$Worktree, [string]$Feature, [string]$SpecDir, [string[]]$Only, [string]$Tag, [string]$Drive,
-                [string]$ConfigPath, [switch]$AllowStaged, [switch]$NoFinalRebuild
+                [string]$ConfigPath, [switch]$AllowStaged, [switch]$NoFinalRebuild, [switch]$AppendVerdicts, [string]$VerdictLabel
             )
 
             $state = $global:IpeMergeTest
-            $state.Mutations.Add([pscustomobject]@{ Only = $Only; SpecDir = $SpecDir; Tag = $Tag; AllowStaged = [bool]$AllowStaged })
+            $state.Mutations.Add([pscustomobject]@{ Only = $Only; SpecDir = $SpecDir; Tag = $Tag; AllowStaged = [bool]$AllowStaged; AppendVerdicts = [bool]$AppendVerdicts; VerdictLabel = $VerdictLabel })
+            if ($AppendVerdicts)
+            {
+                foreach ($id in $Only)
+                {
+                    Add-IpeVerdictLine -Path (Join-Path $SpecDir "$id.md") -Line "- Verified 2026-01-01 at ${VerdictLabel}: red, 1 failed of 3 (Unit, filter none); restored."
+                }
+            }
             return [pscustomobject]@{ ExitCode = $state.MutationExit; Results = @(); Remnants = [string[]]@(); Report = [string[]]@("fake mutations: $($Only -join ', ')") }
         }
     }
@@ -222,6 +229,13 @@ function New-MergeState
         MutationExit = $MutationExit
     }
     return $global:IpeMergeTest
+}
+
+function Get-TestRecordPath
+{
+    param([Parameter(Mandatory)][string]$Repo, [Parameter(Mandatory)][string]$Id)
+
+    return Join-Path $Repo ".scratch\demo\mutations\$Id.md"
 }
 
 function Write-WorkflowRecord
@@ -2155,4 +2169,199 @@ function Test-ReviewBundleRefusesBadOutAndBase
         Remove-TempDir $repo
         Remove-TempDir $parent
     }
+}
+
+
+function Test-MergeTicketWritesTheVerdictLinesIntoTheMergeCommit
+{
+    Import-IpeForTest
+    Install-MergeSeams
+    $fixture = $null
+    try
+    {
+        $fixture = New-MergeFixture -IntegrationMoves
+        $state = New-MergeState
+        $result = Invoke-TestMerge -Fixture $fixture
+        Assert-Equal 0 $result.ExitCode
+        $sourceShort = Get-TestShortSha $fixture.Repo $fixture.SourceHead
+        $preShort = Get-TestShortSha $fixture.Repo $fixture.PreTip
+        Assert-Equal @($true, "merge of $sourceShort into $preShort") @($state.Mutations[0].AppendVerdicts, $state.Mutations[0].VerdictLabel)
+        Assert-Contains $result.Report 'mutation records match the merged tree (validated 2 edit(s) in 2 record(s): 0 failed, 0 stale)'
+        Assert-Contains $result.Report 'verdicts: written to 1 record(s) and staged for the merge commit'
+        # One commit, the merge, and it carries the verdict line of the record that ran and of no other.
+        Assert-Equal @($fixture.PreTip, $fixture.SourceHead) @((Get-TestRevision $fixture.Repo 'HEAD^1'), (Get-TestRevision $fixture.Repo 'HEAD^2'))
+        $committed = (Invoke-Git -Worktree $fixture.Repo -Arguments @('show', 'HEAD:.scratch/demo/mutations/m-other.md')).StdOut
+        Assert-Contains $committed "- Verified 2026-01-01 at merge of $sourceShort into ${preShort}: red, 1 failed of 3 (Unit, filter none); restored."
+        Assert-Equal @() @((Invoke-Git -Worktree $fixture.Repo -Arguments @('diff', '--name-only', 'HEAD^1', 'HEAD', '--', '.scratch/demo/mutations/m-calc.md')).Lines)
+        Assert-Equal @() (Get-TestStatus $fixture.Repo)
+    }
+    finally
+    {
+        Remove-MergeFixture $fixture
+    }
+}
+
+function Test-MergeTicketFailedMutationsPutTheRecordsBackAndAbort
+{
+    Import-IpeForTest
+    Install-MergeSeams
+    $fixture = $null
+    try
+    {
+        $fixture = New-MergeFixture -IntegrationMoves
+        $state = New-MergeState -MutationExit 1
+        $record = Get-TestRecordPath $fixture.Repo 'm-other'
+        $before = [System.IO.File]::ReadAllBytes($record)
+        $result = Invoke-TestMerge -Fixture $fixture
+        Assert-Equal 1 $result.ExitCode
+        Assert-Equal 1 $state.Mutations.Count
+        Assert-Equal 'merge: FAIL (mutations m-other failed)' $result.Report[-1]
+        Assert-Equal $fixture.PreTip (Get-TestRevision $fixture.Repo)
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $fixture.Repo '.git\MERGE_HEAD'))) 'the merge is still in progress'
+        Assert-Equal $before ([System.IO.File]::ReadAllBytes($record))
+        Assert-Equal @() (Get-TestStatus $fixture.Repo)
+    }
+    finally
+    {
+        Remove-MergeFixture $fixture
+    }
+}
+
+function Test-MergeTicketRecordThatNoLongerMatchesExitsThreeAndContinueValidatesAgain
+{
+    Import-IpeForTest
+    Install-MergeSeams
+    $fixture = $null
+    try
+    {
+        # The ticket rewrites the line 'a + b' and re-points its own record; meanwhile main gained a record on that line.
+        $fixture = New-MergeFixture
+        $state = New-MergeState
+        Write-TestBytes -Path (Join-Path $fixture.Source 'src\Calc.cs') -Text "class Calc`r`n{`r`n    int Add(int a, int b) => b + a;`r`n    int Sub(int a, int b) => a - b;`r`n}`r`n"
+        Write-WorkflowRecord -Repo $fixture.Source -Id 'm-calc' -File 'src/Calc.cs' -Find 'b + a'
+        New-TempCommit -Repo $fixture.Source -Message 'feat(01): swap the operands'
+        Write-WorkflowRecord -Repo $fixture.Repo -Id 'm-late' -File 'src/Calc.cs' -Find 'a + b'
+        New-TempCommit -Repo $fixture.Repo -Message 'test(00): a record on Add'
+        $fixture.SourceHead = Get-TestRevision $fixture.Source
+        $fixture.PreTip = Get-TestRevision $fixture.Repo
+
+        $output = & $script:PwshPath -NoProfile -NonInteractive -File $script:IpeEntryPath Merge-Ticket -Integration $fixture.Repo -Source $fixture.Source -Id 01 -Feature demo -ConfigPath $fixture.Config 2>&1
+        Assert-Equal 3 $LASTEXITCODE
+        $text = ($output | ForEach-Object { "$_" }) -join "`n"
+        Assert-Contains $text 'no longer match the merged tree:'
+        Assert-Contains $text 'FAIL m-late: src/Calc.cs matches 0, expected 1'
+        Assert-Contains $text 'validated 3 edit(s) in 3 record(s): 1 failed, 0 stale'
+        Assert-Contains $text 'merge: STOPPED, left in progress. Re-point each record named above'
+        Assert-NotContains $text 'm-calc'
+        Assert-True (Test-Path -LiteralPath (Join-Path $fixture.Repo '.git\MERGE_HEAD')) 'MERGE_HEAD is missing after the stop'
+        Assert-Equal $fixture.PreTip (Get-TestRevision $fixture.Repo)
+
+        # -Continue validates again: nothing was re-pointed, so it stops again and runs no check.
+        $again = Invoke-TestMerge -Fixture $fixture -Continue
+        Assert-Equal 3 $again.ExitCode
+        Assert-Contains $again.Report 'FAIL m-late: src/Calc.cs matches 0, expected 1'
+        Assert-Equal 0 $state.Checks.Count
+        Assert-True (Test-Path -LiteralPath (Join-Path $fixture.Repo '.git\MERGE_HEAD')) 'MERGE_HEAD is missing after the second stop'
+
+        # A record that cannot be read stops the same way and keeps the merge.
+        Write-TestBytes -Path (Get-TestRecordPath $fixture.Repo 'm-late') -Text "# no front matter`r`n"
+        Invoke-TestGit -Repo $fixture.Repo -Arguments @('add', '.scratch/demo/mutations/m-late.md') | Out-Null
+        $unreadable = Invoke-TestMerge -Fixture $fixture -Continue
+        Assert-Equal 3 $unreadable.ExitCode
+        Assert-True (@($unreadable.Report | Where-Object { $_ -like 'FAIL *m-late.md: no front matter*' }).Count -eq 1) 'the unreadable record is not named'
+
+        Write-WorkflowRecord -Repo $fixture.Repo -Id 'm-late' -File 'src/Calc.cs' -Find 'b + a'
+        Invoke-TestGit -Repo $fixture.Repo -Arguments @('add', '.scratch/demo/mutations/m-late.md') | Out-Null
+        $result = Invoke-TestMerge -Fixture $fixture -Continue
+        Assert-Equal 0 $result.ExitCode
+        Assert-Contains $result.Report 'mutation records match the merged tree (validated 3 edit(s) in 3 record(s): 0 failed, 0 stale)'
+        Assert-Equal 1 $state.Checks.Count
+        # The re-pointed record differs from both parents, so it is the one that runs again.
+        Assert-Equal @('m-late') $state.Mutations[0].Only
+        Assert-Equal @($fixture.PreTip, $fixture.SourceHead) @((Get-TestRevision $fixture.Repo 'HEAD^1'), (Get-TestRevision $fixture.Repo 'HEAD^2'))
+        Assert-Contains (Invoke-Git -Worktree $fixture.Repo -Arguments @('show', 'HEAD:.scratch/demo/mutations/m-late.md')).StdOut '  b + a'
+        Assert-Equal @() (Get-TestStatus $fixture.Repo)
+    }
+    finally
+    {
+        Remove-MergeFixture $fixture
+    }
+}
+
+function Test-VerificationEvidenceKeepsEachAttemptWhenMergeLogIsReused
+{
+    Import-IpeForTest
+    $root = New-TempDir
+    try
+    {
+        $log = Join-Path $root 'merge.log'
+        $revision = 'a' * 40
+        Write-TestBytes -Path $log -Text "reconciliation`r`n"
+        $first = Save-VerificationEvidence -Root $root -Stage candidate -Revision $revision -Paths $log
+        $manifest = [System.IO.File]::ReadAllText($first.Manifest)
+        $record = $manifest | ConvertFrom-Json
+        Assert-Equal $revision $record.revision
+        Assert-Equal 'candidate' $record.stage
+        Assert-Equal 'merge.log' $record.files[0].name
+        Assert-Equal (Get-FileHash -LiteralPath $log).Hash $record.files[0].sha256
+
+        Write-TestBytes -Path $log -Text 'retry'
+        $retry = Save-VerificationEvidence -Root $root -Stage candidate -Revision $revision -Paths $log
+        Assert-True ($first.Directory -ne $retry.Directory)
+        Write-TestBytes -Path $log -Text 'integration'
+        $merged = Save-VerificationEvidence -Root $root -Stage integration -Revision ('b' * 40) -Paths $log
+        Assert-Equal 'integration' ([System.IO.File]::ReadAllText((Join-Path $merged.Directory 'merge.log')))
+        Assert-Equal 'retry' ([System.IO.File]::ReadAllText((Join-Path $retry.Directory 'merge.log')))
+        Assert-Equal "reconciliation`r`n" ([System.IO.File]::ReadAllText((Join-Path $first.Directory 'merge.log')))
+        Assert-Equal $manifest ([System.IO.File]::ReadAllText($first.Manifest))
+    }
+    finally { Remove-TempDir $root }
+}
+
+function Test-VerificationEvidenceCliArchivesMultipleFilesOnlyOutsideGit
+{
+    Import-IpeForTest
+    $root = New-TempDir
+    $repo = New-TempRepo
+    try
+    {
+        $log = Join-Path $repo 'workflow run.log'
+        Write-TestBytes -Path $log -Text 'test passed'
+        Write-TestBytes -Path "$log.stderr" -Text ''
+        $revision = 'c' * 40
+        Assert-Throws { Save-VerificationEvidence -Root $repo -Stage candidate -Revision $revision -Paths $log } -ErrorId 'Ipe.BadArguments' | Out-Null
+
+        $manifest = & $script:PwshPath -NoProfile -File $script:IpeEntryPath Save-VerificationEvidence -Root $root -Stage native-windows -Revision $revision -Paths "$log,$log.stderr"
+        Assert-Equal 0 $LASTEXITCODE
+        $record = [System.IO.File]::ReadAllText($manifest) | ConvertFrom-Json
+        Assert-Equal @('workflow run.log', 'workflow run.log.stderr') @($record.files.name)
+        Assert-Equal (Get-FileHash -LiteralPath "$log.stderr").Hash $record.files[1].sha256
+        Assert-Throws { Save-VerificationEvidence -Root (Split-Path -Parent $manifest) -Stage integration -Revision $revision -Paths $log } -ErrorId 'Ipe.BadArguments' | Out-Null
+    }
+    finally
+    {
+        Remove-TempDir $repo
+        Remove-TempDir $root
+    }
+}
+
+function Test-VerificationEvidenceRejectsMissingAndConflictingInputsBeforeSaving
+{
+    Import-IpeForTest
+    $root = New-TempDir
+    try
+    {
+        $argsForSave = @{ Root = $root; Stage = 'candidate'; Revision = 'a' * 40 }
+        $log = Join-Path $root 'merge.log'
+        Write-TestBytes -Path $log -Text 'original'
+        foreach ($relative in 'other/merge.log', 'manifest.json')
+        {
+            $other = Join-Path $root $relative
+            Write-TestBytes -Path $other -Text 'conflict'
+            Assert-Throws { Save-VerificationEvidence @argsForSave -Paths $log,$other } -ErrorId 'Ipe.BadArguments' | Out-Null
+        }
+        Assert-Throws { Save-VerificationEvidence @argsForSave -Paths $log,(Join-Path $root 'missing.log') } -ErrorId 'Ipe.BadArguments' | Out-Null
+        Assert-Equal @('other') @(Get-ChildItem -LiteralPath $root -Directory -Name)
+    }
+    finally { Remove-TempDir $root }
 }

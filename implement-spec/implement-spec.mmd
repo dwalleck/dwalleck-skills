@@ -1,0 +1,20 @@
+flowchart TD
+    A[Start: verify tracker, authorized scope and tools] --> B[Pin integration base and candidate trees]
+    B --> C[Read tickets and select foundation wave]
+    C --> D[Recompute frontier]
+    D --> E[Implement one ticket in a worktree]
+    E --> F[Record change-impact note and focused evidence]
+    F --> G[Independent code-review-8 review]
+    G --> H{Blocking finding?}
+    H -->|yes| I[Repair shared cause in bounded batch]
+    I --> G
+    H -->|no| J[Reserve verification window]
+    J --> K[Full check and Save-VerificationEvidence]
+    K --> L{Mutation records and pins valid?}
+    L -->|no| I
+    L -->|yes| M[Merge pinned candidate]
+    M --> N[Reconcile tracker, ownership, evidence and joint acceptance]
+    N --> D
+    D --> O{Authorized scope complete?}
+    O -->|no| E
+    O -->|yes| P[Final reconciliation and handoff]

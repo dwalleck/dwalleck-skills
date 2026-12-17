@@ -2303,12 +2303,16 @@ function Invoke-Format
 
             $arguments = [string[]](@('format', $pass, $config.Solution, '--verify-no-changes', '--no-restore', '--report', $reportDirectory, '--include') + $files)
             $logPath = Join-Path $logDirectory "$Tag-$pass.log"
-            $process = Invoke-IpeProcess -FilePath 'dotnet' -ArgumentList $arguments -WorkingDirectory $root -TimeoutSeconds $config.Timeouts.FormatSeconds -LogPath $logPath
+            $process = Invoke-IpeProcess -FilePath 'dotnet' -ArgumentList $arguments -WorkingDirectory $root -TimeoutSeconds $config.Timeouts.FormatSeconds -LogPath $logPath -Environment @{ DOTNET_CLI_UI_LANGUAGE = 'en-US' }
             $verdict = 'pass'
             $remaining = @()
             if ($process.TimedOut)
             {
                 $verdict = "FAIL (timed out after $($config.Timeouts.FormatSeconds) s)"
+            }
+            elseif (Select-String -LiteralPath "$logPath.stderr" -SimpleMatch 'Required references did not load' -Quiet -ErrorAction Stop)
+            {
+                $verdict = "FAIL (required references did not load; see $logPath.stderr)"
             }
             elseif ($process.ExitCode -ne 0)
             {
@@ -2508,6 +2512,7 @@ function Remove-LeakedTestDatabases
 
 $script:NamePattern = '^[A-Za-z0-9][A-Za-z0-9._-]*$'
 $script:MutationStatuses = @('active', 'control', 'stale')
+$script:VerdictLinePattern = '^- Verified \d{4}-\d{2}-\d{2} at .+: .+; restored\.\s*$'
 $script:MutationRecordKeys = @('id', 'status', 'staleReason', 'project', 'script', 'filter', 'file', 'find', 'replace', 'expectedMatches', 'occurrence', 'edits')
 $script:MutationEditKeys = @('file', 'find', 'replace', 'expectedMatches', 'occurrence')
 $script:MutationJournalName = 'mutation-journal.json'
@@ -3212,7 +3217,7 @@ function ConvertTo-IpeMutationEdit
 
 function ConvertTo-IpeMutationRecord
 {
-    param([Parameter(Mandatory)][System.Collections.IDictionary]$Data, [Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$Tree, [Parameter(Mandatory)][hashtable]$Config)
+    param([Parameter(Mandatory)][System.Collections.IDictionary]$Data, [Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$Tree, [Parameter(Mandatory)][hashtable]$Config, [switch]$AllowMissingFiles)
 
     foreach ($key in $Data.Keys)
     {
@@ -3301,6 +3306,7 @@ function ConvertTo-IpeMutationRecord
     }
 
     $stale = $status -eq 'stale'
+    $skipFileCheck = $stale -or $AllowMissingFiles
     $edits = [System.Collections.Generic.List[object]]::new()
     if ($Data.Contains('edits'))
     {
@@ -3320,7 +3326,7 @@ function ConvertTo-IpeMutationRecord
 
         for ($i = 0; $i -lt $items.Count; $i++)
         {
-            $edits.Add((ConvertTo-IpeMutationEdit -Data $items[$i] -Path $Path -Tree $Tree -Stale $stale -Where " (edit $($i + 1))"))
+            $edits.Add((ConvertTo-IpeMutationEdit -Data $items[$i] -Path $Path -Tree $Tree -Stale $skipFileCheck -Where " (edit $($i + 1))"))
         }
     }
     else
@@ -3334,7 +3340,7 @@ function ConvertTo-IpeMutationRecord
             }
         }
 
-        $edits.Add((ConvertTo-IpeMutationEdit -Data $single -Path $Path -Tree $Tree -Stale $stale))
+        $edits.Add((ConvertTo-IpeMutationEdit -Data $single -Path $Path -Tree $Tree -Stale $skipFileCheck))
     }
 
     return [pscustomobject]@{
@@ -3353,7 +3359,7 @@ function ConvertTo-IpeMutationRecord
 
 function Read-IpeMutationRecords
 {
-    param([Parameter(Mandatory)][string]$Directory, [Parameter(Mandatory)][string]$Tree, [Parameter(Mandatory)][hashtable]$Config)
+    param([Parameter(Mandatory)][string]$Directory, [Parameter(Mandatory)][string]$Tree, [Parameter(Mandatory)][hashtable]$Config, [switch]$AllowMissingFiles)
 
     if (-not (Test-Path -LiteralPath $Directory -PathType Container))
     {
@@ -3372,7 +3378,7 @@ function Read-IpeMutationRecords
     {
         $info = Read-IpeText -Path $file.FullName
         $parsed = ConvertFrom-IpeFrontMatter -Text $info.Text -Path $file.FullName
-        $record = ConvertTo-IpeMutationRecord -Data $parsed.Data -Path $file.FullName -Tree $Tree -Config $Config
+        $record = ConvertTo-IpeMutationRecord -Data $parsed.Data -Path $file.FullName -Tree $Tree -Config $Config -AllowMissingFiles:$AllowMissingFiles
         if (-not $ids.Add($record.Id))
         {
             throw (New-IpeRecordError -Path $file.FullName -Problem "duplicate id '$($record.Id)'")
@@ -3497,44 +3503,323 @@ function Add-IpeVerdictLine
 
 function Test-IpeMutationRecords
 {
-    # -ValidateOnly: every selected record's edits must match exactly expectedMatches times in the current code.
-    param([Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Records, [Parameter(Mandatory)][int]$Parsed, [Parameter(Mandatory)][string]$Directory)
+    # -ValidateOnly: every selected record's edits must match exactly expectedMatches times in the current code. The
+    # report names only the edits that fail, then one count line; ListAll gives the older form with one line per edit
+    # and per stale record. Merge-Ticket runs the same check on a merged tree.
+    param(
+        [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Records,
+        [Parameter(Mandatory)][int]$Parsed,
+        [Parameter(Mandatory)][string]$Directory,
+        [switch]$ListAll
+    )
 
-    $report = [System.Collections.Generic.List[string]]::new()
+    $all = [System.Collections.Generic.List[string]]::new()
+    $failLines = [System.Collections.Generic.List[string]]::new()
+    $failedIds = [System.Collections.Generic.List[string]]::new()
     $checked = 0
     $mismatched = 0
+    $validated = 0
+    $staleCount = 0
     foreach ($record in $Records)
     {
         if ($record.Status -eq 'stale')
         {
-            $report.Add("stale $($record.Id): $($record.StaleReason)")
+            $staleCount++
+            $all.Add("stale $($record.Id): $($record.StaleReason)")
             continue
         }
 
+        $validated++
         $index = 0
         foreach ($edit in $record.Edits)
         {
             $index++
             $checked++
-            $count = Get-IpeMatchCount -Path $edit.Path -Find $edit.Find
             $label = if ($record.Edits.Count -gt 1) { "$($record.Id) edit $index" } else { $record.Id }
-            if ($count -eq $edit.ExpectedMatches)
+            if (-not (Test-Path -LiteralPath $edit.Path -PathType Leaf))
             {
-                $report.Add("ok   ${label}: $($edit.File) matches $count (expected $($edit.ExpectedMatches))")
+                $line = "FAIL ${label}: $($edit.File) not found"
             }
             else
             {
-                $mismatched++
-                $report.Add("FAIL ${label}: $($edit.File) matches $count, expected $($edit.ExpectedMatches)")
+                $count = Get-IpeMatchCount -Path $edit.Path -Find $edit.Find
+                if ($count -eq $edit.ExpectedMatches)
+                {
+                    $all.Add("ok   ${label}: $($edit.File) matches $count (expected $($edit.ExpectedMatches))")
+                    continue
+                }
+
+                $line = "FAIL ${label}: $($edit.File) matches $count, expected $($edit.ExpectedMatches)"
+            }
+
+            $mismatched++
+            $all.Add($line)
+            $failLines.Add($line)
+            if (-not $failedIds.Contains($record.Id))
+            {
+                $failedIds.Add($record.Id)
             }
         }
     }
 
-    $counts = foreach ($status in $script:MutationStatuses) { "$(@($Records | Where-Object { $_.Status -eq $status }).Count) $status" }
-    $report.Insert(0, "records: $Parsed parsed in $Directory, $($Records.Count) selected ($($counts -join ', '))")
-    $report.Add("edits: $checked checked, $($checked - $mismatched) match expectedMatches, $mismatched do not")
-    $report.Add($(if ($mismatched -eq 0) { 'validate: pass' } else { 'validate: FAIL' }))
-    return [pscustomobject]@{ ExitCode = if ($mismatched -eq 0) { 0 } else { 1 }; Records = $Records; Checked = $checked; Mismatched = $mismatched; Report = $report.ToArray() }
+    $countLine = "validated $checked edit(s) in $validated record(s): $($failedIds.Count) failed, $staleCount stale"
+    $report = [System.Collections.Generic.List[string]]::new()
+    if ($ListAll)
+    {
+        $counts = foreach ($status in $script:MutationStatuses) { "$(@($Records | Where-Object { $_.Status -eq $status }).Count) $status" }
+        $report.Add("records: $Parsed parsed in $Directory, $($Records.Count) selected ($($counts -join ', '))")
+        $report.AddRange($all)
+        $report.Add("edits: $checked checked, $($checked - $mismatched) match expectedMatches, $mismatched do not")
+        $report.Add($(if ($mismatched -eq 0) { 'validate: pass' } else { 'validate: FAIL' }))
+    }
+    else
+    {
+        $report.AddRange($failLines)
+        $report.Add($countLine)
+    }
+
+    return [pscustomobject]@{
+        ExitCode = if ($mismatched -eq 0) { 0 } else { 1 }; Records = $Records; Checked = $checked; Mismatched = $mismatched
+        FailedIds = $failedIds.ToArray(); FailLines = $failLines.ToArray(); CountLine = $countLine; Report = $report.ToArray()
+    }
+}
+
+function Get-IpeDiffHunks
+{
+    # The hunks of `git diff -U0 <From> HEAD`, by path relative to Worktree ('/' form). Each entry has Path, Added (the
+    # file is new), Deleted and Hunks; a hunk has NewStart and NewCount (its line range at HEAD) and the Removed and
+    # Added line texts. Pathspec entries are literal paths relative to Worktree.
+    param([Parameter(Mandatory)][string]$Worktree, [Parameter(Mandatory)][string]$From, [string[]]$Pathspec = @())
+
+    $arguments = [System.Collections.Generic.List[string]]@(
+        '--literal-pathspecs', '-c', 'core.quotepath=false', 'diff', '-U0', '--no-color', '--no-ext-diff', '--no-textconv', '--no-renames', '--relative', '--src-prefix=a/', '--dst-prefix=b/', $From, 'HEAD')
+    if ($Pathspec.Count -gt 0)
+    {
+        $arguments.Add('--')
+        $arguments.AddRange([string[]]@($Pathspec | ForEach-Object { $_.Replace('\', '/') }))
+    }
+
+    $files = [System.Collections.Generic.Dictionary[string, object]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $current = $null
+    $hunk = $null
+    $oldPath = $null
+    $oldLeft = 0
+    $newLeft = 0
+    $pathOf = {
+        param([string]$Text)
+        $name = $Text.TrimEnd("`t")
+        if ($name -eq '/dev/null')
+        {
+            return $null
+        }
+
+        return $name.Trim('"').Substring(2)
+    }
+    foreach ($line in (Split-IpeLines (Invoke-Git -Worktree $Worktree -Arguments $arguments.ToArray()).StdOut))
+    {
+        # Inside a hunk the counts in its header say how many '-' and '+' lines follow, so a removed line that itself
+        # starts with '-- ' is not taken for a file header.
+        if ($oldLeft -gt 0 -and $line.StartsWith('-', [System.StringComparison]::Ordinal))
+        {
+            $hunk.Removed.Add($line.Substring(1))
+            $oldLeft--
+        }
+        elseif ($newLeft -gt 0 -and $line.StartsWith('+', [System.StringComparison]::Ordinal))
+        {
+            $hunk.Added.Add($line.Substring(1))
+            $newLeft--
+        }
+        elseif ($line.StartsWith('diff --git ', [System.StringComparison]::Ordinal))
+        {
+            $current = $null
+            $oldPath = $null
+            $oldLeft = 0
+            $newLeft = 0
+        }
+        elseif ($line.StartsWith('--- ', [System.StringComparison]::Ordinal))
+        {
+            $oldPath = & $pathOf $line.Substring(4)
+        }
+        elseif ($line.StartsWith('+++ ', [System.StringComparison]::Ordinal))
+        {
+            $newPath = & $pathOf $line.Substring(4)
+            $path = if ($null -ne $newPath) { $newPath } else { $oldPath }
+            if ($null -ne $path)
+            {
+                $current = [pscustomobject]@{ Path = $path; Added = ($null -eq $oldPath); Deleted = ($null -eq $newPath); Hunks = [System.Collections.Generic.List[object]]::new() }
+                $files[$path] = $current
+            }
+        }
+        elseif ($null -ne $current -and $line -match '^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@')
+        {
+            $oldLeft = if ($Matches.ContainsKey(1)) { [int]$Matches[1] } else { 1 }
+            $newLeft = if ($Matches.ContainsKey(3)) { [int]$Matches[3] } else { 1 }
+            $hunk = [pscustomobject]@{
+                NewStart = [int]$Matches[2]; NewCount = $newLeft
+                Removed = [System.Collections.Generic.List[string]]::new(); Added = [System.Collections.Generic.List[string]]::new()
+            }
+            $current.Hunks.Add($hunk)
+        }
+    }
+
+    return $files
+}
+
+function Get-IpeAffectedReason
+{
+    # Why a change (Files, from Get-IpeDiffHunks) affects Record, or $null when it does not: (a) an edit's find text, as it
+    # stands at HEAD, lies in an added or rewritten hunk of its file, or a hunk of that file removed a line equal to a
+    # line of its find or of its replace (leading and trailing blanks apart); (b) the record's own file was added or
+    # changed, verdict lines apart.
+    param(
+        [Parameter(Mandatory)][object]$Record,
+        [Parameter(Mandatory)][string]$Tree,
+        [Parameter(Mandatory)][AllowEmptyCollection()][System.Collections.Generic.Dictionary[string, object]]$Files,
+        [Parameter(Mandatory)][AllowEmptyCollection()][hashtable]$Blobs
+    )
+
+    if ($Record.Status -ne 'stale')
+    {
+        foreach ($edit in $Record.Edits)
+        {
+            $entry = $null
+            if (-not $Files.TryGetValue($edit.File, [ref]$entry))
+            {
+                continue
+            }
+
+            if ($entry.Added)
+            {
+                return "$($edit.File) was added since the ref"
+            }
+
+            if (-not $Blobs.ContainsKey($edit.File))
+            {
+                $bytes = (Invoke-Git -Worktree $Tree -Arguments @('cat-file', 'blob', "HEAD:./$($edit.File)") -Bytes).Bytes
+                $Blobs[$edit.File] = ConvertFrom-IpeBytes -Bytes ([byte[]]$bytes) -Path $edit.File
+            }
+
+            $info = $Blobs[$edit.File]
+            $needle = ConvertTo-IpeNewline -Text $edit.Find -Newline $info.Newline
+            $span = $needle.Length - $needle.Replace("`n", '').Length
+            $index = 0
+            while (($index = $info.Text.IndexOf($needle, $index, [System.StringComparison]::Ordinal)) -ge 0)
+            {
+                $before = $info.Text.Substring(0, $index)
+                $first = 1 + $before.Length - $before.Replace("`n", '').Length
+                foreach ($hunk in $entry.Hunks)
+                {
+                    if ($hunk.NewCount -gt 0 -and $first -le $hunk.NewStart + $hunk.NewCount - 1 -and $first + $span -ge $hunk.NewStart)
+                    {
+                        return "find at line $first of $($edit.File) is inside a hunk changed since the ref (+$($hunk.NewStart),$($hunk.NewCount))"
+                    }
+                }
+
+                $index += $needle.Length
+            }
+
+            foreach ($side in @('Find', 'Replace'))
+            {
+                $wanted = [string[]]@(Split-IpeLines $edit.$side | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' })
+                foreach ($hunk in $entry.Hunks)
+                {
+                    foreach ($removed in $hunk.Removed)
+                    {
+                        if ($wanted -ccontains $removed.Trim())
+                        {
+                            return "a hunk of $($edit.File) removed a line equal to its $($side.ToLowerInvariant()): $($removed.Trim())"
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    $recordPath = ConvertTo-IpeRepoPath -Roots @($Tree) -Path $Record.RecordPath
+    $entry = $null
+    if ($null -ne $recordPath -and $Files.TryGetValue($recordPath, [ref]$entry))
+    {
+        if ($entry.Added)
+        {
+            return 'its record file was added since the ref'
+        }
+
+        foreach ($hunk in $entry.Hunks)
+        {
+            foreach ($line in @($hunk.Removed) + @($hunk.Added))
+            {
+                if ($line.Trim() -ne '' -and $line -notmatch $script:VerdictLinePattern)
+                {
+                    return 'its record file changed since the ref'
+                }
+            }
+        }
+    }
+
+    return $null
+}
+
+function Select-IpeAffectedRecords
+{
+    # -AffectedSince: the records of Records that the change <Since>..HEAD affects, with one report line for each.
+    param(
+        [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Records,
+        [Parameter(Mandatory)][string]$Tree,
+        [Parameter(Mandatory)][string]$Since,
+        [Parameter(Mandatory)][string]$Directory
+    )
+
+    $sha = (Invoke-Git -Worktree $Tree -Arguments @('rev-parse', '--verify', "$Since^{commit}")).Lines[0].Trim()
+    $short = Get-IpeShortSha -Worktree $Tree -Revision $sha
+    $pathspec = [System.Collections.Generic.List[string]]::new()
+    foreach ($record in $Records)
+    {
+        if ($record.Status -eq 'stale')
+        {
+            continue
+        }
+
+        foreach ($edit in $record.Edits)
+        {
+            if (-not $pathspec.Contains($edit.File))
+            {
+                $pathspec.Add($edit.File)
+            }
+        }
+    }
+
+    $directoryPath = ConvertTo-IpeRepoPath -Roots @($Tree) -Path $Directory
+    if ($null -ne $directoryPath)
+    {
+        $pathspec.Add($directoryPath)
+    }
+
+    $selected = [System.Collections.Generic.List[object]]::new()
+    $reasons = [System.Collections.Generic.List[string]]::new()
+    if ($pathspec.Count -gt 0)
+    {
+        $files = Get-IpeDiffHunks -Worktree $Tree -From $sha -Pathspec $pathspec.ToArray()
+        $blobs = @{}
+        foreach ($record in $Records)
+        {
+            $reason = Get-IpeAffectedReason -Record $record -Tree $Tree -Files $files -Blobs $blobs
+            if ($reason)
+            {
+                $selected.Add($record)
+                $reasons.Add("  $($record.Id): $reason")
+            }
+        }
+    }
+
+    $report = [System.Collections.Generic.List[string]]::new()
+    $report.Add("affected since $Since ($short): $($selected.Count) of $($Records.Count) record(s) selected, $($Records.Count - $selected.Count) skipped")
+    $report.AddRange($reasons)
+    if ($null -eq $directoryPath)
+    {
+        $report.Add("  note: $Directory is outside $Tree, so changes to the record files themselves are not looked at")
+    }
+
+    return [pscustomobject]@{ Records = $selected.ToArray(); Sha = $sha; Report = $report.ToArray() }
 }
 
 function Invoke-IpeMutation
@@ -3710,6 +3995,12 @@ function Invoke-IpeMutation
     }
 }
 
+
+
+
+
+
+
 function Invoke-IpeMutationLoop
 {
     param([Parameter(Mandatory)][hashtable]$State)
@@ -3732,7 +4023,7 @@ function Invoke-IpeMutationLoop
         {
             $filterText = if ($record.Filter) { $record.Filter } else { 'none' }
             $date = [System.DateTime]::Now.ToString('yyyy-MM-dd', [System.Globalization.CultureInfo]::InvariantCulture)
-            $line = "- Verified $date at $($State.ShortHead): $($result.Verdict), $($result.Failed) failed of $($result.Total) ($($record.ProjectName), filter $filterText); restored."
+            $line = "- Verified $date at $($State.VerdictAt): $($result.Verdict), $($result.Failed) failed of $($result.Total) ($($record.ProjectName), filter $filterText); restored."
             Add-IpeVerdictLine -Path $record.RecordPath -Line $line
         }
     }
@@ -4039,6 +4330,53 @@ function Get-IpeFullCheckSummary
     return , $lines.ToArray()
 }
 
+function Get-IpeFirstFailure
+{
+    # Returns the first failed test and a bounded, de-indented message from a TUnit or xUnit log.
+    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$Kind, [int]$MaxLines = 20)
+
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf))
+    {
+        return $null
+    }
+
+    $header = if ($Kind -eq 'xunit') { '^\s+Failed (\S+) \[' } else { '^failed (.+) \(([^()]*)\)\s*$' }
+    $lines = Split-IpeLines ([regex]::Replace([System.IO.File]::ReadAllText($Path), $script:AnsiPattern, ''))
+    for ($i = 0; $i -lt $lines.Count; $i++)
+    {
+        if ($lines[$i] -notmatch $header)
+        {
+            continue
+        }
+
+        $name = $Matches[1]
+        $body = [System.Collections.Generic.List[string]]::new()
+        for ($j = $i + 1; $j -lt $lines.Count -and (($lines[$j] -eq '') -or $lines[$j] -match '^\s') -and $lines[$j] -notmatch $header; $j++)
+        {
+            $body.Add($lines[$j].TrimEnd())
+        }
+
+        while ($body.Count -gt 0 -and $body[$body.Count - 1] -eq '')
+        {
+            $body.RemoveAt($body.Count - 1)
+        }
+
+        $indent = [int]::MaxValue
+        foreach ($line in $body)
+        {
+            if ($line -ne '')
+            {
+                $indent = [math]::Min($indent, $line.Length - $line.TrimStart().Length)
+            }
+        }
+
+        $shown = [string[]]@($body | Select-Object -First $MaxLines | ForEach-Object { if ($_ -eq '') { '' } else { $_.Substring($indent) } })
+        return [pscustomobject]@{ Name = $name; Lines = $shown; More = [math]::Max(0, $body.Count - $MaxLines) }
+    }
+
+    return $null
+}
+
 function Invoke-Focused
 {
     [CmdletBinding()]
@@ -4122,9 +4460,24 @@ function Invoke-Focused
 
     $verdict = Get-IpeProjectVerdict -Project $row -Run $focusedRun -AllowEmpty $false -AllowSkip ([bool]$AllowSkip)
     $report.Add("focused $($row.Name) ($($row.Kind)) filter ${filterText}: $(Format-IpeRunCounts -Run $focusedRun), $($focusedRun.ElapsedSeconds) s")
+    $firstFailure = if ($focusedRun.Summary.FailedNames.Count -gt 0) { Get-IpeFirstFailure -Path $focusedRun.LogPath -Kind $row.Kind } else { $null }
     foreach ($name in $focusedRun.Summary.FailedNames)
     {
         $report.Add("failed: $name")
+        if ($null -ne $firstFailure -and $firstFailure.Name -ceq $name)
+        {
+            foreach ($line in $firstFailure.Lines)
+            {
+                $report.Add("  $line")
+            }
+
+            if ($firstFailure.More -gt 0)
+            {
+                $report.Add("  ... $($firstFailure.More) more line(s) in the log")
+            }
+
+            $firstFailure = $null
+        }
     }
 
     $report.Add("log: $($focusedRun.LogPath)")
@@ -4384,10 +4737,15 @@ function Invoke-Mutations
         [string[]]$Only = @(),
         [int]$HangSeconds,
         [switch]$AppendVerdicts,
+        [string]$CommitVerdicts,
+        [string]$VerdictTrailer,
         [switch]$RestoreOnly,
         [switch]$ValidateOnly,
+        [switch]$ListAll,
+        [string]$AffectedSince,
         [switch]$NoFinalRebuild,
         [switch]$AllowStaged,
+        [string]$VerdictLabel,
         [string]$Tag = 'mutations',
         [string]$Drive,
         [string]$ConfigPath
@@ -4395,6 +4753,36 @@ function Invoke-Mutations
 
     Assert-IpeAbsolutePath -Path $Worktree -Name 'Worktree'
     Assert-IpeName -Value $Tag -Name 'Tag'
+    if ($ListAll -and -not $ValidateOnly)
+    {
+        throw (New-IpeErrorRecord -ErrorId 'Ipe.BadArguments' -Message '-ListAll needs -ValidateOnly' -Category InvalidArgument)
+    }
+
+    if ($AffectedSince -and $RestoreOnly)
+    {
+        throw (New-IpeErrorRecord -ErrorId 'Ipe.BadArguments' -Message '-AffectedSince cannot be combined with -RestoreOnly' -Category InvalidArgument)
+    }
+
+    if ($VerdictLabel -and ($VerdictLabel -match '[\r\n]' -or -not ($AppendVerdicts -or $CommitVerdicts)))
+    {
+        throw (New-IpeErrorRecord -ErrorId 'Ipe.BadArguments' -Message '-VerdictLabel is one line and needs -AppendVerdicts or -CommitVerdicts' -Category InvalidArgument)
+    }
+
+    if ($CommitVerdicts)
+    {
+        Assert-IpeName -Value $CommitVerdicts -Name 'CommitVerdicts'
+        $AppendVerdicts = $true
+    }
+    elseif ($VerdictTrailer)
+    {
+        throw (New-IpeErrorRecord -ErrorId 'Ipe.BadArguments' -Message '-VerdictTrailer needs -CommitVerdicts' -Category InvalidArgument)
+    }
+
+    if (($ValidateOnly -or $RestoreOnly) -and $CommitVerdicts)
+    {
+        throw (New-IpeErrorRecord -ErrorId 'Ipe.BadArguments' -Message '-CommitVerdicts cannot be combined with -ValidateOnly or -RestoreOnly' -Category InvalidArgument)
+    }
+
     if ($ValidateOnly -and ($RestoreOnly -or $AppendVerdicts))
     {
         throw (New-IpeErrorRecord -ErrorId 'Ipe.BadArguments' -Message '-ValidateOnly cannot be combined with -RestoreOnly or -AppendVerdicts' -Category InvalidArgument)
@@ -4402,6 +4790,10 @@ function Invoke-Mutations
 
     $tree = Get-IpeNormalPath $Worktree
     $config = Resolve-IpeConfig -Worktree $tree -ConfigPath $ConfigPath
+    if ($CommitVerdicts -and @($config.Commit.Types) -cnotcontains 'chore')
+    {
+        throw (New-IpeErrorRecord -ErrorId 'Ipe.BadArguments' -Message "-CommitVerdicts commits as 'chore', which is not one of the config's Commit.Types" -Category InvalidArgument)
+    }
     $logDirectory = Get-IpeLogDirectory -Tree $tree -Config $config
     $journalPath = Join-Path $logDirectory $script:MutationJournalName
     $report = [System.Collections.Generic.List[string]]::new()
@@ -4454,9 +4846,28 @@ function Invoke-Mutations
 
     $records = Read-IpeMutationRecords -Directory $specDirectory -Tree $tree -Config $config
     $selected = Select-IpeMutationRecords -Records $records -Only $Only
+    if ($AffectedSince)
+    {
+        $affected = Select-IpeAffectedRecords -Records $selected -Tree $tree -Since $AffectedSince -Directory $specDirectory
+        $report.AddRange([string[]]$affected.Report)
+        $selected = [object[]]$affected.Records
+    }
+
     if ($ValidateOnly)
     {
-        return Test-IpeMutationRecords -Records $selected -Parsed $records.Count -Directory $specDirectory
+        $validation = Test-IpeMutationRecords -Records $selected -Parsed $records.Count -Directory $specDirectory -ListAll:$ListAll
+        if ($report.Count -gt 0)
+        {
+            $validation.Report = [string[]](@($report) + @($validation.Report))
+        }
+
+        return $validation
+    }
+
+    if ($AffectedSince -and $selected.Count -eq 0)
+    {
+        $report.Add('mutations: pass (no record is affected, nothing run)')
+        return [pscustomobject]@{ ExitCode = 0; Results = @(); Remnants = [string[]]@(); VerdictCommit = $null; Report = $report.ToArray() }
     }
 
     if (-not $HangSeconds)
@@ -4469,12 +4880,13 @@ function Invoke-Mutations
         Config = $config; Tree = $tree; Records = $selected; JournalPath = $journalPath; LogDirectory = $logDirectory; Tag = $Tag
         HangSeconds = $HangSeconds; AppendVerdicts = [bool]$AppendVerdicts; FinalRebuild = -not $NoFinalRebuild; UnstagedOnly = [bool]$AllowStaged
         SqlUsed = (@($runnable | Where-Object { $null -ne $_.Project -and $_.Project.NeedsSql }).Count -gt 0)
-        ShortHead = Get-IpeHead -Worktree $tree -Short; Root = $tree; Drive = $null
+        ShortHead = Get-IpeHead -Worktree $tree -Short; VerdictAt = $null; Root = $tree; Drive = $null
         Results = [System.Collections.Generic.List[object]]::new()
         Built = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
         Rebuilds = [System.Collections.Generic.List[object]]::new()
         Remnants = [string[]]@(); Leaked = $null; LeakedError = $null
     }
+    $mutationState.VerdictAt = if ($VerdictLabel) { $VerdictLabel } else { $mutationState.ShortHead }
 
     $mapping = $null
     if ($runnable.Count -gt 0)
@@ -4537,6 +4949,31 @@ function Invoke-Mutations
         $report.Add($mutationState.Leaked.Report[-1])
     }
 
+    $verdictCommit = $null
+    if ($CommitVerdicts)
+    {
+        $verdictPaths = [string[]]@($selected | Where-Object { $_.Status -ne 'stale' } | ForEach-Object { $_.RecordPath })
+        if ($remnants.Count -gt 0)
+        {
+            $report.Add('verdicts: not committed, the tree was left changed')
+        }
+        elseif ($verdictPaths.Count -eq 0)
+        {
+            $report.Add('verdicts: nothing to commit, no record ran')
+        }
+        else
+        {
+            $verdictMessage = "chore($CommitVerdicts): mutation verdicts at $($mutationState.ShortHead)"
+            if ($VerdictTrailer)
+            {
+                $verdictMessage += "`n`n$VerdictTrailer"
+            }
+
+            $verdictCommit = (Commit-Change -Worktree $tree -Id $CommitVerdicts -Paths $verdictPaths -Message $verdictMessage -ConfigPath $config.ConfigPath).Commit
+            $report.Add("verdicts: committed $($verdictPaths.Count) record(s) as $verdictCommit")
+        }
+    }
+
     $passed = $unexpected.Count -eq 0 -and $remnants.Count -eq 0 -and $failedRebuilds.Count -eq 0
     $asExpected = $results.Count - $unexpected.Count
     $report.Add($(if ($passed) { "mutations: pass ($asExpected as expected)" } else { "mutations: FAIL ($asExpected as expected, $($unexpected.Count) not)" }))
@@ -4544,6 +4981,7 @@ function Invoke-Mutations
         ExitCode = if ($passed) { 0 } else { 1 }
         Results = $results
         Remnants = $remnants
+        VerdictCommit = $verdictCommit
         Report = $report.ToArray()
     }
 }
@@ -4719,43 +5157,77 @@ function ConvertTo-IpeTableValue
     return $Value.Trim().Replace('|', '\|')
 }
 
+function Get-IpeMergeMutationRecords
+{
+    # The non-stale records that edit one of Files, or whose own file is in RecordFiles.
+    param(
+        [Parameter(Mandatory)][string]$Directory,
+        [Parameter(Mandatory)][string]$Tree,
+        [Parameter(Mandatory)][hashtable]$Config,
+        [Parameter(Mandatory)][AllowEmptyCollection()][string[]]$Files,
+        [string[]]$RecordFiles = @()
+    )
+
+    if (($Files.Count -eq 0 -and $RecordFiles.Count -eq 0) -or -not (Test-Path -LiteralPath $Directory -PathType Container) -or
+        @(Get-ChildItem -LiteralPath $Directory -Filter '*.md' -File).Count -eq 0)
+    {
+        return , [object[]]@()
+    }
+
+    $changed = [System.Collections.Generic.HashSet[string]]::new([string[]]$Files, [System.StringComparer]::OrdinalIgnoreCase)
+    $changedRecords = [System.Collections.Generic.HashSet[string]]::new([string[]]$RecordFiles, [System.StringComparer]::OrdinalIgnoreCase)
+    $records = Read-IpeMutationRecords -Directory $Directory -Tree $Tree -Config $Config
+    $selected = [System.Collections.Generic.List[object]]::new()
+    foreach ($record in $records)
+    {
+        if ($record.Status -eq 'stale') { continue }
+        $recordPath = ConvertTo-IpeRepoPath -Roots @($Tree) -Path $record.RecordPath
+        if ($null -ne $recordPath -and $changedRecords.Contains($recordPath))
+        {
+            $selected.Add($record)
+            continue
+        }
+        foreach ($edit in $record.Edits)
+        {
+            if ($changed.Contains($edit.File)) { $selected.Add($record); break }
+        }
+    }
+    return , $selected.ToArray()
+}
+
 function Get-IpeMergeMutationIds
 {
-    # Ids of the non-stale mutation records that edit one of Files. None when the directory holds no records.
     param(
         [Parameter(Mandatory)][string]$Directory,
         [Parameter(Mandatory)][string]$Tree,
         [Parameter(Mandatory)][hashtable]$Config,
         [Parameter(Mandatory)][AllowEmptyCollection()][string[]]$Files
     )
+    return , [string[]]@(Get-IpeMergeMutationRecords -Directory $Directory -Tree $Tree -Config $Config -Files $Files | ForEach-Object { $_.Id })
+}
 
-    if ($Files.Count -eq 0 -or -not (Test-Path -LiteralPath $Directory -PathType Container) -or
-        @(Get-ChildItem -LiteralPath $Directory -Filter '*.md' -File).Count -eq 0)
+function Test-IpeMergeRecords
+{
+    param([Parameter(Mandatory)][string]$Directory, [Parameter(Mandatory)][string]$Tree, [Parameter(Mandatory)][hashtable]$Config)
+    if (-not (Test-Path -LiteralPath $Directory -PathType Container) -or @(Get-ChildItem -LiteralPath $Directory -Filter '*.md' -File).Count -eq 0)
     {
-        return , [string[]]@()
+        return [pscustomobject]@{ Passed = $true; Line = "mutation records: none in $Directory"; Report = [string[]]@() }
     }
-
-    $changed = [System.Collections.Generic.HashSet[string]]::new([string[]]$Files, [System.StringComparer]::OrdinalIgnoreCase)
-    $records = Read-IpeMutationRecords -Directory $Directory -Tree $Tree -Config $Config
-    $ids = [System.Collections.Generic.List[string]]::new()
-    foreach ($record in $records)
+    try
     {
-        if ($record.Status -eq 'stale')
-        {
-            continue
-        }
-
-        foreach ($edit in $record.Edits)
-        {
-            if ($changed.Contains($edit.File))
-            {
-                $ids.Add($record.Id)
-                break
-            }
-        }
+        $records = Read-IpeMutationRecords -Directory $Directory -Tree $Tree -Config $Config -AllowMissingFiles
     }
-
-    return , $ids.ToArray()
+    catch
+    {
+        if ((Get-IpeErrorId $_) -notin @('Ipe.RecordInvalid', 'Ipe.FrontMatterInvalid', 'Ipe.FrontMatterMissing')) { throw }
+        return [pscustomobject]@{ Passed = $false; Line = $null; Report = [string[]]@("FAIL $($_.Exception.Message)") }
+    }
+    $check = Test-IpeMutationRecords -Records $records -Parsed $records.Count -Directory $Directory
+    return [pscustomobject]@{
+        Passed = ($check.ExitCode -eq 0)
+        Line = "mutation records match the merged tree ($($check.CountLine))"
+        Report = [string[]]$check.Report
+    }
 }
 
 function Undo-IpeMerge
@@ -4837,7 +5309,7 @@ function Invoke-IpeMergeVerification
     if ($verified)
     {
         $lineEndings = Test-LineEndings -Worktree $Integration -Base $PreTip -ConfigPath $Config.ConfigPath
-        $report.AddRange([string[]]$lineEndings.Report)
+        $report.AddRange([string[]](Get-IpeLineEndingDigest -Report $lineEndings.Report))
         return [pscustomobject]@{
             Passed = ($lineEndings.ExitCode -eq 0)
             Line = "verified by the implementer at $sourceShort (record $recordPath); line endings checked against $preShort"
@@ -4859,8 +5331,12 @@ function Invoke-IpeMergeVerification
         return [pscustomobject]@{ Passed = $false; Line = "full check against $preShort failed"; SummaryPath = $check.SummaryPath; Report = $report.ToArray() }
     }
 
+    # A record file that differs from both parents was edited in the merge itself (re-pointed), so it runs again too.
     $changed = Get-IpeStagedPaths -Worktree $Integration -Against $SourceHead
-    $ids = Get-IpeMergeMutationIds -Directory $SpecDirectory -Tree $Integration -Config $Config -Files $changed
+    $fromTip = Get-IpeStagedPaths -Worktree $Integration -Against $PreTip
+    $editedInMerge = [string[]]@($changed | Where-Object { $fromTip -contains $_ })
+    $records = Get-IpeMergeMutationRecords -Directory $SpecDirectory -Tree $Integration -Config $Config -Files $changed -RecordFiles $editedInMerge
+    $ids = [string[]]@($records | ForEach-Object { $_.Id })
     if ($ids.Count -eq 0)
     {
         $report.Add("mutations: none selected ($($changed.Count) file(s) differ from $sourceShort and no record edits them)")
@@ -4874,8 +5350,55 @@ function Invoke-IpeMergeVerification
             $mutationArguments.Drive = $Drive
         }
 
-        $mutations = Invoke-Mutations @mutationArguments
-        $report.AddRange([string[]]$mutations.Report)
+        # The verdict lines go into the records and into the merge commit. That needs every record to be a tracked file
+        # of this tree; a failed run puts the records back, because git merge --abort refuses a file changed after staging.
+        $recordPaths = @($records | ForEach-Object { ConvertTo-IpeRepoPath -Roots @($Integration) -Path $_.RecordPath })
+        $writeVerdicts = @($recordPaths | Where-Object { $null -eq $_ }).Count -eq 0
+        if ($writeVerdicts)
+        {
+            $tracked = Split-IpeNul (Invoke-Git -Worktree $Integration -Arguments (@('--literal-pathspecs', 'ls-files', '-z', '--') + $recordPaths)).StdOut
+            $writeVerdicts = $tracked.Count -eq $recordPaths.Count
+        }
+
+        $originals = @{}
+        if ($writeVerdicts)
+        {
+            foreach ($record in $records)
+            {
+                $originals[$record.RecordPath] = [System.IO.File]::ReadAllBytes($record.RecordPath)
+            }
+
+            $mutationArguments.AppendVerdicts = $true
+            $mutationArguments.VerdictLabel = "merge of $sourceShort into $preShort"
+        }
+
+        $staged = $false
+        try
+        {
+            $mutations = Invoke-Mutations @mutationArguments
+            $report.AddRange([string[]]$mutations.Report)
+            if ($mutations.ExitCode -eq 0 -and $writeVerdicts)
+            {
+                [void](Invoke-Git -Worktree $Integration -Arguments (@('--literal-pathspecs', 'add', '--') + $recordPaths))
+                $staged = $true
+                $report.Add("verdicts: written to $($recordPaths.Count) record(s) and staged for the merge commit")
+            }
+            elseif ($mutations.ExitCode -eq 0)
+            {
+                $report.Add("verdicts: not written (the records are not tracked files of $Integration)")
+            }
+        }
+        finally
+        {
+            if (-not $staged)
+            {
+                foreach ($path in $originals.Keys)
+                {
+                    [System.IO.File]::WriteAllBytes($path, [byte[]]$originals[$path])
+                }
+            }
+        }
+
         if ($mutations.ExitCode -ne 0)
         {
             return [pscustomobject]@{ Passed = $false; Line = "mutations $($ids -join ', ') failed"; SummaryPath = $check.SummaryPath; Report = $report.ToArray() }
@@ -4892,6 +5415,11 @@ function Invoke-IpeMergeVerification
     }
 }
 
+function Get-IpeLineEndingDigest
+{
+    param([Parameter(Mandatory)][AllowEmptyCollection()][string[]]$Report)
+    return , [string[]]@($Report | Where-Object { -not ($_.StartsWith('ok  ') -or $_.StartsWith('new ')) })
+}
 function Get-IpeDeniedPathReasons
 {
     # Why a repo-relative '/' path is never committed: a denied path segment, a denied file name, or the log directory.
@@ -5560,6 +6088,27 @@ function Merge-Ticket
         $report.Add("merging $branch at $sourceShort into $integrationTree at $(Get-IpeShortSha -Worktree $integrationTree -Revision $preTip) (no commit yet)")
     }
 
+    # Validate every active/control record against the staged merged tree before any slow check runs.
+    try
+    {
+        $recordCheck = Test-IpeMergeRecords -Directory $specDirectory -Tree $integrationTree -Config $config
+    }
+    catch
+    {
+        $failure = $_
+        [void](Undo-IpeMerge -Worktree $integrationTree -PreTip $preTip)
+        throw $failure
+    }
+
+    if (-not $recordCheck.Passed)
+    {
+        $report.Add("mutation records in $specDirectory no longer match the merged tree:")
+        $report.AddRange([string[]]$recordCheck.Report)
+        $report.Add('merge: STOPPED, left in progress. Re-point each record named above (correct its find text, or set status: stale with a staleReason), stage the record files with git add, then run Merge-Ticket -Continue (or git merge --abort)')
+        return [pscustomobject]@{ ExitCode = 3; Commit = $null; Verification = $null; SummaryPath = $null; Report = $report.ToArray() }
+    }
+
+    $report.Add($recordCheck.Line)
     $verificationArguments = @{
         Integration = $integrationTree; SourceTree = $sourceTree; SourceHead = $sourceHead; PreTip = $preTip; Id = $Id
         SpecDirectory = $specDirectory; Config = $config; Drive = $Drive
@@ -6776,6 +7325,56 @@ function Assert-IpeBundleOut
     return [pscustomobject]@{ Path = $full; Previous = $previous }
 }
 
+function Save-VerificationEvidence
+{
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$Root,
+        [Parameter(Mandatory)][ValidatePattern('^[a-z][a-z0-9-]{0,39}\z')][string]$Stage,
+        [Parameter(Mandatory)][ValidatePattern('^[0-9a-f]{40}\z')][string]$Revision,
+        [Parameter(Mandatory)][string[]]$Paths
+    )
+
+    Assert-IpeAbsolutePath -Path $Root -Name 'Root'
+    $rootPath = Get-IpeNormalPath $Root
+    if (-not [System.IO.Directory]::Exists($rootPath) -or [System.IO.File]::Exists((Join-Path $rootPath 'manifest.json')))
+    {
+        throw (New-IpeErrorRecord -ErrorId 'Ipe.BadArguments' -Message 'Use an existing private run directory, not a sealed attempt' -Category InvalidArgument)
+    }
+
+    $gitCheck = Invoke-Git -Worktree $rootPath -Arguments @('rev-parse', '--git-dir') -AllowExitCodes @(0, 128)
+    if ($gitCheck.ExitCode -eq 0)
+    {
+        throw (New-IpeErrorRecord -ErrorId 'Ipe.BadArguments' -Message 'Keep evidence outside Git checkouts' -Category InvalidArgument)
+    }
+
+    $names = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    [void]$names.Add('manifest.json')
+    foreach ($path in $Paths)
+    {
+        Assert-IpeAbsolutePath -Path $path -Name 'Paths'
+        if (-not [System.IO.File]::Exists($path) -or -not $names.Add([System.IO.Path]::GetFileName($path)))
+        {
+            throw (New-IpeErrorRecord -ErrorId 'Ipe.BadArguments' -Message "Expected an existing file with a unique, non-reserved name: $path" -Category InvalidArgument)
+        }
+    }
+
+    $directory = Join-Path $rootPath "$Stage-$($Revision.Substring(0, 8))-$([guid]::NewGuid().ToString('N'))"
+    $null = New-Item -ItemType Directory -Path $directory
+    $files = foreach ($path in $Paths)
+    {
+        $name = [System.IO.Path]::GetFileName($path)
+        $copy = Join-Path $directory $name
+        [System.IO.File]::Copy($path, $copy, $false)
+        [ordered]@{ name = $name; sha256 = (Get-FileHash -LiteralPath $copy -Algorithm SHA256).Hash }
+    }
+
+    $manifest = Join-Path $directory 'manifest.json'
+    [ordered]@{ stage = $Stage; revision = $Revision; files = @($files) } | ConvertTo-Json -Depth 4 |
+        Out-File -LiteralPath $manifest -NoClobber -Encoding utf8NoBOM
+    return [pscustomobject]@{ ExitCode = 0; Directory = $directory; Manifest = $manifest; Report = @($manifest) }
+}
+
 function ReviewBundle
 {
     # Writes the evidence a reviewer reads into -Out without changing the tree: log, diff stat, byte-exact diff, per-file
@@ -7061,6 +7660,7 @@ function ReviewBundle
 }
 
 Export-ModuleMember -Function @(
+    'Save-VerificationEvidence'
     'Invoke-Git'
     'Search-Worktree'
     'Edit-File'

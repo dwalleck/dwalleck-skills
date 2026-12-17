@@ -2,8 +2,12 @@
 
 Fill the `<…>` slots. Each prompt is pointers plus the few facts the agent cannot look up; standing rules stay in the
 run's **rules file** and are never restated. A prompt never adds a rule or overrides one: if a ticket needs different
-behaviour, change the rules file first and point to the changed section. Name a toolkit command and point to
-`ipe.ps1 help <Command>` for its parameters instead of restating them.
+behaviour, change the rules file first and point to the changed section. Every prompt carries exact tracker, scope,
+integration-base, candidate-head and source-tree pointers; never use a moving branch where a gate requires a pin.
+
+Before implementation, point the worker at the rules file's **Pins and impact** section and require a change-impact note
+covering affected callers, interfaces, tests, and compatibility risks. Before merge, point it at **Verification window
+and evidence** and require the full-check record plus immutable evidence for the reviewed revision.
 
 Fill `<stack skills>` from the installed skills for the project's language and test framework: the test-quality
 skill (anti-patterns, smells), the test-running skill, and the diagnostics and performance skills. Agents load only
@@ -20,15 +24,19 @@ file maps them; run <test-quality skill> on your tests before reporting ready.
 Rules: read <rules file> first and follow it; it is the single source of truth for shared resources, hosts and
 reporting.
 
-Worktree <path>, branch <branch>, created from the integration branch at <sha>; confirm the base.
-Ticket: <ticket path>. Spec: <spec path>. Builds on: <resolved tickets / handoffs worth reading>.
+Worktree <path>, branch <branch>, created from the integration branch at the full <sha>; confirm the base. Ticket:
+<read-only tracker lookup including pinned location and ID>. Spec: <spec path>. Builds on: <resolved tickets / handoffs
+worth reading>. You are the sole writer in this worktree. Before editing, write the change-impact note required by
+**Pins and impact**.
 User decisions that bind this ticket: <pointers>. If the ticket or a decision reads differently from what the code
 shows you, stop and report it as a user decision needed.
 
-Done means: the ticket's checkboxes are met with evidence, the integration tip is in your branch (`Sync-Integration`),
-`Invoke-FullCheck` passes on it, and your handoff is current, pointing to the check's record and including its
-Friction list. Then report ready to merge, with the Friction list. Root then runs the ticket review and sends you its
-findings.
+Done means: the ticket's checkboxes are met with evidence tied to the candidate HEAD, the integration tip is in your
+branch (`Sync-Integration`), `Invoke-FullCheck` passes on it, and your handoff is current with the change-impact note,
+verification paths, and Friction list. Report READY FOR REVIEW with the full base/head pins. Repairs name finding IDs,
+use the bounded [repair-review protocol](../code-review/references/repair-review.md), and include focused evidence for the
+new HEAD. Report READY TO MERGE only inside root's reserved verification window, with the passing full-check record and
+immutable evidence for that exact revision.
 ```
 
 For a split ticket's code track, add: "You are the code track; the host tracks are <agent names and hosts>. Send each
@@ -84,18 +92,20 @@ that cost time, failed unexpectedly or broke a rule, one line each).
 ## Ticket review
 
 Root's own launch, not a subagent prompt. Prepare the run folder as code-review `references/workflow-route.md` W1-W2
-say, with the diff from `git -C <worktree> diff <base>...<branch>` (a fix-commit review: `git -C <worktree> diff
-<pre-fix HEAD>..<fix HEAD>`) and this `instructions.md`:
+say, with the diff from `git -C <worktree> diff <base-sha>...<head-sha>` (a repair review uses the bounded
+[repair-review protocol](../code-review/references/repair-review.md)) and this `instructions.md`:
 
 ```
-Ticket <NN>: <ticket path>. Spec: <spec path>. Rules: <rules file>.
+Ticket <tracker ID>: <read-only tracker lookup including pinned location and ID>. Spec: <spec path>. Rules: <rules file>.
+Integration base: <full sha>. Reviewed head: <full sha>. Source tree: <absolute path>.
+Scope: <ticket criteria | named interactions | complete spec | repair IDs>.
+Impact note: <path>. Evidence: <focused and full-check paths tied to the pins>.
+Challenge the impact note against affected callers and requirements; it is context, not a review limit.
 ```
 
-Launch per W3 with level `medium` (cross-ticket: `high`, verify_policy `recall`) and findings_cap `all`. Record the
-workflow id from the result with `Update-Ledger -Workflow <id> -WorkflowRole review`. On completion, export the
-findings to the run directory (the directory that holds the ledger and rules file), one file per round counted from
-1: `Export-ReviewFindings -RunDir <review run folder> -Out <run dir>\reviews\<NN>\<round>.md`. Then send the
-implementer "Review fix".
+Launch the local medium `code-review-8` route with findings cap `all`, preserving the exact base/head pins. For a repair,
+run one independent bounded reviewer with exact finding IDs, patch hash, focused evidence, and escalation to a full review
+when scope, base, architecture, or coverage changes. Export every finding and send the implementer the report path.
 
 ## Review fix
 

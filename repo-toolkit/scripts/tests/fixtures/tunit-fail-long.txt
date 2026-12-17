@@ -1,0 +1,42 @@
+failed Total_AddsEveryLine(order-0001, 3) (14ms)
+  TUnit.Engine.Exceptions.TestFailedException: [Test Failure] AssertionException: Expected to be equal to "30.00"
+  but received "20.00"
+
+  at Assert.That(order.Total()).IsEqualTo(expected)
+    at Contoso.Tests.Orders.OrderTests.Total_AddsEveryLine(String id, Int32 lines) in /src/tests/Contoso.Tests/Orders/OrderTests.cs:24
+    at Contoso.Tests.Orders.OrderSteps.Step01() in /src/tests/Contoso.Tests/Orders/OrderSteps.cs:11
+    at Contoso.Tests.Orders.OrderSteps.Step02() in /src/tests/Contoso.Tests/Orders/OrderSteps.cs:12
+    at Contoso.Tests.Orders.OrderSteps.Step03() in /src/tests/Contoso.Tests/Orders/OrderSteps.cs:13
+    at Contoso.Tests.Orders.OrderSteps.Step04() in /src/tests/Contoso.Tests/Orders/OrderSteps.cs:14
+    at Contoso.Tests.Orders.OrderSteps.Step05() in /src/tests/Contoso.Tests/Orders/OrderSteps.cs:15
+    at Contoso.Tests.Orders.OrderSteps.Step06() in /src/tests/Contoso.Tests/Orders/OrderSteps.cs:16
+    at Contoso.Tests.Orders.OrderSteps.Step07() in /src/tests/Contoso.Tests/Orders/OrderSteps.cs:17
+    at Contoso.Tests.Orders.OrderSteps.Step08() in /src/tests/Contoso.Tests/Orders/OrderSteps.cs:18
+    at Contoso.Tests.Orders.OrderSteps.Step09() in /src/tests/Contoso.Tests/Orders/OrderSteps.cs:19
+    at Contoso.Tests.Orders.OrderSteps.Step10() in /src/tests/Contoso.Tests/Orders/OrderSteps.cs:20
+    at Contoso.Tests.Orders.OrderSteps.Step11() in /src/tests/Contoso.Tests/Orders/OrderSteps.cs:21
+    at Contoso.Tests.Orders.OrderSteps.Step12() in /src/tests/Contoso.Tests/Orders/OrderSteps.cs:22
+    at Contoso.Tests.Orders.OrderSteps.Step13() in /src/tests/Contoso.Tests/Orders/OrderSteps.cs:23
+    at Contoso.Tests.Orders.OrderSteps.Step14() in /src/tests/Contoso.Tests/Orders/OrderSteps.cs:24
+    at Contoso.Tests.Orders.OrderSteps.Step15() in /src/tests/Contoso.Tests/Orders/OrderSteps.cs:25
+    at Contoso.Tests.Orders.OrderSteps.Step16() in /src/tests/Contoso.Tests/Orders/OrderSteps.cs:26
+    at Contoso.Tests.Orders.OrderSteps.Step17() in /src/tests/Contoso.Tests/Orders/OrderSteps.cs:27
+    at Contoso.Tests.Orders.OrderSteps.Step18() in /src/tests/Contoso.Tests/Orders/OrderSteps.cs:28
+       --- TUnit internals omitted (run with --detailed-stacktrace for full trace) ---
+failed Create_RejectsEmptyName (12ms)
+  TUnit.Engine.Exceptions.TestFailedException: [Test Failure] AssertionException: Expected to be false
+  but found true
+
+  at Assert.That(order.IsValid).IsFalse()
+    at Contoso.Tests.Orders.OrderTests.Create_RejectsEmptyName() in /src/tests/Contoso.Tests/Orders/OrderTests.cs:13
+       --- TUnit internals omitted (run with --detailed-stacktrace for full trace) ---
+
+  In process file artifacts produced:
+    - /src/tests/Contoso.Tests/bin/Debug/net10.0/TestResults/Contoso.Tests-report.html
+
+Test run summary: Failed! - /src/tests/Contoso.Tests/bin/Debug/net10.0/Contoso.Tests.dll (net10.0|x64)
+  total: 8
+  failed: 2
+  succeeded: 6
+  skipped: 0
+  duration: 59ms

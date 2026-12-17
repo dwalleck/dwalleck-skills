@@ -1,7 +1,32 @@
 # Baseline rules
 
+Rules version: 2.1
+
 Start every run's rules file from these, then add the run's concrete commands, build slots, hosts and paths. Each
-line came from a retro of an earlier run.
+line came from a retro of an earlier run. The rules file is the single source of truth for the run.
+
+## Tracker and scope
+
+- Root records the tracker location, read command, run identity, authorized scope, integration branch and exact base
+  revision before dispatch. Every worker reads the current ticket from that pinned location and stops if the tracker is
+  unavailable or inconsistent.
+- Root owns claims, release, evidence notes and closure. A dependency outside authorized scope can block work but does
+  not authorize implementation. The tracker decides ownership and closure; the ledger records execution checkpoints.
+- After each merge and on resume, root recomputes the frontier from the scoped ticket graph. A ticket is eligible only
+  when it is in scope, unclaimed, and all blocking tickets are resolved or explicitly waived by the user.
+- Root names the fixed foundation wave at run start: the earliest resolved prerequisites that block the most scoped
+  tickets. Sharing a downstream ticket alone does not make two tickets foundation work. Review foundation interactions
+  after the wave merges.
+
+## Pins and impact
+
+- Record the integration base, candidate branch, candidate HEAD, source tree, reviewed base and reviewed head as full
+  commit IDs. A branch name, moving worktree, or uncommitted tree cannot satisfy an exact-pin gate.
+- Before editing, the implementer writes a change-impact note naming affected callers, interfaces, existing tests,
+  compatibility risks, and the focused evidence that will prove the change. Reviewers challenge the note; it never
+  narrows review scope.
+- When several findings share a cause, repair the cause once and re-check every affected finding. Do not tailor a patch
+  to one example or silently expand scope. After two unsuccessful repair rounds, pause for reassessment.
 
 ## Rules file
 
@@ -52,9 +77,34 @@ line came from a retro of an earlier run.
 - A ticket split into tracks runs on one candidate at a time: the code track builds it, pins it by source tree, and
   hands the pin to every host track. A code change makes a new candidate, and every track reruns on it.
 
+## Verification window and evidence
+
+- Root reserves a verification window for one exact candidate revision. Do not start overlapping full checks or mutate the
+  candidate while the window is open. A reservation records owner, checkout, revision, purpose and expiry in the ledger.
+- Required evidence proves the acceptance criterion on the pinned tree. Investigative probes can expose uncertainty but do
+  not satisfy acceptance. Archive logs and reports with `Save-VerificationEvidence`; the archive is an immutable snapshot,
+  while the command result and verdict remain separate evidence.
+- Before a full check, confirm the candidate HEAD, tree hash, clean state, review base/head and evidence paths. After a
+  pause or crash, reconcile those facts against Git and runtime state before reusing a result. Never treat a stale
+  reservation or unpinned log as proof.
+
+## Implementation and repairs
+
+- Implement one behavior at a time through the existing TDD and public seams. Trace affected callers and existing tests
+  before changing behavior. Keep focused evidence tied to the candidate HEAD.
+- A repair batch names the finding IDs, prior report, exact base/head, patch hash, focused checks, and any negative control.
+  Use one independent bounded reviewer. Escalate to a full review when the base, scope, architecture, or coverage changes.
+- A review is converged only when every blocker has an independent resolution and no new blocker remains. Deferred
+  findings retain their disposition and do not disappear from the ledger.
 ## Mutations
 
-- Name a mutation only for a claim whose tests could not run red first; a red-first run is the sensitivity proof.
+- Affected mutation selection is evidence-based: `Invoke-Mutations -AffectedSince <ref>` considers changed hunks, removed
+  lines, and changed record files, then narrows with `-Only`. Stale records remain skipped. Before a merge, validate all
+  active and control records against the staged merged tree; a mismatch leaves the merge in progress with exit 3 until
+  the record is re-pointed or marked stale and `Merge-Ticket -Continue` validates it again.
+- Merge-time mutation verdicts are appended to checked-in records and staged with the merge commit when the records are
+  tracked. Fast-forward paths do not write verdicts. Preserve script records, project filters, restore journals, and
+  clean-tree guarantees.
 - A mutation's RED stays valid while its mutated line and the assertions that turned it red are unchanged. Cite it
   with an applicability line; never rerun the set as a final pass.
 - Check a ticket's mutations into the repo's mutation spec directory in the ticket's last code commit, in a form the

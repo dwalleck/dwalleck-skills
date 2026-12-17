@@ -7,7 +7,7 @@ description: Test-driven development. Use when the user wants to build features 
 
 TDD is the red → green loop. This skill is the reference that makes that loop produce tests worth keeping: what a good test is, where tests go, the anti-patterns, and the rules of the loop. Every section applies on every cycle: consult them before and during the loop, not after.
 
-When exploring the codebase, read `GLOSSARY.md` (if it exists) so test names and interface vocabulary match the project's domain language, and respect ADRs in the area you're touching.
+When exploring the codebase, read `GLOSSARY.md` (if it exists) so test names and interface vocabulary match the project's domain language, and respect ADRs in the area you're touching. Before changing behavior, trace the affected callers and existing tests so the red case represents a real contract rather than an isolated implementation detail.
 
 ## What a good test is
 
@@ -33,6 +33,8 @@ When the shape of that interface is itself in question (how deep the module is, 
 
 ## Rules of the loop
 
-- **Red before green.** Write the failing test first, then only enough code to pass it. Don't anticipate future tests or add speculative features.
-- **One slice at a time.** One seam, one test, one minimal implementation per cycle.
-- **Refactoring is not part of the loop.** It belongs to the review stage (see the `code-review` skill), not the red → green implementation cycle.
+- **One behavior at a time.** Trace the affected callers and existing tests, then state the public behavior and its seam before writing the test.
+- **Red.** Write one failing test that proves the behavior is missing or wrong. Keep the failure specific to the contract.
+- **Green.** Write only enough production code to make that test pass. Do not anticipate future cases or hide a failure with a weaker assertion.
+- **Useful refactoring.** After green, make a small refactoring only when it improves the design without changing behavior, then rerun the focused test. Refactoring must not become speculative feature work.
+- **Public seam.** Keep the test at the agreed public seam and update affected callers or tests deliberately when the contract changes.

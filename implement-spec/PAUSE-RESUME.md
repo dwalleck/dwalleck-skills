@@ -9,6 +9,10 @@
 
 The pause is complete when every subagent has confirmed its safe point and the ledger and top-level handoff are written.
 
+At the safe point, record the exact integration tip, each candidate HEAD/tree, tracker claims, frontier, review round,
+open repair IDs, evidence paths, and any verification-window owner and expiry. Release a window only after its checkout
+is safe. A crash is not confirmation that work paused.
+
 For a sign-in pause (SKILL.md "Sign-in expiry"), the user runs `Invoke-KiroSignIn.ps1` once the pause is complete, then starts a fresh session that follows Resume.
 
 ## Resume
@@ -17,7 +21,10 @@ For a sign-in pause (SKILL.md "Sign-in expiry"), the user runs `Invoke-KiroSignI
 2. Verify every recorded fact against the environment before acting: branch tips, worktree HEADs, uncommitted path counts, ticket statuses, free resources. On any mismatch, stop and report both values to the user; the user decides which is true. `inspect_workflow` every workflow id in the ledger; handle a failed or paused run (relaunch or resume) before any new launch.
 3. Recompute the frontier from the ticket files on the integration branch.
 4. Start fresh subagents, each pointed at its track's handoff and resuming at its recorded next step. Completed gates, qualified runs and recorded verdicts, failures included, stand as recorded. Paths and commit hashes carry the run across sessions; agent IDs from the earlier session do not.
-5. Continue the main Steps from where the ledger left off.
+5. Recompute the frontier from the pinned ticket graph and reconcile every tracker claim, owner, integration tip,
+review report, repair ID, evidence path, and joint-acceptance item with the ledger. Resume an existing claim instead of
+claiming it twice. Confirm or reopen the verification window before final checks or merge; a stale reservation is not a
+reservation. Completed gates and failures remain valid only for their exact recorded revisions.
 
 ## Resume after an unplanned stop
 
