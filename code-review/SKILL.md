@@ -1,6 +1,6 @@
 ---
 name: code-review
-description: "Review the current diff, a GitHub PR number, a branch, or a path for correctness bugs, plus reuse, simplification, efficiency, altitude, and conventions cleanups, at an effort level: minimal | low | medium | high | max (default medium). Use for code review, reviewing a PR or pull request, reviewing a branch or changes before commit, or finding bugs in a diff. At medium and above, runs parallel finders and an independent verifier as a background Kiro workflow (falling back to sub-agents, then to a single in-context pass). Flags: --comment posts findings as inline GitHub PR comments; --max-findings n|all sets the findings cap; --verify precision|recall|max overrides the verify policy."
+description: "Review the current diff, a GitHub PR number, a branch, or a path for correctness bugs, plus reuse, simplification, efficiency, altitude, and conventions cleanups, at an effort level: minimal | low | medium | high | max (default medium), or check repairs against a prior report with repair --base <sha> --findings <path> <head>. Use for code review, reviewing a PR or pull request, reviewing a branch or changes before commit, or finding bugs in a diff. At medium and above, runs parallel finders and an independent verifier as a background Kiro workflow (falling back to sub-agents, then to a single in-context pass). Flags: --comment posts findings as inline GitHub PR comments; --max-findings n|all sets the findings cap; --verify precision|recall|max overrides the verify policy."
 ---
 
 Review the current diff, or a PR number/branch/path target, for correctness
@@ -15,6 +15,8 @@ Arguments: `$ARGUMENTS`
 Parse the text after `/code-review` (above, or the user's request if it was not
 substituted). Tokens can come in any order.
 
+- **Repair mode**: `repair --base <last-reviewed-sha> --findings <report-path> <repaired-sha>`. Handle this before level parsing. A missing argument or stray `--findings` is an error, not a normal review. Follow [Repair review](references/repair-review.md).
+
 - **Level**: `minimal`, `low`, `medium`, `high`, or `max`, case-insensitive.
   `xhigh` means `max`. No level → `medium`. Treat a token as a misspelled level
   only when it is a single word that is not a flag, PR, branch, or path and is
@@ -23,6 +25,7 @@ substituted). Tokens can come in any order.
   output's notes. Any other word is free text (see below), not a level.
 - **Target**: a PR number (`123`, `#123`) or GitHub PR URL; a branch name; or a
   file or directory path. No target → the current diff.
+- **`--base <commit-or-ref>`**: explicit comparison base for a local branch target. Resolve both base and head to full commit IDs before gathering the diff. Implement-spec reviews require it. Reject a missing or invalid base, an ambiguous target, or use with a PR, path, or working diff. Never substitute the default branch on error.
 - **`--comment`**: after the output, post the findings as inline GitHub PR
   comments.
 - **`--max-findings n|all`**: the output cap — a positive integer, or `all` for
@@ -121,13 +124,10 @@ before W1.
   path; outside the reviewed repository). Write `diff.patch` (and
   `diff.full.patch` when a scope filter ran), `pr.json` for a PR,
   `instructions.md` (the extra free text, or `None.`), and `params.json`.
-- **W2 — Install.** Compare `<skill_dir>/assets/workflows/*.workflow.json`
-  with `~/.kiro/workflows/` and `<skill_dir>/assets/agents/*.json` with
-  `~/.kiro/agents/`; copy what is missing or different. If anything was
-  copied, tell the user once which files were installed or updated.
+- **W2 — Install.** Resolve the absolute `KIRO_HOME` once using `references/workflow-route.md` (falling back to `~/.kiro`). Compare `<skill_dir>/assets/workflows/*.workflow.json` with `<kiro_home>/workflows/` and `<skill_dir>/assets/agents/*.json` with `<kiro_home>/agents/`; copy what is missing or different. If the workflow cannot find an installed agent, diagnose a different Kiro home before asking for a restart.
 - **W3 — Launch** `run_workflow` with `workflowPath` set to the absolute path
-  of `~/.kiro/workflows/code-review-8.workflow.json` (medium, high) or
-  `~/.kiro/workflows/code-review-10.workflow.json` (max), passing the ten
+  of `<kiro_home>/workflows/code-review-8.workflow.json` (medium, high) or
+  `<kiro_home>/workflows/code-review-10.workflow.json` (max), passing the ten
   string inputs: `skill_dir`, `run_dir`, `repo_dir`, `diff_path`,
   `instructions_path`, `level`, `level_intro`, `verify_policy` (after
   `--verify`), `candidate_cap`, `findings_cap` (after `--max-findings`).
@@ -143,7 +143,14 @@ before W1.
   workflow or to finish in context with `references/fallback-inline.md` (its
   partial-fallback paragraph).
 
-## Sub-agent route
+## Repair mode
+
+For `repair`, read [references/repair-review.md](references/repair-review.md) instead of the level matrix and normal run
+order. Require the prior report, explicit finding IDs, exact base and repaired head commits, a clean checkout at the
+head, the patch hash, and focused evidence. Use one independent bounded reviewer. Escalate to a full review when the
+base, scope, architecture, or coverage changes. A complete response must give one evidenced verdict per assigned ID and
+explicit regression evidence; it is not approval by itself.
+
 
 Kiro fixes a sub-agent task graph before it starts, and the number of
 verifiers depends on dedup, so use separate dispatches. If dispatch 1 cannot
@@ -193,8 +200,7 @@ review that target instead. Treat this diff as the review scope.
   `HEAD` is the PR's `headRefOid`; otherwise fetch file contents with `gh` or
   `git show <headRefOid>:<path>`. If `gh` is missing or not authenticated,
   say so and ask for a branch or path target.
-- **Branch**: `git diff main...<branch>` (use the repo's default branch if it
-  is not `main`).
+- **Branch**: resolve both endpoints to commit IDs before gathering the diff. Use `--base` when supplied; only a standalone branch review without it may default to the repository's default branch. Run `git diff --no-ext-diff --no-textconv --no-color <base-sha>...<head-sha>` exactly once for all workers. Record both IDs and use a checkout at the exact head for context. For implement-spec, missing pins, a mismatched worktree, or an unexpectedly empty patch blocks the review instead of producing a clean verdict.
 - **Path**: the default commands above, limited with `-- <path>`.
 - **Scope restriction**: when the extra instructions limit the review to files
   by glob or type (for example "only Rust files" → `*.rs`) or exclude files

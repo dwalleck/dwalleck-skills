@@ -1,0 +1,51 @@
+# implement-spec workflow glossary
+
+These terms describe an implementation run, not the product being built. The [skill instructions](SKILL.md#steps) define the work sequence.
+
+## Scope and dependencies
+
+**Authorized scope**: The tickets the user authorized for this run. A dependency outside the scope can block work without authorizing the orchestrator to implement it.
+
+**Frontier**: The unassigned, unblocked tickets in scope that can start now. Recompute it after each merge and after resuming a run.
+
+**Foundation ticket**: An early prerequisite for several later tickets. It is a run role, not a tracker type, priority, or permanent label.
+
+**Foundation wave**: The fixed set of foundation tickets selected at run start. It determines when the cross-ticket foundation review is due.
+
+**Foundation review**: An independent review of interactions among foundation tickets, including shared formats, contracts, and decisions.
+
+**Joint acceptance**: Evidence that two or more changes work together. A ticket may merge while joint acceptance remains open.
+
+## Execution and recovery
+
+**Orchestrator (root)**: The agent responsible for dispatch, tracker updates, independent reviews, and acceptance decisions.
+
+**Lane**: A unit of work that can progress or pause independently, usually one ticket.
+
+**Track**: A division of responsibility within a ticket when verification spans hosts. The code track owns changes; host tracks verify the same candidate.
+
+**Run ledger**: The out-of-repository record of decisions, active work, revisions, and outstanding evidence. The tracker remains authoritative for ownership and closure.
+
+**Handoff**: A dated worker account of its worktree, checks, outstanding changes, and next action.
+
+**Pin**: An exact commit or tree identifier tying a review, build, or test result to the checked source. A moving branch name is not a pin.
+
+## Review and acceptance
+
+**Gate**: A condition required before a transition, such as focused checks before review or a full check before merge.
+
+**Verdict**: A reviewer's assessment of evidence for a finding or repair. A confirmed finding is not automatically a blocker.
+
+**Disposition**: The orchestrator's policy decision about what a finding requires, such as a repair, follow-up, or user decision.
+
+**Repair batch**: A set of fixes reviewed against the last reviewed revision and the original finding IDs.
+
+**Convergence**: The point at which every blocker has an independently verified resolution and no new blocker remains. Required follow-ups and verification still apply.
+
+**Verification window**: The reserved period in which the pinned candidate is checked and merged. A stale reservation must be reconciled before more checks or a merge.
+
+**Verification evidence**: Immutable snapshots of logs and reports tied to a full revision. A snapshot records bytes and hashes; it does not replace the test verdict.
+
+**Change-impact note**: A pre-edit note naming affected callers, interfaces, tests, and compatibility risks. Reviewers challenge it; it does not limit review scope.
+
+**Shared repair cause**: A common defect or assumption behind multiple findings. Repair the cause once, then re-check every affected finding rather than applying example-specific patches.

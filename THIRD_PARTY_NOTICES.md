@@ -38,9 +38,12 @@ SOFTWARE.
 
 ---
 
-The `tdd` skill directory is copied unmodified from
 [mattpocock/skills](https://github.com/mattpocock/skills) at commit
-`49dd158d1076134a641b33efb035946536778336`, under the MIT License below:
+`49dd158d1076134a641b33efb035946536778336`, under the MIT license below. The repository changes are adaptations, not
+unmodified copies:
+
+- `implement-spec` adds the local Windows/Kiro workflow and PowerShell toolkit integration.
+- `tdd` adds the local public-seam and run-specific testing constraints.
 
 ---
 
