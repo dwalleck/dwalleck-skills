@@ -1,0 +1,15 @@
+{
+  "version": "v1",
+  "hooks": [
+    {
+      "name": "implement-spec state card",
+      "description": "After a compaction of an implement-spec root session registered with Register-Run, adds the run's state card (ledger pins, tickets in flight, decision IDs, files to re-read). Prints nothing for any other session.",
+      "trigger": "PostCompact",
+      "action": {
+        "type": "command",
+        "command": "pwsh -NoProfile -File \"<repo-toolkit scripts dir>\\ipe.ps1\" Get-StateCard -Stdin"
+      },
+      "timeout": 30
+    }
+  ]
+}

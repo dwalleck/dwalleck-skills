@@ -5013,6 +5013,7 @@ $script:LedgerColumns = [ordered]@{
     SourceHead = @('Source HEAD')
     Workflow = @('Workflows')
     Session = @('Sessions')
+    OpenFindings = @('Open findings')
     Note = @('Notes')
 }
 
@@ -5171,6 +5172,52 @@ function ConvertTo-IpeTableValue
     param([Parameter(Mandatory)][AllowEmptyString()][string]$Value)
 
     return $Value.Trim().Replace('|', '\|')
+}
+
+function Find-IpeLedgerTable
+{
+    # The run ledger's ticket table: the first '| # | State |' header row followed by a separator row. Returns the
+    # text's line segments, the header row index and cells, each $script:LedgerColumns key found (by header name) with
+    # its cell index, and the data rows as FirstRow..End-1.
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$Text, [Parameter(Mandatory)][string]$LedgerPath)
+
+    $segments = Split-IpeLineSegments -Text $Text
+    $headerIndex = -1
+    for ($i = 0; $i -lt $segments.Count; $i++)
+    {
+        if ($segments[$i].Content -match $script:LedgerHeaderPattern)
+        {
+            $headerIndex = $i
+            break
+        }
+    }
+
+    if ($headerIndex -lt 0 -or $headerIndex + 1 -ge $segments.Count -or $segments[$headerIndex + 1].Content -notmatch '^\s*\|?\s*:?-{3,}')
+    {
+        throw (New-IpeErrorRecord -ErrorId 'Ipe.LedgerInvalid' -Message "no table with a header row starting '| # | State' and a separator row in $LedgerPath" -Category InvalidData)
+    }
+
+    $header = Split-IpeTableCells -Line $segments[$headerIndex].Content
+    $columns = @{}
+    foreach ($key in $script:LedgerColumns.Keys)
+    {
+        for ($j = 0; $j -lt $header.Count; $j++)
+        {
+            if (@($script:LedgerColumns[$key]) -icontains $header[$j])
+            {
+                $columns[$key] = $j
+                break
+            }
+        }
+    }
+
+    $end = $headerIndex + 2
+    while ($end -lt $segments.Count -and $segments[$end].Content.TrimStart().StartsWith('|'))
+    {
+        $end++
+    }
+
+    return [pscustomobject]@{ Segments = $segments; HeaderIndex = $headerIndex; Header = $header; Columns = $columns; FirstRow = $headerIndex + 2; End = $end }
 }
 
 function Get-IpeMergeMutationRecords
@@ -6845,6 +6892,7 @@ function Update-Ledger
         [string]$Workflow,
         [string]$WorkflowRole,
         [string]$Session,
+        [string]$OpenFindings,
         [string]$Note,
         [string]$AppendNote,
         [string]$ConfigPath
@@ -6870,7 +6918,7 @@ function Update-Ledger
         throw (New-IpeErrorRecord -ErrorId 'Ipe.BadArguments' -Message 'pass -Note or -AppendNote, not both' -Category InvalidArgument)
     }
 
-    foreach ($name in @('Ticket', 'State', 'Worktree', 'SourceHead', 'WorkflowRole', 'Session', 'Note', 'AppendNote'))
+    foreach ($name in @('Ticket', 'State', 'Worktree', 'SourceHead', 'WorkflowRole', 'Session', 'OpenFindings', 'Note', 'AppendNote'))
     {
         if ($bound.ContainsKey($name) -and [string]$bound[$name] -match '[\r\n]')
         {
@@ -6884,35 +6932,10 @@ function Update-Ledger
     }
 
     $info = Read-IpeText -Path $LedgerPath
-    $segments = Split-IpeLineSegments -Text $info.Text
-    $headerIndex = -1
-    for ($i = 0; $i -lt $segments.Count; $i++)
-    {
-        if ($segments[$i].Content -match $script:LedgerHeaderPattern)
-        {
-            $headerIndex = $i
-            break
-        }
-    }
-
-    if ($headerIndex -lt 0 -or $headerIndex + 1 -ge $segments.Count -or $segments[$headerIndex + 1].Content -notmatch '^\s*\|?\s*:?-{3,}')
-    {
-        throw (New-IpeErrorRecord -ErrorId 'Ipe.LedgerInvalid' -Message "no table with a header row starting '| # | State' and a separator row in $LedgerPath" -Category InvalidData)
-    }
-
-    $header = Split-IpeTableCells -Line $segments[$headerIndex].Content
-    $columns = @{}
-    foreach ($key in $script:LedgerColumns.Keys)
-    {
-        for ($j = 0; $j -lt $header.Count; $j++)
-        {
-            if (@($script:LedgerColumns[$key]) -icontains $header[$j])
-            {
-                $columns[$key] = $j
-                break
-            }
-        }
-    }
+    $table = Find-IpeLedgerTable -Text $info.Text -LedgerPath $LedgerPath
+    $segments = $table.Segments
+    $header = $table.Header
+    $columns = $table.Columns
 
     $requested = @{ State = 'State'; Worktree = 'Worktree'; SourceHead = 'SourceHead'; Workflow = 'Workflow'; Note = 'Note'; AppendNote = 'Note' }
     foreach ($name in $requested.Keys)
@@ -6923,28 +6946,43 @@ function Update-Ledger
         }
     }
 
-    # The Sessions column is optional: a ledger without it keeps its bytes, and the report says the session was skipped.
+    # The Sessions and Open findings columns are optional: a ledger without them keeps its bytes, and the report says
+    # the value was skipped.
     $skipped = [System.Collections.Generic.List[string]]::new()
-    if ($bound.ContainsKey('Session') -and -not $columns.ContainsKey('Session'))
+    $optional = [ordered]@{ Session = 'session not recorded'; OpenFindings = 'open findings not recorded' }
+    $writesOptional = $false
+    foreach ($name in $optional.Keys)
     {
-        $skipped.Add("session not recorded: the ledger table has no '$($script:LedgerColumns.Session[0])' column")
-        if (@($requested.Keys | Where-Object { $bound.ContainsKey($_) }).Count -eq 0)
+        if (-not $bound.ContainsKey($name))
         {
-            return [pscustomobject]@{ ExitCode = 0; Row = $null; Appended = $false; Report = [string[]]@("ledger ${LedgerPath}: row $Ticket unchanged") + $skipped }
+            continue
+        }
+
+        if ($columns.ContainsKey($name))
+        {
+            $writesOptional = $true
+        }
+        else
+        {
+            $skipped.Add("$($optional[$name]): the ledger table has no '$($script:LedgerColumns[$name][0])' column")
         }
     }
 
-    $ticketCell = ConvertTo-IpeTableValue $Ticket
-    $end = $headerIndex + 2
-    $rowIndex = -1
-    while ($end -lt $segments.Count -and $segments[$end].Content.TrimStart().StartsWith('|'))
+    if ($skipped.Count -gt 0 -and -not $writesOptional -and @($requested.Keys | Where-Object { $bound.ContainsKey($_) }).Count -eq 0)
     {
-        if ($rowIndex -lt 0 -and (Split-IpeTableCells -Line $segments[$end].Content)[0] -ceq $ticketCell)
-        {
-            $rowIndex = $end
-        }
+        return [pscustomobject]@{ ExitCode = 0; Row = $null; Appended = $false; Report = [string[]]@("ledger ${LedgerPath}: row $Ticket unchanged") + $skipped }
+    }
 
-        $end++
+    $ticketCell = ConvertTo-IpeTableValue $Ticket
+    $end = $table.End
+    $rowIndex = -1
+    for ($i = $table.FirstRow; $i -lt $end; $i++)
+    {
+        if ((Split-IpeTableCells -Line $segments[$i].Content)[0] -ceq $ticketCell)
+        {
+            $rowIndex = $i
+            break
+        }
     }
 
     $appended = $rowIndex -lt 0
@@ -6999,6 +7037,12 @@ function Update-Ledger
         $cells[$columns.Session] = ConvertTo-IpeTableValue $Session
     }
 
+    # Open findings holds the ticket's current open finding IDs; the state card reads it.
+    if ($bound.ContainsKey('OpenFindings') -and $columns.ContainsKey('OpenFindings'))
+    {
+        $cells[$columns.OpenFindings] = ConvertTo-IpeTableValue $OpenFindings
+    }
+
     if ($bound.ContainsKey('Note'))
     {
         $cells[$columns.Note] = ConvertTo-IpeTableValue $Note
@@ -7036,6 +7080,665 @@ function Update-Ledger
     Write-IpeText -Path $LedgerPath -Text $builder.ToString() -HasBom $info.HasBom
     $action = if ($appended) { 'appended' } else { 'updated' }
     return [pscustomobject]@{ ExitCode = 0; Row = $line; Appended = $appended; Report = [string[]](@("ledger ${LedgerPath}: row $Ticket $action", $line) + $skipped) }
+}
+
+# Run registry, compaction state card and compaction note (the implement-spec PreCompact/PostCompact hooks) ----------
+
+$script:SessionIdPattern = '^sess_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z'
+$script:StateCardHeaderBullets = @('Integration branch', 'Integration base', 'Integration tip', 'Frontier', 'Verification window')
+$script:StateCardTruncated = ([char]0x2026) + ' card truncated; read the ledger'
+$script:CompactionInstruction = 'implement-spec root session: in the summary keep every commit ID, decision ID, finding ID and workflow id verbatim, plus the rules version and model; never shorten a SHA.'
+
+function Get-IpeRunRegistryPath
+{
+    # -RegistryPath, else env IPE_RUN_REGISTRY, else ~\.local\state\implement-spec\active-runs.json.
+    param([string]$RegistryPath)
+
+    if ($RegistryPath)
+    {
+        Assert-IpeAbsolutePath -Path $RegistryPath -Name 'RegistryPath'
+        return $RegistryPath
+    }
+
+    $fromEnvironment = [System.Environment]::GetEnvironmentVariable('IPE_RUN_REGISTRY')
+    if ($fromEnvironment)
+    {
+        if (-not [System.IO.Path]::IsPathFullyQualified($fromEnvironment))
+        {
+            throw (New-IpeErrorRecord -ErrorId 'Ipe.RelativePath' -Message "IPE_RUN_REGISTRY must be an absolute path: '$fromEnvironment'" -Category InvalidArgument)
+        }
+
+        return $fromEnvironment
+    }
+
+    return Join-Path $HOME '.local\state\implement-spec\active-runs.json'
+}
+
+function ConvertTo-IpeRunEntry
+{
+    # One registry run as an ordered table; rules and handoff default to rules.md and handoff.md beside the ledger.
+    param([Parameter(Mandatory)][object]$Run)
+
+    $ledger = [string](Get-IpeJsonValue -Object $Run -Name 'ledger')
+    $directory = if ($ledger) { Split-Path -Parent $ledger } else { '' }
+    $rules = [string](Get-IpeJsonValue -Object $Run -Name 'rules')
+    $handoff = [string](Get-IpeJsonValue -Object $Run -Name 'handoff')
+    # ConvertFrom-Json turns an ISO time into a DateTime; write it back in the same form.
+    $updated = Get-IpeJsonValue -Object $Run -Name 'updated_utc'
+    if ($updated -is [DateTime])
+    {
+        $updated = $updated.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', [System.Globalization.CultureInfo]::InvariantCulture)
+    }
+
+    return [ordered]@{
+        ledger = $ledger
+        rules = if ($rules) { $rules } elseif ($directory) { Join-Path $directory 'rules.md' } else { '' }
+        handoff = if ($handoff) { $handoff } elseif ($directory) { Join-Path $directory 'handoff.md' } else { '' }
+        sessions = [string[]]@(@(Get-IpeJsonValue -Object $Run -Name 'sessions') | Where-Object { $_ } | ForEach-Object { [string]$_ })
+        updated_utc = [string]$updated
+    }
+}
+
+function Read-IpeRunRegistry
+{
+    # The registry's runs as ordered tables; none when the file does not exist.
+    param([Parameter(Mandatory)][string]$Path)
+
+    $runs = [System.Collections.Generic.List[object]]::new()
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf))
+    {
+        return , $runs
+    }
+
+    $data = Read-IpeJsonFile -Path $Path -ErrorId 'Ipe.RunRegistryInvalid'
+    foreach ($run in @(Get-IpeJsonValue -Object $data -Name 'runs'))
+    {
+        if ($null -ne $run)
+        {
+            $runs.Add((ConvertTo-IpeRunEntry -Run $run))
+        }
+    }
+
+    return , $runs
+}
+
+function Write-IpeRunRegistry
+{
+    # UTF-8 without BOM, through a temp file in the same folder and a move, so a reader never sees half a file.
+    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][AllowEmptyCollection()][System.Collections.Generic.List[object]]$Runs)
+
+    [void][System.IO.Directory]::CreateDirectory((Split-Path -Parent $Path))
+    $json = [ordered]@{ runs = @($Runs.ToArray()) } | ConvertTo-Json -Depth 6
+    $temp = "$Path.$([guid]::NewGuid().ToString('N')).tmp"
+    [System.IO.File]::WriteAllText($temp, $json + "`n", [System.Text.UTF8Encoding]::new($false))
+    Move-Item -LiteralPath $temp -Destination $Path -Force
+}
+
+function ConvertFrom-IpeHookInput
+{
+    # The fields the compaction hooks use from Kiro's hook event JSON; each is $null when absent or the text is not JSON.
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$Text)
+
+    $values = [ordered]@{ SessionId = $null; Reason = $null; MessageCount = $null; CompactionId = $null }
+    $data = $null
+    if (-not [string]::IsNullOrWhiteSpace($Text))
+    {
+        try
+        {
+            $data = $Text | ConvertFrom-Json -ErrorAction Stop
+        }
+        catch
+        {
+            $data = $null
+        }
+    }
+
+    if ($data -is [System.Management.Automation.PSCustomObject])
+    {
+        foreach ($pair in @(@('SessionId', 'session_id'), @('Reason', 'reason'), @('MessageCount', 'message_count'), @('CompactionId', 'compaction_id')))
+        {
+            $value = Get-IpeJsonValue -Object $data -Name $pair[1]
+            if ($null -ne $value -and $value -isnot [System.Management.Automation.PSCustomObject] -and $value -isnot [array])
+            {
+                $values[$pair[0]] = [string]$value
+            }
+        }
+    }
+
+    return [pscustomobject]$values
+}
+
+function Find-IpeRegisteredRun
+{
+    # The registered run of a root session id, or $null. Session comes from -Session, else the hook input's session_id,
+    # else KIRO_SESSION_ID. The hook's cwd is never used: an unrelated session in the same folder must get nothing.
+    param([string]$Session, [AllowNull()][object]$HookInput, [string]$RegistryPath)
+
+    $id = $Session
+    if (-not $id -and $null -ne $HookInput)
+    {
+        $id = $HookInput.SessionId
+    }
+
+    if (-not $id)
+    {
+        $id = [System.Environment]::GetEnvironmentVariable('KIRO_SESSION_ID')
+    }
+
+    if (-not $id -or $id -cnotmatch $script:SessionIdPattern)
+    {
+        return $null
+    }
+
+    $registry = Get-IpeRunRegistryPath -RegistryPath $RegistryPath
+    foreach ($run in (Read-IpeRunRegistry -Path $registry))
+    {
+        if ($run.ledger -and $run.sessions -ccontains $id)
+        {
+            return [pscustomobject]@{ Session = $id; Run = $run }
+        }
+    }
+
+    return $null
+}
+
+function Limit-IpeAtSpace
+{
+    # Text cut at the first space at or after After characters, so no word (and no SHA) is split.
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$Text, [Parameter(Mandatory)][int]$After)
+
+    if ($Text.Length -le $After)
+    {
+        return $Text
+    }
+
+    $space = $Text.IndexOf(' ', $After)
+    if ($space -lt 0)
+    {
+        return $Text
+    }
+
+    return $Text.Substring(0, $space) + ' ' + [char]0x2026
+}
+
+function Get-IpeCardLength
+{
+    # Characters the lines take on stdout, counting a CRLF after every line.
+    param([Parameter(Mandatory)][AllowEmptyCollection()][string[]]$Lines)
+
+    $total = 0
+    foreach ($line in $Lines)
+    {
+        $total += $line.Length + 2
+    }
+
+    return $total
+}
+
+function Get-IpeLedgerCell
+{
+    param([Parameter(Mandatory)][AllowEmptyCollection()][AllowEmptyString()][string[]]$Cells, [Parameter(Mandatory)][hashtable]$Columns, [Parameter(Mandatory)][string]$Key)
+
+    if (-not $Columns.ContainsKey($Key) -or $Columns[$Key] -ge $Cells.Count)
+    {
+        return ''
+    }
+
+    return $Cells[$Columns[$Key]]
+}
+
+function Get-IpeStateCardSection
+{
+    # The PROMPTS.md section a root re-reads for a ticket in this state.
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$State)
+
+    if ($State -match '(?i)review')
+    {
+        return 'Ticket review'
+    }
+
+    if ($State -match '(?i)merge')
+    {
+        return 'Merger'
+    }
+
+    if ($State -match '(?i)decision')
+    {
+        return 'Resume after decision'
+    }
+
+    return 'Implementer'
+}
+
+function New-IpeStateCard
+{
+    # The state card lines for a registered run, at most MaxChars (Get-IpeCardLength). Over the limit it drops the
+    # decision summaries, then keeps only the last workflow per ticket, then cuts whole lines and ends with a marker.
+    param([Parameter(Mandatory)][object]$Run, [Parameter(Mandatory)][string]$Session, [Parameter(Mandatory)][int]$MaxChars)
+
+    $info = Read-IpeText -Path $Run.ledger
+    $table = Find-IpeLedgerTable -Text $info.Text -LedgerPath $Run.ledger
+    $contents = [string[]]@($table.Segments | ForEach-Object { $_.Content })
+
+    $bullets = [System.Collections.Generic.List[string]]::new()
+    foreach ($name in $script:StateCardHeaderBullets)
+    {
+        for ($i = 0; $i -lt $table.HeaderIndex; $i++)
+        {
+            if ($contents[$i] -match "^\s*-\s+$([regex]::Escape($name))\b")
+            {
+                $bullets.Add((Limit-IpeAtSpace -Text $contents[$i].Trim() -After 200))
+                break
+            }
+        }
+    }
+
+    $rows = [System.Collections.Generic.List[object]]::new()
+    for ($i = $table.FirstRow; $i -lt $table.End; $i++)
+    {
+        $cells = Split-IpeTableCells -Line $contents[$i]
+        $state = Get-IpeLedgerCell -Cells $cells -Columns $table.Columns -Key 'State'
+        if (-not $cells[0] -or $state.Trim() -in @('resolved', 'not started'))
+        {
+            continue
+        }
+
+        $workflows = @((Get-IpeLedgerCell -Cells $cells -Columns $table.Columns -Key 'Workflow') -split ';' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+        $notes = @((Get-IpeLedgerCell -Cells $cells -Columns $table.Columns -Key 'Note') -split ';\s+' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+        $rows.Add([pscustomobject]@{
+                Ticket = $cells[0]
+                State = $state
+                Worktree = Get-IpeLedgerCell -Cells $cells -Columns $table.Columns -Key 'Worktree'
+                SourceHead = Get-IpeLedgerCell -Cells $cells -Columns $table.Columns -Key 'SourceHead'
+                Workflows = [string[]]$workflows
+                Sessions = Get-IpeLedgerCell -Cells $cells -Columns $table.Columns -Key 'Session'
+                OpenFindings = if ($table.Columns.ContainsKey('OpenFindings')) { Get-IpeLedgerCell -Cells $cells -Columns $table.Columns -Key 'OpenFindings' } else { $null }
+                Notes = [string[]]@($notes | Select-Object -Last 2 | ForEach-Object { Limit-IpeAtSpace -Text $_ -After 160 })
+            })
+    }
+
+    $decisions = [System.Collections.Generic.List[object]]::new()
+    $inDecisions = $false
+    foreach ($line in $contents)
+    {
+        if ($line -match '^##\s')
+        {
+            $inDecisions = $line -match '^##\s+Decisions\s*$'
+            continue
+        }
+
+        if ($inDecisions -and $line -match '^- ([A-Za-z0-9]+-D\d+)\b(.*)$')
+        {
+            $decisions.Add([pscustomobject]@{ Id = $Matches[1]; Text = $Matches[2].Trim(); SupersededBy = $null })
+        }
+    }
+
+    for ($j = 0; $j -lt $decisions.Count; $j++)
+    {
+        foreach ($match in [regex]::Matches($decisions[$j].Text, '(?i)supersedes\s+([A-Za-z0-9]+-D\d+)'))
+        {
+            foreach ($earlier in @($decisions | Select-Object -First $j))
+            {
+                if ($earlier.Id -ceq $match.Groups[1].Value)
+                {
+                    $earlier.SupersededBy = $decisions[$j].Id
+                }
+            }
+        }
+    }
+
+    $rulesLine = "rules: $($Run.rules) (rules file not found)"
+    if ($Run.rules -and (Test-Path -LiteralPath $Run.rules -PathType Leaf))
+    {
+        $rulesText = [System.IO.File]::ReadAllText($Run.rules)
+        $version = [regex]::Match($rulesText, '(?m)^Rules version:[ \t]*(.+?)[ \t]*\r?$')
+        $model = [regex]::Match($rulesText, '(?m)^Model:[ \t]*`?([^`\r\n]+?)`?[ \t]*\r?$')
+        $versionText = if ($version.Success) { $version.Groups[1].Value } else { 'not found' }
+        $modelText = if ($model.Success) { $model.Groups[1].Value } else { 'not set' }
+        $rulesLine = "rules: $($Run.rules) (Rules version: $versionText; Model: $modelText)"
+    }
+
+    $handoffLine = "handoff: $($Run.handoff) (not found)"
+    if ($Run.handoff -and (Test-Path -LiteralPath $Run.handoff -PathType Leaf))
+    {
+        $written = [System.IO.File]::GetLastWriteTimeUtc($Run.handoff).ToString('yyyy-MM-dd HH:mm', [System.Globalization.CultureInfo]::InvariantCulture)
+        $handoffLine = "handoff: $($Run.handoff) (written ${written}Z)"
+    }
+
+    $skillDir = [System.IO.Path]::GetFullPath((Join-Path $script:ModuleRoot '..\..\implement-spec'))
+    if (-not (Test-Path -LiteralPath $skillDir -PathType Container))
+    {
+        $skillDir = '<implement-spec dir>'
+    }
+
+    $sections = [ordered]@{}
+    foreach ($row in $rows)
+    {
+        $section = Get-IpeStateCardSection -State $row.State
+        if (-not $sections.Contains($section))
+        {
+            $sections[$section] = [System.Collections.Generic.List[string]]::new()
+        }
+
+        $sections[$section].Add($row.Ticket)
+    }
+
+    $now = [DateTime]::UtcNow.ToString('yyyy-MM-dd HH:mm', [System.Globalization.CultureInfo]::InvariantCulture)
+    for ($level = 0; $level -le 2; $level++)
+    {
+        $lines = [System.Collections.Generic.List[string]]::new()
+        $lines.Add("implement-spec state card (${now}Z, root session $Session)")
+        $lines.Add($rulesLine)
+        $lines.Add("ledger: $($Run.ledger)")
+        $lines.AddRange([string[]]$bullets.ToArray())
+        $lines.Add($(if ($rows.Count -gt 0) { 'Tickets in flight:' } else { 'Tickets in flight: none' }))
+        foreach ($row in $rows)
+        {
+            $keep = if ($level -ge 2) { 1 } else { 3 }
+            $lines.Add("- $($row.Ticket): $($row.State); worktree $($row.Worktree); Source HEAD $($row.SourceHead)")
+            $lines.Add("  workflows: $(if ($row.Workflows.Count -gt 0) { ($row.Workflows | Select-Object -Last $keep) -join '; ' } else { 'none' })")
+            $lines.Add("  sessions: $(if ($row.Sessions) { $row.Sessions } else { 'none' })")
+            $lines.Add("  open findings: $(if ($null -eq $row.OpenFindings) { 'not tracked' } elseif ($row.OpenFindings) { $row.OpenFindings } else { 'none' })")
+            $lines.Add("  notes: $(if ($row.Notes.Count -gt 0) { $row.Notes -join '; ' } else { 'none' })")
+        }
+
+        if ($decisions.Count -eq 0)
+        {
+            $lines.Add('Decisions: none')
+        }
+        elseif ($level -ge 1)
+        {
+            $lines.Add('Decisions: ' + (@($decisions | ForEach-Object { if ($_.SupersededBy) { "$($_.Id) (superseded by $($_.SupersededBy))" } else { $_.Id } }) -join ', '))
+        }
+        else
+        {
+            $lines.Add('Decisions:')
+            foreach ($decision in $decisions)
+            {
+                $summary = if ($decision.Text.Length -gt 80) { $decision.Text.Substring(0, 80) + [char]0x2026 } else { $decision.Text }
+                $superseded = if ($decision.SupersededBy) { " (superseded by $($decision.SupersededBy))" } else { '' }
+                $lines.Add("- $($decision.Id) $summary$superseded")
+            }
+        }
+
+        $lines.Add($handoffLine)
+        $lines.Add('Re-read in full before acting:')
+        $lines.Add("- $($Run.rules)")
+        $lines.Add("- $($Run.ledger)")
+        $lines.Add("- $($Run.handoff)")
+        $lines.Add("- $(Join-Path $skillDir 'SKILL.md') (""Watching the run"", ""Relaying decisions"")")
+        foreach ($section in $sections.Keys)
+        {
+            $lines.Add("- $(Join-Path $skillDir 'PROMPTS.md') ""$section"" ($($sections[$section] -join ', '))")
+        }
+
+        if ((Get-IpeCardLength -Lines $lines.ToArray()) -le $MaxChars)
+        {
+            return , [string[]]$lines.ToArray()
+        }
+    }
+
+    $kept = [System.Collections.Generic.List[string]]::new()
+    $budget = $MaxChars - ($script:StateCardTruncated.Length + 2)
+    foreach ($line in $lines)
+    {
+        if ((Get-IpeCardLength -Lines ([string[]]@($kept.ToArray()) + $line)) -gt $budget)
+        {
+            break
+        }
+
+        $kept.Add($line)
+    }
+
+    $kept.Add($script:StateCardTruncated)
+    return , [string[]]$kept.ToArray()
+}
+
+function Add-IpeLedgerNote
+{
+    # Appends Line as the last line of the ledger's '## Notes' section (the heading is appended when missing), keeping
+    # the BOM, the newline style and every other byte.
+    param([Parameter(Mandatory)][string]$LedgerPath, [Parameter(Mandatory)][string]$Line)
+
+    $info = Read-IpeText -Path $LedgerPath
+    $segments = Split-IpeLineSegments -Text $info.Text
+    $heading = -1
+    for ($i = 0; $i -lt $segments.Count; $i++)
+    {
+        if ($segments[$i].Content -match '^##\s+Notes\s*$')
+        {
+            $heading = $i
+            break
+        }
+    }
+
+    if ($heading -ge 0)
+    {
+        $last = $heading
+        for ($k = $heading + 1; $k -lt $segments.Count -and $segments[$k].Content -notmatch '^#{1,2}\s'; $k++)
+        {
+            if ($segments[$k].Content.Trim())
+            {
+                $last = $k
+            }
+        }
+
+        $previous = $segments[$last]
+        $terminator = $previous.Terminator
+        if (-not $terminator)
+        {
+            $previous.Terminator = $info.Newline
+        }
+
+        $segments.Insert($last + 1, [pscustomobject]@{ Content = $Line; Terminator = $terminator })
+    }
+    else
+    {
+        if ($segments.Count -gt 0)
+        {
+            if (-not $segments[$segments.Count - 1].Terminator)
+            {
+                $segments[$segments.Count - 1].Terminator = $info.Newline
+            }
+
+            $segments.Add([pscustomobject]@{ Content = ''; Terminator = $info.Newline })
+        }
+
+        $segments.Add([pscustomobject]@{ Content = '## Notes'; Terminator = $info.Newline })
+        $segments.Add([pscustomobject]@{ Content = ''; Terminator = $info.Newline })
+        $segments.Add([pscustomobject]@{ Content = $Line; Terminator = $info.Newline })
+    }
+
+    $builder = [System.Text.StringBuilder]::new($info.Text.Length + $Line.Length + 16)
+    foreach ($segment in $segments)
+    {
+        [void]$builder.Append($segment.Content).Append($segment.Terminator)
+    }
+
+    Write-IpeText -Path $LedgerPath -Text $builder.ToString() -HasBom $info.HasBom
+}
+
+function Register-Run
+{
+    [CmdletBinding(DefaultParameterSetName = 'Register')]
+    param(
+        [Parameter(Mandatory)][string]$LedgerPath,
+        [Parameter(Mandatory, ParameterSetName = 'Register')][string]$Session,
+        [Parameter(ParameterSetName = 'Register')][string]$RulesPath,
+        [Parameter(ParameterSetName = 'Register')][string]$HandoffPath,
+        [Parameter(Mandatory, ParameterSetName = 'Remove')][switch]$Remove,
+        [string]$RegistryPath,
+        [string]$ConfigPath
+    )
+
+    Assert-IpeAbsolutePath -Path $LedgerPath -Name 'LedgerPath'
+    $registry = Get-IpeRunRegistryPath -RegistryPath $RegistryPath
+    if (-not $Remove)
+    {
+        if ($Session -cnotmatch $script:SessionIdPattern)
+        {
+            throw (New-IpeErrorRecord -ErrorId 'Ipe.BadArguments' -Message "-Session '$Session' is not a Kiro session id (sess_ and a lowercase GUID)" -Category InvalidArgument)
+        }
+
+        if (-not (Test-Path -LiteralPath $LedgerPath -PathType Leaf))
+        {
+            throw (New-IpeErrorRecord -ErrorId 'Ipe.BadArguments' -Message "-LedgerPath $LedgerPath does not exist" -Category InvalidArgument)
+        }
+
+        foreach ($name in @('RulesPath', 'HandoffPath'))
+        {
+            if ($PSBoundParameters.ContainsKey($name))
+            {
+                Assert-IpeAbsolutePath -Path ([string]$PSBoundParameters[$name]) -Name $name
+            }
+        }
+    }
+
+    $runs = Read-IpeRunRegistry -Path $registry
+    $index = -1
+    for ($i = 0; $i -lt $runs.Count; $i++)
+    {
+        if (Test-IpeSamePath $runs[$i].ledger $LedgerPath)
+        {
+            $index = $i
+            break
+        }
+    }
+
+    if ($Remove)
+    {
+        if ($index -lt 0)
+        {
+            return [pscustomobject]@{ ExitCode = 0; RegistryPath = $registry; Run = $null; Report = [string[]]@("run registry ${registry}: no run for $LedgerPath; nothing removed") }
+        }
+
+        $removed = $runs[$index]
+        $runs.RemoveAt($index)
+        Write-IpeRunRegistry -Path $registry -Runs $runs
+        return [pscustomobject]@{ ExitCode = 0; RegistryPath = $registry; Run = $removed; Report = [string[]]@("run registry ${registry}: removed the run for $LedgerPath (sessions $($removed.sessions -join ', '))") }
+    }
+
+    if ($index -lt 0)
+    {
+        $runs.Add((ConvertTo-IpeRunEntry -Run ([pscustomobject]@{ ledger = (Get-IpeNormalPath $LedgerPath) })))
+        $index = $runs.Count - 1
+    }
+
+    $entry = $runs[$index]
+    if ($RulesPath)
+    {
+        $entry.rules = $RulesPath
+    }
+
+    if ($HandoffPath)
+    {
+        $entry.handoff = $HandoffPath
+    }
+
+    $added = $entry.sessions -cnotcontains $Session
+    if ($added)
+    {
+        $entry.sessions = [string[]](@($entry.sessions) + $Session)
+    }
+
+    $entry.updated_utc = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ', [System.Globalization.CultureInfo]::InvariantCulture)
+    Write-IpeRunRegistry -Path $registry -Runs $runs
+    $action = if ($added) { 'registered' } else { 'already registered' }
+    return [pscustomobject]@{
+        ExitCode = 0
+        RegistryPath = $registry
+        Run = $entry
+        Report = [string[]]@(
+            "run registry ${registry}: session $Session $action for $($entry.ledger)"
+            "rules $($entry.rules); handoff $($entry.handoff); sessions $($entry.sessions -join ', ')"
+        )
+    }
+}
+
+function Get-StateCard
+{
+    [CmdletBinding()]
+    param(
+        [string]$Session,
+        [switch]$Stdin,
+        [string]$RegistryPath,
+        [int]$MaxChars = 3000,
+        [string]$ConfigPath
+    )
+
+    # Runs as a PostCompact hook: it never throws, and a session that is not a registered root prints nothing.
+    $nothing = [pscustomobject]@{ ExitCode = 0; Session = $null; Card = ''; Report = [string[]]@() }
+    try
+    {
+        $hookInput = if ($Stdin) { ConvertFrom-IpeHookInput -Text ([Console]::In.ReadToEnd()) } else { $null }
+        $found = Find-IpeRegisteredRun -Session $Session -HookInput $hookInput -RegistryPath $RegistryPath
+    }
+    catch
+    {
+        return $nothing
+    }
+
+    if ($null -eq $found)
+    {
+        return $nothing
+    }
+
+    try
+    {
+        $lines = New-IpeStateCard -Run $found.Run -Session $found.Session -MaxChars $MaxChars
+    }
+    catch
+    {
+        $lines = [string[]]@("implement-spec state card: cannot read the run ledger $($found.Run.ledger)")
+    }
+
+    return [pscustomobject]@{ ExitCode = 0; Session = $found.Session; Card = ($lines -join "`n"); Report = $lines }
+}
+
+function Write-CompactionNote
+{
+    [CmdletBinding()]
+    param(
+        [string]$Session,
+        [switch]$Stdin,
+        [string]$RegistryPath,
+        [string]$ConfigPath
+    )
+
+    # Runs as a PreCompact hook: exit code always 0, because exit 2 would cancel the compaction.
+    $nothing = [pscustomobject]@{ ExitCode = 0; Session = $null; Note = $null; Report = [string[]]@() }
+    try
+    {
+        $hookInput = if ($Stdin) { ConvertFrom-IpeHookInput -Text ([Console]::In.ReadToEnd()) } else { $null }
+        $found = Find-IpeRegisteredRun -Session $Session -HookInput $hookInput -RegistryPath $RegistryPath
+    }
+    catch
+    {
+        return $nothing
+    }
+
+    if ($null -eq $found)
+    {
+        return $nothing
+    }
+
+    $field = {
+        param($Name)
+        $value = if ($null -ne $hookInput) { $hookInput.$Name } else { $null }
+        if ($value) { $value } else { 'unknown' }
+    }
+    $stamp = [DateTime]::UtcNow.ToString('yyyy-MM-dd HH:mm', [System.Globalization.CultureInfo]::InvariantCulture)
+    $note = "- ${stamp}Z: root session $($found.Session) compacted (reason $(& $field 'Reason'), $(& $field 'MessageCount') messages, compaction $(& $field 'CompactionId'))."
+    try
+    {
+        Add-IpeLedgerNote -LedgerPath $found.Run.ledger -Line $note
+    }
+    catch
+    {
+        [Console]::Error.WriteLine("warning: compaction note not written to $($found.Run.ledger): $($_.Exception.Message)")
+    }
+
+    return [pscustomobject]@{ ExitCode = 0; Session = $found.Session; Note = $note; Report = [string[]]@($script:CompactionInstruction) }
 }
 
 function Export-ReviewFindings
@@ -8596,6 +9299,9 @@ Export-ModuleMember -Function @(
     'Resolve-Ticket'
     'New-TicketWorktree'
     'Update-Ledger'
+    'Register-Run'
+    'Get-StateCard'
+    'Write-CompactionNote'
     'Export-ReviewFindings'
     'Prepare-Review'
     'ReviewBundle'
