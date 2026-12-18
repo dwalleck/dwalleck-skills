@@ -7,7 +7,8 @@ description: >-
   every one of these through scripts/ipe.ps1 instead of hand-written dotnet,
   git or PowerShell scripts. Also: subst drive mapping for deep paths, SQL
   container start and connection setup for tests, leaked test databases,
-  ledger and ticket updates, review findings export. Most commands need
+  ledger and ticket updates, review findings export, review run preparation.
+  Most commands need
   that config; Test-LineEndings and ReviewBundle also run without it.
   DO NOT USE to decide which tests to write.
 ---
