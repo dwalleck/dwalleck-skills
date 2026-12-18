@@ -76,16 +76,18 @@ Rules: read <rules file> first and follow it (mergers use <merger slot or priori
 
 Integration: <path>, branch <branch>, HEAD <sha>, clean. Source: <worktree>, branch <branch>, HEAD <sha>
 (<contains / lacks> the integration tip). Read: <track handoff, review log, evidence index>, ticket review rounds
-<run dir>\reviews\<NN>\.
+<run dir>\reviews\<NN>\. Follow-up ticket for the test-coverage findings: <tracker ref | none>.
 
 Do:
-1. Check the ticket review against the rules file's "Reviews" section; if it leaves any finding blocking, report each
-   one and stop. Review <base>..<source> read-only for <the ticket's specific risks>, stray files and unapproved
+1. Check the ticket review against the rules file's "Reviews" section. When the rounds have test-coverage findings,
+   confirm in the tracker that the follow-up ticket exists; if it does not, report that and stop. Review
+   <base>..<source> read-only for <the ticket's specific risks>, stray files and unapproved
    bindings; run <test-quality skill> on the diff's tests. Every assertion the diff removes needs a finding or ticket
    behind it (<assertion-diff tool, if the rules file names one> lists them); report each one that has none.
-2. Merge with `Merge-Ticket`, as the rules file's "Merges and waiting" section says. It runs or skips the full check
-   and the affected mutations, and it commits or aborts. On a conflict (exit 3), resolve each file by hand, stage it,
-   and run `Merge-Ticket -Continue`. On a failure, report it.
+2. Merge with `Merge-Ticket ... -ReviewDir <run dir>\reviews\<NN> [-FollowUpTicket <ref>]`, as the rules file's
+   "Merges and waiting" section says. `Ipe.ReviewGateOpen` means the review gate is open: report each ID it names and
+   stop. It runs or skips the full check and the affected mutations, and it commits or aborts. On a conflict (exit 3),
+   resolve each file by hand, stage it, and run `Merge-Ticket -Continue`. On a failure, report it.
 3. <Resolve the ticket with `Resolve-Ticket` | record the merge>, covering the merge, checks, mutations, evidence and
    decisions. Leave the tree clean.
 
@@ -101,6 +103,8 @@ Root's own launch, not a subagent prompt. Prepare it with `Prepare-Review` (`ipe
 - Full review: `-Worktree -Base -Head -Label -Scope -Ticket -Spec -Rules -ImpactNote -Evidence`, all paths absolute.
   `-ImpactNote` is the change-impact note itself, not a whole handoff.
 - Repair review: add `-PriorRunDir -PriorReport -FindingIds`; it prepares the bounded `code-review-repair` run.
+  `-FindingIds` are only the round's blocking and decide IDs, plus promoted IDs and checks still open; pass the
+  implementer's handoff (with its `## Dispositions`) as `-Evidence` (rules file "Implementation and repairs").
 - Escalated repair: add `-Full -Escalation <condition>` (rules file "Implementation and repairs"). It prepares the full
   review and the bounded repair review together; launch both calls it prints and record the ledger note it prints.
 
@@ -114,16 +118,21 @@ Impact note: <path>. Evidence: <focused and full-check paths tied to the pins>.
 Challenge the impact note against affected callers and requirements; it is context, not a review limit.
 ```
 
-Export every finding and send the implementer the report path.
+Export every round with `Export-ReviewFindings -RunDir <code-review run folder> -Ticket <NN> -DeferredFile <run
+dir>\deferred-findings.md -Out <run dir>\reviews\<NN>\<round>.md`, where a round is `<n>.md`, or `<n>-full.md` and
+`<n>-repair.md` for an escalated repair's two runs (rules file "Reviews"). Send the implementer the report path. After
+a round with `Gate: follow-up` findings, file the ticket's one follow-up ticket for all of them in the tracker before the
+merger runs, and record it with `Update-Ledger -AppendNote 'follow-up <ref> for test-coverage <IDs>'`.
 
 ## Review fix
 
 ```
-Ticket <NN> review round <round>: <run dir>\reviews\<NN>\<round>.md lists every finding with its verdict. Ticket
-<NN>'s acceptance criteria (<ticket path>) bound what a fix may add. Fix the findings as the rules file's "Reviews"
-section says. Fix a PLAUSIBLE finding only when the fix stays inside those criteria; otherwise record in your handoff
-why it stays unfixed. A fix that would go beyond the criteria is a user decision needed: report it and leave it
-unmade. Then report ready under the same Done means.
+Ticket <NN> review round <round>: <run dir>\reviews\<NN>\<round>.md lists every finding with its verdict and Gate line.
+Ticket <NN>'s acceptance criteria (<ticket path>) bound what a fix may add. Handle the findings by gate, as the rules
+file's "Reviews" section says: fix every blocking ID<, and these IDs root promoted to blocking: <IDs>>. Fix a decide ID
+only when the fix stays inside those criteria; otherwise write `- <ID>: <why it stays>` under `## Dispositions` in your
+handoff. Never touch a deferred or follow-up finding, even an easy one. A fix that would go beyond the criteria is a
+user decision needed: report it and leave it unmade. Then report ready under the same Done means.
 ```
 
 ## Exploration

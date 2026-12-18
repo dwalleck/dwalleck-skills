@@ -1,6 +1,6 @@
 # Baseline rules
 
-Rules version: 2.2
+Rules version: 2.3
 Model: <model id>
 
 Start every run's rules file from these, then add the run's concrete commands, build slots, hosts and paths. Each
@@ -101,6 +101,11 @@ line came from a retro of an earlier run. The rules file is the single source of
 - Implement one behavior at a time through the existing TDD and public seams. Trace affected callers and existing tests
   before changing behavior. Keep focused evidence tied to the candidate HEAD.
 - A repair batch names the finding IDs, prior report, exact base/head, patch hash, focused checks, and any negative control.
+  The IDs are only the round's blocking and decide IDs (see "Reviews"), plus IDs root promoted and checks still open
+  from the last repair round; deferred and follow-up findings never go to a repair review. For each decide ID it does
+  not fix, the implementer writes `- <ID>: <why it stays>` under `## Dispositions` in its handoff, and root passes the
+  handoff as `-Evidence` to `Prepare-Review`, so the bounded reviewer judges each disposition. New findings of a repair
+  review are gated the same way as a full review's, so a cleanup remark on a fix commit never opens another round.
   Use one independent bounded reviewer (the `code-review-repair` recipe). Escalate to a full review only on one of these
   **escalation conditions**:
   (a) the repair changes files outside the previously reviewed diff's file set;
@@ -112,8 +117,8 @@ line came from a retro of an earlier run. The rules file is the single source of
   it refuses a full review of a repair without `-Full -Escalation <condition>`, and it checks conditions (a) and (c).
   Condition (b) is root's judgment and needs `-EscalationNote`. An escalated preparation writes the full review and the
   bounded review together. A fix that merged the integration tip counts as (c), and its full review starts at that tip.
-- A review is converged only when every blocker has an independent resolution and no new blocker remains. Deferred
-  findings retain their disposition and do not disappear from the ledger.
+- A ticket review is converged when no blocking or unresolved decide ID is open and no new blocking finding appeared.
+  Deferred findings never keep a ticket open; they stay in `<run dir>\deferred-findings.md`.
 
 ## Mutations
 
@@ -141,8 +146,31 @@ line came from a retro of an earlier run. The rules file is the single source of
 - While a reviewer runs, keep working or end your turn, and let its notification wake you. If the notification
   arrives without the report, read the reviewer's output file.
 - A review in the implementer's own context is a self-check, not a review. A ticket's independent review comes from
-  root (`code-review-8`, medium, cap `all`), which can start workflows when its subagents cannot. Every CONFIRMED
-  finding it lists is fixed before merge, or left only by a recorded user decision. Mergers block on any other.
+  root (`code-review-8`, medium, cap `all`), which can start workflows when its subagents cannot.
+- Every finding is still listed (cap `all`); only the gate decides what blocks a merge. Root exports each round with
+  `Export-ReviewFindings -Ticket <NN> -DeferredFile <run dir>\deferred-findings.md -Out <run dir>\reviews\<NN>\<round>.md`,
+  which writes a `Gate:` line on every finding and the round's gate file. A round is `<n>.md`; when one round has a full
+  and a bounded run (an escalated repair), they are `<n>-full.md` and `<n>-repair.md`. The **gate** comes from the
+  finding's category (code-review `references\output.md`) and verdict alone, with no severity judgement:
+  - correctness group (`correctness` and every slug not listed below) and CONFIRMED: **blocking**, fixed before merge;
+  - correctness group and PLAUSIBLE: **decide**, fixed within the ticket's acceptance criteria or kept with a
+    disposition that the bounded repair reviewer checks; an unresolved decide ID blocks the merge;
+  - correctness group and `unverified (sweep)`: **deferred**, recorded, not blocking;
+  - cleanup group (`reuse`, `simplification`, `efficiency`, `altitude`), any verdict: **deferred**, recorded in
+    deferred-findings.md and not fixed in the ticket, even when it is easy; step 7 or 8 of the skill fixes them;
+  - `test-coverage`, any verdict: **follow-up**, not blocking. Before the merge, root files one follow-up ticket in the
+    tracker per source ticket, grouping all its test-coverage findings, and records it with
+    `Update-Ledger -AppendNote 'follow-up <ref> for test-coverage <IDs>'`;
+  - `conventions`, any verdict: **deferred**, never fixed in the run, not even at the final review. They stay in the
+    Conventions section of deferred-findings.md for /retro, which turns repeated ones into analyzer or .editorconfig
+    rules.
+- Root may promote any finding to blocking: it records the reason with `Update-Ledger -AppendNote`, lists the ID as
+  blocking in the "Review fix" prompt and passes it in the next repair round's `-FindingIds`. An implementer never
+  demotes a finding.
+- A blocking or decide ID closes only through the next bounded repair round whose check for it is RESOLVED.
+  `Merge-Ticket -ReviewDir <run dir>\reviews\<NN> [-FollowUpTicket <ref>]` reads the round files and refuses the merge
+  while one is open. Its parameters are in `ipe.ps1 help Merge-Ticket`; the gate table, round files and file formats
+  are in the repo-toolkit scripts README, "Review gate".
 - Root prepares every ticket review with `Prepare-Review` and passes the `run_workflow` call it prints unchanged.
 
 ## Handoff and messages
@@ -175,6 +203,9 @@ line came from a retro of an earlier run. The rules file is the single source of
   that HEAD, record "verified by the implementer at <sha>" and skip the full check. Otherwise run it once.
 - A merger reruns only the checked-in mutations whose files the merge changed relative to the source HEAD; on a
   tree-equal merge that is none. Each must still go red, except a record declared `control`, which must survive.
+- A merger always passes `-ReviewDir <run dir>\reviews\<NN>`, plus `-FollowUpTicket <ref>` when the ticket has
+  test-coverage findings. The review gate is a hard stop: `Ipe.ReviewGateOpen` (exit 1) merges nothing, and the merger
+  reports the open IDs to root instead of fixing them.
 - An implementer brings the integration tip into its branch with `Sync-Integration`, which reruns the seed `Install`
   when the merge changes a `package.json` or `package-lock.json`. A conflict exits 3 with the merge in progress:
   resolve, stage, then run `Sync-Integration -Continue`.

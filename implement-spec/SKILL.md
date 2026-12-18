@@ -28,7 +28,8 @@ repo-toolkit skill ([repo-toolkit scripts/README.md](../repo-toolkit/scripts/REA
 machine values. implement-spec requires the repo-toolkit skill installed beside implement-spec. The root agent creates
 worktrees with `New-TicketWorktree` and edits the ledger only with `Update-Ledger`. It records a workflow id only from
 the `run_workflow` result. It lists every finding of the reviews in steps 5, 7 and 8, with no cap, through
-`Export-ReviewFindings`.
+`Export-ReviewFindings`, which also writes each finding's merge gate and adds deferred findings to the run's
+`deferred-findings.md` (rules file "Reviews").
 
 To pause the run, when the run starts from an earlier session's handoff, or after an unplanned stop with no handoff, read [PAUSE-RESUME.md](PAUSE-RESUME.md).
 
@@ -39,7 +40,8 @@ or moving working tree does not satisfy a gate.
 
 Before an implementer edits, it writes a change-impact note naming affected callers, interfaces, existing tests, and
 compatibility risks. When several findings share a cause, fix that cause once and re-check every affected finding. A
-bounded repair review carries finding IDs, the previous report, exact base/head, patch hash, focused evidence, and a
+bounded repair review carries the round's blocking and decide IDs, the previous report, exact base/head, patch hash,
+focused evidence, and a
 negative control; escalate to a full review only on one of the rules file's escalation conditions ("Implementation and
 repairs"), which `Prepare-Review` checks.
 
@@ -71,13 +73,13 @@ compaction hooks find it ("Compaction (root)").
 
    At dispatch, split a ticket whose acceptance needs native runs on more than one host into **tracks**: a **code track** that owns all code, builds and pins each candidate and runs its own host's natives, and a **host track** per other host that runs natives only on the candidates handed to it; one merger merges the code track once every track reports pass on the same pin.
 
-5. When an implementer reports ready, root launches its **ticket review** (PROMPTS.md "Ticket review"), prepared with `Prepare-Review`: the code-review workflow recipe `code-review-8` at level medium, findings cap `all`, on `<base>...<ticket branch>`, where `<base>` is the integration tip the branch was cut from or last merged (`git merge-base <integration> <branch>`). Root launches it because step sessions cannot launch workflows. Root sends the implementer PROMPTS.md "Review fix", and the implementer fixes the findings as the rules file's "Reviews" section says. A narrow, directly verified edit needs no new round. Any other fix commit (`<pre-fix HEAD>..<fix HEAD>`) gets the bounded repair review (`Prepare-Review -PriorRunDir ...`, recipe `code-review-repair`) before the merger runs; that review is the ticket's next round. A full `code-review-8` review of a fix runs only on an escalation condition. Then a **merger subagent** merges (`Merge-Ticket`, then `Resolve-Ticket`), and blocks on any finding that section leaves open.
+5. When an implementer reports ready, root launches its **ticket review** (PROMPTS.md "Ticket review"), prepared with `Prepare-Review`: the code-review workflow recipe `code-review-8` at level medium, findings cap `all`, on `<base>...<ticket branch>`, where `<base>` is the integration tip the branch was cut from or last merged (`git merge-base <integration> <branch>`). Root launches it because step sessions cannot launch workflows. Root exports each round with `Export-ReviewFindings -Ticket <NN> -DeferredFile <run dir>\deferred-findings.md`, which gates every finding by category and verdict (rules file "Reviews"). A round with no blocking or decide finding needs no fix and no new round, because deferred findings are never fixed in the ticket. Otherwise root sends the implementer PROMPTS.md "Review fix": it fixes the blocking IDs and handles each decide ID per the rules file, by a fix or a disposition in its handoff. Every blocking or decide ID closes only through the next round, the bounded repair review of the fix commit (`<pre-fix HEAD>..<fix HEAD>`, `Prepare-Review -PriorRunDir ... -FindingIds <blocking and decide IDs> -Evidence <handoff>`, recipe `code-review-repair`), because `Merge-Ticket` reads the latest round. New findings of that review are gated the same way, so cleanup remarks never open another round. A full `code-review-8` review of a fix runs only on an escalation condition. Before the merger runs, root files the ticket's one follow-up ticket for its test-coverage findings. Then a **merger subagent** merges (`Merge-Ticket -ReviewDir <run dir>\reviews\<NN> [-FollowUpTicket <ref>]`, then `Resolve-Ticket`); the merge stops while the gate is open.
 
 6. If this changes the **frontier** of available tickets, kick off more **implementer subagents** to work on the new tickets. This allows for maximum concurrency.
 
-7. When the shared-foundation wave is merged, launch one **cross-ticket review**: `code-review-8` at level high, findings cap `all`, on `<integration base>...<integration tip>`, aimed at duplication and seams between tickets; its findings go to one implementer, as in step 8.
+7. When the shared-foundation wave is merged, launch one **cross-ticket review**: `code-review-8` at level high, findings cap `all`, on `<integration base>...<integration tip>`, aimed at duplication and seams between tickets, with `<run dir>\deferred-findings.md` as input. Export it with `Export-ReviewFindings -Ticket cross -DeferredFile <run dir>\deferred-findings.md`. One implementer fixes, in one batch, the review's blocking and decide findings (decide per the rules file) and the Cleanup rows of deferred-findings.md, followed by one bounded repair review. Unverified and Conventions rows are not fixed.
 
-8. Once all tickets are complete, call the Skill tool with `code-review` on the integration branch, findings cap `all`. List every finding with `Export-ReviewFindings`, and fix all of them in a single **implementer subagent**. Pin end-to-end evidence to the source tree it ran on, and check the pin mechanically before step 9: fixes that change product code rerun the evidence they affect.
+8. Once all tickets are complete, call the Skill tool with `code-review` on the integration branch, findings cap `all`, with `<run dir>\deferred-findings.md` as input. List every finding with `Export-ReviewFindings -Ticket final -DeferredFile <run dir>\deferred-findings.md`. A single **implementer subagent** fixes, in one batch, the review's blocking and decide findings and the Cleanup rows that step 7 did not already fix (it confirms and skips those), followed by one bounded repair review. Conventions rows stay for /retro and are never fixed in the run. The test-coverage findings of step 7 and of step 8 each go to one follow-up ticket per review. Pin end-to-end evidence to the source tree it ran on, and check the pin mechanically before step 9: fixes that change product code rerun the evidence they affect.
 
 9. If a draft PR exists, mark it ready for review. Otherwise, resolve each ticket the way the issue tracker closes work, and report the integration branch. Then ask the user whether to merge it into the main branch: trial the merge in a scratch worktree and run the full check there, and report what the merge brings and any working-tree files that block it before touching the main branch.
 
