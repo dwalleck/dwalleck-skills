@@ -5,6 +5,10 @@ run's **rules file** and are never restated. A prompt never adds a rule or overr
 behaviour, change the rules file first and point to the changed section. Every prompt carries exact tracker, scope,
 integration-base, candidate-head and source-tree pointers; never use a moving branch where a gate requires a pin.
 
+Launch each prompt as its own `run_workflow` call with `modelId` set to the rules file's `Model:` value (rules file
+"Model"). A step that needs a user decision reports it as the rules file's "Handoff and messages" section says; the form
+differs between single-step launches and steps inside a multi-step recipe.
+
 Before implementation, point the worker at the rules file's **Pins and impact** section and require a change-impact note
 covering affected callers, interfaces, tests, and compatibility risks. Before merge, point it at **Verification window
 and evidence** and require the full-check record plus immutable evidence for the reviewed revision.
@@ -91,9 +95,16 @@ that cost time, failed unexpectedly or broke a rule, one line each).
 
 ## Ticket review
 
-Root's own launch, not a subagent prompt. Prepare the run folder as code-review `references/workflow-route.md` W1-W2
-say, with the diff from `git -C <worktree> diff <base-sha>...<head-sha>` (a repair review uses the bounded
-[repair-review protocol](../code-review/references/repair-review.md)) and this `instructions.md`:
+Root's own launch, not a subagent prompt. Prepare it with `Prepare-Review` (`ipe.ps1 help Prepare-Review`) and pass the
+`run_workflow` call it prints unchanged (rules file "Reviews"):
+
+- Full review: `-Worktree -Base -Head -Label -Scope -Ticket -Spec -Rules -ImpactNote -Evidence`, all paths absolute.
+  `-ImpactNote` is the change-impact note itself, not a whole handoff.
+- Repair review: add `-PriorRunDir -PriorReport -FindingIds`; it prepares the bounded `code-review-repair` run.
+- Escalated repair: add `-Full -Escalation <condition>` (rules file "Implementation and repairs"), launch the full review
+  it prepares, launch the bounded repair review too, and record the ledger note it prints.
+
+`Prepare-Review` writes this `instructions.md` for a full review:
 
 ```
 Ticket <tracker ID>: <read-only tracker lookup including pinned location and ID>. Spec: <spec path>. Rules: <rules file>.
@@ -103,9 +114,7 @@ Impact note: <path>. Evidence: <focused and full-check paths tied to the pins>.
 Challenge the impact note against affected callers and requirements; it is context, not a review limit.
 ```
 
-Launch the local medium `code-review-8` route with findings cap `all`, preserving the exact base/head pins. For a repair,
-run one independent bounded reviewer with exact finding IDs, patch hash, focused evidence, and escalation to a full review
-when scope, base, architecture, or coverage changes. Export every finding and send the implementer the report path.
+Export every finding and send the implementer the report path.
 
 ## Review fix
 
@@ -123,9 +132,29 @@ unmade. Then report ready under the same Done means.
 One note file per question in <dir>, in the form the rules file's "Research notes" section gives. Questions: <list>.
 ```
 
+## Resume after decision
+
+Launch this as a fresh single-step workflow after a step ended with `DECISION NEEDED` (rules file "Handoff and
+messages").
+
+```
+You resume ticket <NN> ("<title>") in the <spec> implement-spec run after a user decision.
+
+Rules: read <rules file> first and follow it; it is the single source of truth for shared resources, hosts and
+reporting.
+
+Worktree <path>, branch <branch>; confirm HEAD is the full <sha>. Read <predecessor's handoff path> first: it holds the
+question, the facts the previous step verified and its next step.
+<Decision line in the "Decision" form>
+
+Resume at the handoff's next step under the same Done means as <the prompt the previous step ran: Implementer | Review
+fix>.
+```
+
 ## Decision
 
-State only code facts that root verified or the agent reported.
+State only code facts that root verified or the agent reported. For a step that ended with `DECISION NEEDED`, put this
+line into the fresh step's prompt ("Resume after decision"); never send it to the completed step's session.
 
 ```
 Decision <run>-D<n> (supersedes <id> | new): <the settled answer>. Recorded at <path>.

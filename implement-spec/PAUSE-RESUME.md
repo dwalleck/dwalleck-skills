@@ -17,7 +17,7 @@ For a sign-in pause (SKILL.md "Sign-in expiry"), the user runs `Invoke-KiroSignI
 
 ## Resume
 
-1. Read the top-level handoff, the run ledger, and each active track's handoff.
+1. Read the top-level handoff, the run ledger, and each active track's handoff. Run `Register-Run -LedgerPath <ledger> -Session <your new session id>`, so the compaction hooks find the run (SKILL.md "Compaction (root)").
 2. Verify every recorded fact against the environment before acting: branch tips, worktree HEADs, uncommitted path counts, ticket statuses, free resources. On any mismatch, stop and report both values to the user; the user decides which is true. `inspect_workflow` every workflow id in the ledger; handle a failed or paused run (relaunch or resume) before any new launch.
 3. Recompute the frontier from the ticket files on the integration branch.
 4. Start fresh subagents, each pointed at its track's handoff and resuming at its recorded next step. Completed gates, qualified runs and recorded verdicts, failures included, stand as recorded. Paths and commit hashes carry the run across sessions; agent IDs from the earlier session do not.
@@ -25,6 +25,12 @@ For a sign-in pause (SKILL.md "Sign-in expiry"), the user runs `Invoke-KiroSignI
 review report, repair ID, evidence path, and joint-acceptance item with the ledger. Resume an existing claim instead of
 claiming it twice. Confirm or reopen the verification window before final checks or merge; a stale reservation is not a
 reservation. Completed gates and failures remain valid only for their exact recorded revisions.
+
+## Root session length
+
+With the compaction hooks installed and the run registered (SKILL.md "Compaction (root)"), root keeps working through
+automatic compaction and re-reads the files the state card lists. A manual root rotation (Pause, then Resume in a fresh
+session) is needed only at planned pauses, such as the sign-in expiry.
 
 ## Resume after an unplanned stop
 

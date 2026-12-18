@@ -16,7 +16,7 @@ Communication to and from subagents should be sparse. Communicate primarily thro
 
 **Implementer subagents** should be run in the background where possible for maximum concurrency.
 
-Keep a **run ledger**: one file, in an out-of-repo directory every subagent can read, from which a fresh session can resume the run. Update it after every merge, every subagent start or stop, and every user decision. It records the integration branch tip; each ticket as resolved, active (worktree, branch, HEAD), blocked (by what) or not started; the frontier; decisions the user made during the run and where each is recorded; and shared resources with their holders. Point to tickets, commits and evidence rather than copying them.
+Keep a **run ledger**: one file, in an out-of-repo directory every subagent can read, from which a fresh session can resume the run. Update it after every merge, every subagent start or stop, and every user decision. It records the integration branch tip; each ticket as resolved, active (worktree, branch, HEAD), blocked (by what), decision needed, or not started; the frontier; decisions the user made during the run and where each is recorded; and shared resources with their holders. Point to tickets, commits and evidence rather than copying them. An optional `Open findings` column lists each active ticket's open finding IDs; keep it current with `Update-Ledger -OpenFindings`, because the compaction state card reads it.
 
 Keep a **rules file** beside the ledger: the current rules every subagent follows for shared resources (build locks, hosts, leases), reporting and binding user decisions; start it from [RULES-BASE.md](RULES-BASE.md). It is the single source of truth: prompts point to it rather than restating it, and a rule that changes is edited there, with a dated note of why in a separate log. Turn any rule broken twice into a script that enforces it.
 
@@ -40,7 +40,8 @@ or moving working tree does not satisfy a gate.
 Before an implementer edits, it writes a change-impact note naming affected callers, interfaces, existing tests, and
 compatibility risks. When several findings share a cause, fix that cause once and re-check every affected finding. A
 bounded repair review carries finding IDs, the previous report, exact base/head, patch hash, focused evidence, and a
-negative control; escalate to a full review when scope, architecture, base, or coverage changes.
+negative control; escalate to a full review only on one of the rules file's escalation conditions ("Implementation and
+repairs"), which `Prepare-Review` checks.
 
 Root reserves one verification window for the reviewed candidate. Required evidence proves acceptance on that pinned tree;
 investigative evidence records uncertainty but does not replace a verdict. Archive snapshots with
@@ -52,7 +53,9 @@ After two unsuccessful repair rounds, pause for reassessment rather than guessin
 
 1. Read the spec and tickets to understand the task graph. Confirm the tracker identity and authorized scope, pin the
 integration base, and name the **shared-foundation wave**: the earliest tickets that block the most scoped work. Compute
-the initial frontier from the tracker; a ticket outside scope or with an unresolved blocker is not eligible.
+the initial frontier from the tracker; a ticket outside scope or with an unresolved blocker is not eligible. Once the
+ledger exists, register the run with `Register-Run -LedgerPath <ledger> -Session <root's session id>`, so the
+compaction hooks find it ("Compaction (root)").
 
 2. (optional) Use an **exploration subagent** to conduct any exploration required by the tickets - relevant codebase files or external documentation. Ensure the exploration subagent can save files - it should save its markdown notes in a directory outside the repo, accessible by all future subagents, in the form the rules file's "Research notes" section gives. This lets **implementer subagents** focus on implementation rather than exploration. Before ticket 01, run a short **spike** (a throwaway test in a scratch folder) for every `unverified` framework behaviour the plan relies on and for every seam a ticket says to test, and update the note. The spike shows the seam can be exercised as the ticket asks; when it cannot, root puts the ticket to the user as a decision before dispatching it.
 
@@ -63,12 +66,12 @@ the initial frontier from the tracker; a ticket outside scope or with an unresol
    - calls the Skill tool with `tdd` to build the ticket;
    - keeps a dated **handoff** in its worktree current at every checkpoint (commit, test gate, review verdict, report): branch, HEAD, uncommitted paths, attempts with verdicts, resources held, next step, and a **Friction** list (anything that cost time, failed unexpectedly or broke a rule, one line each; retros read it);
    - commits on its ticket branch with `Commit-Change` after every green step (the step's tests pass), not once per ticket, and updates its handoff at every commit, so a stopped session loses at most one step;
-   - stops only to report: ready to merge, a user decision needed, or a real blocker. A reading of a ticket or of a user decision that differs from its words (narrower, broader, or resting on a premise the code disproves) is a user decision needed: root puts it to the user and never settles it;
+   - stops only to report: ready to merge, a user decision needed, or a real blocker. A reading of a ticket or of a user decision that differs from its words (narrower, broader, or resting on a premise the code disproves) is a user decision needed: root puts it to the user and never settles it. A decision needed ends a single-step launch with a `DECISION NEEDED` report, while a step inside a multi-step recipe keeps the `warning` form (rules file "Handoff and messages");
    - brings the integration branch tip into its own branch with `Sync-Integration` and passes `Invoke-FullCheck` on it before reporting done.
 
    At dispatch, split a ticket whose acceptance needs native runs on more than one host into **tracks**: a **code track** that owns all code, builds and pins each candidate and runs its own host's natives, and a **host track** per other host that runs natives only on the candidates handed to it; one merger merges the code track once every track reports pass on the same pin.
 
-5. When an implementer reports ready, root launches its **ticket review** (PROMPTS.md "Ticket review"): the code-review workflow recipe `code-review-8` at level medium, findings cap `all`, on `<base>...<ticket branch>`, where `<base>` is the integration tip the branch was cut from or last merged (`git merge-base <integration> <branch>`). Root launches it because step sessions cannot launch workflows. Root sends the implementer PROMPTS.md "Review fix", and the implementer fixes the findings as the rules file's "Reviews" section says. When a fix pass changes product code beyond a narrow, directly verified edit, root reviews the fix commit (`<pre-fix HEAD>..<fix HEAD>`) with the same recipe before the merger runs; that review is the ticket's next round. Then a **merger subagent** merges (`Merge-Ticket`, then `Resolve-Ticket`), and blocks on any finding that section leaves open.
+5. When an implementer reports ready, root launches its **ticket review** (PROMPTS.md "Ticket review"), prepared with `Prepare-Review`: the code-review workflow recipe `code-review-8` at level medium, findings cap `all`, on `<base>...<ticket branch>`, where `<base>` is the integration tip the branch was cut from or last merged (`git merge-base <integration> <branch>`). Root launches it because step sessions cannot launch workflows. Root sends the implementer PROMPTS.md "Review fix", and the implementer fixes the findings as the rules file's "Reviews" section says. A narrow, directly verified edit needs no new round. Any other fix commit (`<pre-fix HEAD>..<fix HEAD>`) gets the bounded repair review (`Prepare-Review -PriorRunDir ...`, recipe `code-review-repair`) before the merger runs; that review is the ticket's next round. A full `code-review-8` review of a fix runs only on an escalation condition. Then a **merger subagent** merges (`Merge-Ticket`, then `Resolve-Ticket`), and blocks on any finding that section leaves open.
 
 6. If this changes the **frontier** of available tickets, kick off more **implementer subagents** to work on the new tickets. This allows for maximum concurrency.
 
@@ -78,7 +81,17 @@ the initial frontier from the tracker; a ticket outside scope or with an unresol
 
 9. If a draft PR exists, mark it ready for review. Otherwise, resolve each ticket the way the issue tracker closes work, and report the integration branch. Then ask the user whether to merge it into the main branch: trial the merge in a scratch worktree and run the full check there, and report what the merge brings and any working-tree files that block it before touching the main branch.
 
-10. Clean up all **implementer subagent** worktrees.
+10. Clean up all **implementer subagent** worktrees, and unregister the run with `Register-Run -LedgerPath <ledger> -Remove`.
+
+## Compaction (root)
+
+Root only.
+
+- Install the hooks once per machine: copy `implement-spec\hooks\implement-spec-postcompact.json` and `implement-spec-precompact.json` into `~\.kiro\hooks`, replacing `<repo-toolkit scripts dir>` in each command with the absolute `scripts` folder of an installed repo-toolkit copy.
+- Before compaction (`PreCompact`, automatic only), `Write-CompactionNote` appends a line to the ledger's `## Notes` and tells the summarizer to keep commit, decision, finding and workflow IDs verbatim. After compaction (`PostCompact`), `Get-StateCard` prints a short card: rules version and model, integration pins, active rows, decision IDs, and the files to re-read in full before acting. Re-read them.
+- The hooks print nothing in a session `Register-Run` has not registered, so other sessions in the same workspace are unaffected. Register again after every resume, because a resumed root has a new session id.
+- Raise `compaction.excludeMessages` to about 4, so the latest messages survive compaction verbatim.
+- Workflow step sessions do not auto-compact (kiro-cli 3.11.1). That is why a decision ends a single-step launch instead of keeping its session waiting.
 
 ## Watching the run
 
@@ -101,6 +114,7 @@ Root only.
 ## Relaying decisions
 
 - Send a paused agent only the message that unblocks it; hold FYIs for its next report.
-- Send each message to the agent's current session. Answer a notification at the sessionId that notification carries; otherwise look up the step's current session with `inspect_workflow` before sending, because a ticket gets a new session on every pass. Record it in the ledger with `Update-Ledger -Session`.
+- A decision for a step that ended with `DECISION NEEDED` goes into a fresh step's prompt (PROMPTS.md "Resume after decision"), never into the completed session. Set the ledger state `decision needed` until that step launches.
+- Send every other message to the agent's current session. Answer a notification at the sessionId that notification carries; otherwise look up the step's current session with `inspect_workflow` before sending, because a ticket gets a new session on every pass. Record it in the ledger with `Update-Ledger -Session`.
 - Send one settled message per decision, in PROMPTS.md's "Decision" form. Before sending, re-read your previous message to that agent and resolve any contradiction first.
 - Number each decision (`<run>-D<n>`), so the agent can recognise a repeated message (rules file "Handoff and messages").

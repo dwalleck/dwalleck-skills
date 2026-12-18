@@ -11,7 +11,7 @@
 5. Reserve a verification window for the reviewed candidate. Run the full check once, archive immutable evidence with `Save-VerificationEvidence`, validate checked-in mutation records when the run requires them, and merge only the pinned tree.
 6. Reconcile joint acceptance, tracker state, the frontier, verification windows, and ownership after a pause or resume.
 
-The local workflow uses `.kiro\skills\repo-toolkit\scripts\ipe.ps1`, `.kiro\repo-toolkit.psd1` (with the `.local.psd1` overlay), classic VSTest support, WorktreeSeed/install triggers, Checkpoint, Sync-Integration, and `Invoke-KiroSignIn.ps1`. See [SKILL.md](SKILL.md), [RULES-BASE.md](RULES-BASE.md), [PROMPTS.md](PROMPTS.md), [PAUSE-RESUME.md](PAUSE-RESUME.md), and the [glossary](GLOSSARY.md).
+The local workflow uses `.kiro\skills\repo-toolkit\scripts\ipe.ps1`, `.kiro\repo-toolkit.psd1` (with the `.local.psd1` overlay), classic VSTest support, WorktreeSeed/install triggers, Checkpoint, Sync-Integration, and `Invoke-KiroSignIn.ps1`. See [SKILL.md](SKILL.md), [RULES-BASE.md](RULES-BASE.md), [PROMPTS.md](PROMPTS.md), [PAUSE-RESUME.md](PAUSE-RESUME.md), and the [glossary](GLOSSARY.md). Root prepares every review with the toolkit's `Prepare-Review`, and the compaction hooks in [hooks](hooks) print a state card (`Get-StateCard`) into root's session after compaction.
 
 ```mermaid
 flowchart TD

@@ -28,6 +28,8 @@ These terms describe an implementation run, not the product being built. The [sk
 
 **Handoff**: A dated worker account of its worktree, checks, outstanding changes, and next action.
 
+**State card**: A short summary of the run's state that `Get-StateCard` prints into root's session after compaction: rules version and model, integration pins, active ledger rows, decision IDs, and the files to re-read before acting.
+
 **Pin**: An exact commit or tree identifier tying a review, build, or test result to the checked source. A moving branch name is not a pin.
 
 ## Review and acceptance
@@ -39,6 +41,8 @@ These terms describe an implementation run, not the product being built. The [sk
 **Disposition**: The orchestrator's policy decision about what a finding requires, such as a repair, follow-up, or user decision.
 
 **Repair batch**: A set of fixes reviewed against the last reviewed revision and the original finding IDs.
+
+**Escalation condition**: One of the three reasons a repair gets a full review instead of only the bounded repair review: files outside the previously reviewed diff's file set, a new public seam, or a base or integration change beneath the review. Root records which one applied.
 
 **Convergence**: The point at which every blocker has an independently verified resolution and no new blocker remains. Required follow-ups and verification still apply.
 

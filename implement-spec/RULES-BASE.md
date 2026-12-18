@@ -1,9 +1,17 @@
 # Baseline rules
 
-Rules version: 2.1
+Rules version: 2.2
+Model: <model id>
 
 Start every run's rules file from these, then add the run's concrete commands, build slots, hosts and paths. Each
 line came from a retro of an earlier run. The rules file is the single source of truth for the run.
+
+## Model
+
+- Root passes the `Model:` value above as `modelId` on every `run_workflow` launch: implementers, mergers, ticket,
+  cross-ticket and final reviews, and investigations. A recipe without per-step models uses the launch `modelId` for
+  every step.
+- A resumed root whose default model differs keeps launching with the `Model:` value. Only a rules-file edit changes it.
 
 ## Tracker and scope
 
@@ -93,9 +101,19 @@ line came from a retro of an earlier run. The rules file is the single source of
 - Implement one behavior at a time through the existing TDD and public seams. Trace affected callers and existing tests
   before changing behavior. Keep focused evidence tied to the candidate HEAD.
 - A repair batch names the finding IDs, prior report, exact base/head, patch hash, focused checks, and any negative control.
-  Use one independent bounded reviewer. Escalate to a full review when the base, scope, architecture, or coverage changes.
+  Use one independent bounded reviewer (the `code-review-repair` recipe). Escalate to a full review only on one of these
+  **escalation conditions**:
+  (a) the repair changes files outside the previously reviewed diff's file set;
+  (b) the repair adds a new public seam (a new exported function, command or public API);
+  (c) the base was rewritten or the integration branch changed beneath the review.
+- Root records which condition applied with `Update-Ledger -AppendNote`, using the note `Prepare-Review` prints.
+- A repair review's scope is the bounded reviewer's job. Never tell angle finders of a full review to re-verify repairs.
+- `Prepare-Review` (`ipe.ps1 help Prepare-Review`) carries this out: with `-PriorRunDir` it prepares the bounded review,
+  it refuses a full review of a repair without `-Full -Escalation <condition>`, and it checks conditions (a) and (c).
+  Condition (b) is root's judgment and needs `-EscalationNote`.
 - A review is converged only when every blocker has an independent resolution and no new blocker remains. Deferred
   findings retain their disposition and do not disappear from the ledger.
+
 ## Mutations
 
 - Affected mutation selection is evidence-based: `Invoke-Mutations -AffectedSince <ref>` considers changed hunks, removed
@@ -124,11 +142,21 @@ line came from a retro of an earlier run. The rules file is the single source of
 - A review in the implementer's own context is a self-check, not a review. A ticket's independent review comes from
   root (`code-review-8`, medium, cap `all`), which can start workflows when its subagents cannot. Every CONFIRMED
   finding it lists is fixed before merge, or left only by a recorded user decision. Mergers block on any other.
+- Root prepares every ticket review with `Prepare-Review` and passes the `run_workflow` call it prints unchanged.
 
 ## Handoff and messages
 
 - Keep your handoff as the implement-spec skill's SKILL.md step 4 says; root checks it at each gate.
 - A message can arrive twice: act on a numbered decision once.
+- A step launched as a single-step workflow (for example an `agent://wf-coder` implementer or review-fix pass) that
+  needs a user decision does not wait for it. It writes the question in its handoff (the options, its recommendation,
+  the facts it verified, its next step), commits only gated work, reaches a safe point (PAUSE-RESUME.md "Pause"), and
+  ends with `send_message` severity `success` and a report that starts `DECISION NEEDED` and names the handoff path.
+- Root then sets the ticket's ledger state to `decision needed`, asks the user, and starts a fresh step with PROMPTS.md
+  "Resume after decision". Root never sends a decision into a completed step's session.
+- This form applies only to single-step workflow launches. A step inside a multi-step recipe keeps the `warning`
+  behaviour for a decision needed, because a `success` there would advance the next step as if the work were done.
+- Blockers and failures are reported as before.
 
 ## Research notes
 
