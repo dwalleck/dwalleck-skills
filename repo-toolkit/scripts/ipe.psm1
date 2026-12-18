@@ -5488,6 +5488,22 @@ function Get-IpeLineEndingDigest
     param([Parameter(Mandatory)][AllowEmptyCollection()][string[]]$Report)
     return , [string[]]@($Report | Where-Object { -not ($_.StartsWith('ok  ') -or $_.StartsWith('new ')) })
 }
+function Get-IpeReusableDirtyPaths
+{
+    # Full-check records may include intentionally untracked files whose names are excluded from commits.
+    # Only configured Commit.DenyNames are ignored for reuse; denied segments and ordinary untracked files remain dirty.
+    param([Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Paths, [Parameter(Mandatory)][hashtable]$Config)
+
+    $patterns = @($Config.Commit.DenyNames)
+    return [string[]]@($Paths | Where-Object {
+        $path = [string]$_
+        $name = ($path -replace '\\', '/').Split('/')[-1]
+        -not (@($patterns | Where-Object {
+            [System.Management.Automation.WildcardPattern]::new([string]$_, [System.Management.Automation.WildcardOptions]::IgnoreCase).IsMatch($name)
+        }).Count -gt 0)
+    })
+}
+
 function Get-IpeDeniedPathReasons
 {
     # Why a repo-relative '/' path is never committed: a denied path segment, a denied file name, or the log directory.
@@ -5943,7 +5959,7 @@ function Invoke-IpeFastForwardVerification
         {
             $result = [string](Get-IpeJsonValue $record 'result')
             $head = [string](Get-IpeJsonValue $record 'head')
-            $dirtyCount = @(@(Get-IpeJsonValue $record 'dirtyPaths') | Where-Object { $_ }).Count
+            $dirtyCount = @(Get-IpeReusableDirtyPaths -Paths @(@(Get-IpeJsonValue $record 'dirtyPaths') | Where-Object { $_ }) -Config $Config).Count
             $covered = $result -eq 'pass' -and $head -eq $NewHead -and $dirtyCount -eq 0
             if (-not $covered)
             {
@@ -9814,6 +9830,7 @@ Export-ModuleMember -Function @(
     'Repeat-Tests'
     'Invoke-FullCheck'
     'Invoke-Mutations'
+    'Get-IpeReusableDirtyPaths'
     'Commit-Change'
     'Merge-Ticket'
     'Sync-Integration'

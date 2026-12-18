@@ -471,3 +471,7 @@ often gitignore `*.log`.
 
 Run one self-test run at a time. Two copies of the toolkit (for example the skills repo's and a repo's `.kiro\skills`
 copy) share the test drive letter `Z:` and the `dotnet run` file cache, so concurrent runs collide.
+
+### Full-check record reuse and handoffs
+
+Full-check record reuse ignores dirty paths whose final file name matches a configured `Commit.DenyNames` wildcard (case-insensitively), such as `HANDOFF*.md`. These files are intentionally excluded from commits and do not change the committed source tree. Ordinary untracked files, and denied segments or names that are not configured, remain dirty and prevent reuse.

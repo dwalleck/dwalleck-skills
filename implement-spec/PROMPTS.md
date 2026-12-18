@@ -35,12 +35,7 @@ worth reading>. You are the sole writer in this worktree. Before editing, write 
 User decisions that bind this ticket: <pointers>. If the ticket or a decision reads differently from what the code
 shows you, stop and report it as a user decision needed.
 
-Done means: the ticket's checkboxes are met with evidence tied to the candidate HEAD, the integration tip is in your
-branch (`Sync-Integration`), `Invoke-FullCheck` passes on it, and your handoff is current with the change-impact note,
-verification paths, and Friction list. Report READY FOR REVIEW with the full base/head pins. Repairs name finding IDs,
-use the bounded [repair-review protocol](../code-review/references/repair-review.md), and include focused evidence for the
-new HEAD. Report READY TO MERGE only inside root's reserved verification window, with the passing full-check record and
-immutable evidence for that exact revision.
+Done means: the ticket's checkboxes are met with evidence tied to the candidate HEAD, focused tests/checks pass, and your handoff is current with the change-impact note, verification paths, and Friction list. Report READY FOR REVIEW with the exact base/head/tree pins. Do not run `Sync-Integration` or `Invoke-FullCheck` before independent review. After the final review/repair round, inside root's reserved verification window, synchronize the integration tip into your branch and run `Invoke-FullCheck` exactly once on that final candidate. Report READY TO MERGE only then, with the passing full-check record and immutable evidence for that exact revision. Repairs name finding IDs, use the bounded [repair-review protocol](../code-review/references/repair-review.md), and include focused evidence for the new HEAD.
 ```
 
 For a split ticket's code track, add: "You are the code track; the host tracks are <agent names and hosts>. Send each

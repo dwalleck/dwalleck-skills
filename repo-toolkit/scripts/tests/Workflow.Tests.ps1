@@ -2,6 +2,25 @@
 # Every git-mutating command runs only against throwaway repos under TEMP. Merge-Ticket's full check and mutation
 # runner are replaced in module scope; their outcome comes from $global:IpeMergeTest.
 
+function Test-ReusableDirtyPathsIgnoresConfiguredDeniedNamesOnly
+{
+    Import-IpeForTest
+    $config = @{ Commit = @{ DenyNames = @('HANDOFF*.md') } }
+    $remaining = @(Get-IpeReusableDirtyPaths -Paths @('HANDOFF-01.md', 'src/ordinary.txt', 'notes/other.md') -Config $config)
+    Assert-Equal 2 $remaining.Count
+    Assert-Contains $remaining 'src/ordinary.txt'
+    Assert-Contains $remaining 'notes/other.md'
+}
+
+function Test-ReusableDirtyPathsKeepsOrdinaryUntrackedFiles
+{
+    Import-IpeForTest
+    $config = @{ Commit = @{ DenyNames = @('HANDOFF*.md') } }
+    $remaining = @(Get-IpeReusableDirtyPaths -Paths @('tmp/untracked.txt') -Config $config)
+    Assert-Equal 1 $remaining.Count
+    Assert-Equal 'tmp/untracked.txt' $remaining[0]
+}
+
 function New-WorkflowConfig
 {
     param([Parameter(Mandatory)][string]$Directory, [string]$Letter = 'Z', [hashtable]$ConfigOverrides = @{})
