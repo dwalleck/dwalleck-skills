@@ -40,7 +40,7 @@ Create it with `mkdir -p "<run_dir>/candidates"`. The folder holds:
 | `pr.json` | main agent, PR targets: the `gh pr view` JSON |
 | `instructions.md` | main agent: the user's extra free text verbatim, or `None.` |
 | `params.json` | main agent: the run parameters (below) |
-| `candidates/<angle-key>.json` | one finder each (`a-line-scan`, `b-removed-behavior`, …, `conventions`) |
+| `candidates/<angle-key>.json` | one finder each (`a-line-scan`, `b-removed-behavior`, …, `conventions`); a valid file from an earlier launch on the same folder is kept, and that finder does not run again |
 | `verified.json` | verify step: pooled, deduplicated, judged candidates, plus the verify `mode` |
 | `sweep.json` | sweep step (max only) |
 | `findings.md`, `findings.json` | report step: the review in the Output format, and the same findings as JSON |
@@ -138,13 +138,14 @@ compare and copy (works in bash and fish):
 mkdir -p "$kiro_home/workflows" "$kiro_home/agents"
 cmp -s "<skill_dir>/assets/workflows/code-review-8.workflow.json" "$kiro_home/workflows/code-review-8.workflow.json" || cp -v "<skill_dir>/assets/workflows/code-review-8.workflow.json" "$kiro_home/workflows/code-review-8.workflow.json"
 cmp -s "<skill_dir>/assets/workflows/code-review-10.workflow.json" "$kiro_home/workflows/code-review-10.workflow.json" || cp -v "<skill_dir>/assets/workflows/code-review-10.workflow.json" "$kiro_home/workflows/code-review-10.workflow.json"
+cmp -s "<skill_dir>/assets/workflows/code-review-repair.workflow.json" "$kiro_home/workflows/code-review-repair.workflow.json" || cp -v "<skill_dir>/assets/workflows/code-review-repair.workflow.json" "$kiro_home/workflows/code-review-repair.workflow.json"
 cmp -s "<skill_dir>/assets/agents/code-review-worker.json" "$kiro_home/agents/code-review-worker.json" || cp -v "<skill_dir>/assets/agents/code-review-worker.json" "$kiro_home/agents/code-review-worker.json"
 cmp -s "<skill_dir>/assets/agents/code-review-verifier.json" "$kiro_home/agents/code-review-verifier.json" || cp -v "<skill_dir>/assets/agents/code-review-verifier.json" "$kiro_home/agents/code-review-verifier.json"
 ```
 
 - `cmp -s` fails when the target is missing or differs, so `cp -v` runs and
-  prints what it copied. Install all four even though one recipe runs, so the
-  pair stays in sync. Kiro always asks before writes under `<kiro_home>/agents/`
+  prints what it copied. Install all five even though one recipe runs, so the
+  set stays in sync. Kiro always asks before writes under `<kiro_home>/agents/`
   and `<kiro_home>/workflows/`; that approval is expected.
 - If anything was copied, tell the user once, before the handoff: "Installed
   or updated Kiro config managed by this skill: <files>. Edit the copies under
@@ -224,7 +225,7 @@ completed without a usable `findings.md` (W5):
 2. List what exists in the run folder: which `candidates/*.json`, and whether
    `verified.json`, `sweep.json`, and `findings.md` exist. If `findings.md`
    exists, print it.
-3. Offer two options and wait for the user's choice:
+3. Offer three options and wait for the user's choice:
    1. Fix it in the workflow: retry the failed step from the `/workflow`
       monitor, or answer the paused step there (a paused step usually waits on
       a permission prompt).
@@ -234,3 +235,8 @@ completed without a usable `findings.md` (W5):
       self-check the pooled candidates; max with no `sweep.json` → sweep in
       context. The run line then says `route: workflow (<recipe>), then
       in-context for <phases>` (see `references/output.md`).
+   3. Rerun only the missing finders: a failed run cannot be resumed, so
+      relaunch the same recipe with the same ten inputs and the same
+      `run_dir`. Finders with a valid `candidates/<angle-key>.json` finish at
+      once; the rest run, then verify and report run as usual. repo-toolkit's
+      `Prepare-Review -ResumeRunDir <run_dir>` prints that call.

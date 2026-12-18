@@ -14,8 +14,18 @@ is unavailable, stop and report that the repair gate is unproven.
 2. Verify the report identifies its reviewed head, original findings, requested repairs, and focused evidence. Confirm
    `git merge-base --is-ancestor <base> <head>` and that a clean checkout matches the repaired head. Record both SHAs and
    the repair patch hash. A missing report, missing IDs, empty patch, or mismatched checkout cannot prove a fix.
-3. Escalate to a full review when the base was rewritten, integration changed beneath the review, the repair changes
-   scope or architecture, or the earlier coverage no longer applies. Reconstruct missing coverage first.
+3. Escalate to a full review only when (a) the repair touches files outside the file set of the previously reviewed
+   diff, (b) it adds a new public seam (a new exported function, command or public API), or (c) the base was rewritten
+   or integration changed beneath the review. Root records which condition applied. An escalated full review reviews the
+   diff as a whole; the bounded reviewer still checks the repair IDs, and angle finders are not told to re-verify
+   repairs.
+
+## Launch
+
+On the workflow route, launch the `code-review-repair` recipe with the inputs `skill_dir`, `run_dir`, `repo_dir` and
+`assignment_path`. `assignment.md` lists the prior report, the pinned repair diff, rules, requirements, evidence, the
+exact IDs, base and head, and the patch hash. repo-toolkit's `Prepare-Review` writes the run folder and prints the
+call.
 
 ## Reviewer assignment and result
 

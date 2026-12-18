@@ -147,8 +147,10 @@ before W1.
 
 For `repair`, read [references/repair-review.md](references/repair-review.md) instead of the level matrix and normal run
 order. Require the prior report, explicit finding IDs, exact base and repaired head commits, a clean checkout at the
-head, the patch hash, and focused evidence. Use one independent bounded reviewer. Escalate to a full review when the
-base, scope, architecture, or coverage changes. A complete response must give one evidenced verdict per assigned ID and
+head, the patch hash, and focused evidence. Use one independent bounded reviewer: on the workflow route, the
+`code-review-repair` recipe (`references/workflow-route.md` W2 installs it). Escalate to a full review only when the
+repair touches files outside the previously reviewed diff's file set, adds a new public seam, or the base was rewritten
+or integration changed beneath the review. A complete response must give one evidenced verdict per assigned ID and
 explicit regression evidence; it is not approval by itself.
 
 
