@@ -286,6 +286,8 @@ The staged paths remain staged when `Commit-Change` refuses for line endings. Ru
 `pwsh -NoProfile -File ipe.ps1 Test-LineEndings -Worktree '<tree>' -Base '<base>' -Path <path[,path]> -Fix`, then rerun
 `Commit-Change` with the same paths.
 
+## Mutation records
+
 Each record is a Markdown file in `MutationSpecDir`. It opens with YAML front matter, and the prose stays below it.
 The parser reads a small subset of YAML: scalars (plain, single- or double-quoted), integers, `|` and `|-` blocks, and
 one `edits:` list of mappings. Write `find` and `replace` as `|-` blocks, so backslashes and quotes need no escaping.
