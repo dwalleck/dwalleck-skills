@@ -1224,6 +1224,92 @@ function Test-SyncIntegrationPreservesMixedStagedDeniedHandoffState
     }
 }
 
+function Test-SyncIntegrationLeavesAnUnmergedDeniedHandoffUnresolved
+{
+    Import-IpeForTest
+    $fixture = $null
+    try
+    {
+        $fixture = New-SyncFixture
+        $handoff = Join-Path $fixture.Ticket 'HANDOFF.md'
+        Write-TestBytes -Path $handoff -Text "ticket handoff`n"
+        New-TempCommit -Repo $fixture.Ticket -Message 'chore(01): add handoff'
+        Write-TestBytes -Path (Join-Path $fixture.Repo 'HANDOFF.md') -Text "integration handoff`n"
+        New-TempCommit -Repo $fixture.Repo -Message 'chore(00): add handoff'
+
+        $output = & $script:PwshPath -NoProfile -File $script:IpeEntryPath Sync-Integration -Worktree $fixture.Ticket -Integration $fixture.Repo -ConfigPath $fixture.Config 2>&1
+        Assert-Equal 3 $LASTEXITCODE
+        Assert-Contains (($output | ForEach-Object { "$_" }) -join "`n") 'conflicts in: HANDOFF.md'
+        Assert-Contains (Get-TestStatus $fixture.Ticket) 'AA HANDOFF.md'
+
+        Assert-Throws { Invoke-TestSync -Fixture $fixture -Continue } -ErrorId 'Ipe.MergeConflict' -MessageLike '*still conflicted: HANDOFF.md*' | Out-Null
+        Assert-Contains (Get-TestStatus $fixture.Ticket) 'AA HANDOFF.md'
+        Assert-Equal 2 @((Invoke-Git -Worktree $fixture.Ticket -Arguments @('ls-files', '-u', '--', 'HANDOFF.md')).Lines).Count 'the denied path lost an index stage'
+
+        Write-TestBytes -Path $handoff -Text "resolved handoff`n"
+        Invoke-TestGit -Repo $fixture.Ticket -Arguments @('add', 'HANDOFF.md') | Out-Null
+        $continued = Invoke-TestSync -Fixture $fixture -Continue
+        Assert-Equal 0 $continued.ExitCode
+        Assert-Contains (Get-TestStatus $fixture.Ticket) 'M  HANDOFF.md'
+        Assert-Equal "resolved handoff`n" ([System.IO.File]::ReadAllText($handoff))
+    }
+    finally
+    {
+        Remove-SyncFixture $fixture
+    }
+}
+
+function Test-SyncIntegrationRetainsDeniedBackupsAfterPartialRestoreFailure
+{
+    Import-IpeForTest
+    $repo = New-TempRepo
+    $holding = New-TempDir
+    $originalGit = $null
+    try
+    {
+        $one = Join-Path $repo 'one.md'
+        $two = Join-Path $repo 'two.md'
+        $bytesOne = [System.Text.Encoding]::UTF8.GetBytes('one`n')
+        $bytesTwo = [System.Text.Encoding]::UTF8.GetBytes('two`n')
+        $files = [System.Collections.Generic.List[object]]::new()
+        $files.Add([pscustomobject]@{ RelativePath = 'one.md'; FullPath = $one; Exists = $true; Bytes = $bytesOne; IndexExists = $false; IndexState = ' '; HeadExists = $false })
+        $files.Add([pscustomobject]@{ RelativePath = 'two.md'; FullPath = $two; Exists = $true; Bytes = $bytesTwo; IndexExists = $false; IndexState = ' '; HeadExists = $false })
+        Write-TestBytes -Path (Join-Path $holding 'one.backup') -Text 'one backup'
+        Write-TestBytes -Path (Join-Path $holding 'two.backup') -Text 'two backup'
+        $held = [pscustomobject]@{ Root = $holding; Files = $files }
+        $originalGit = & (Get-Module ipe) { (Get-Command Invoke-Git -CommandType Function).ScriptBlock }
+        & (Get-Module ipe) {
+            param($original)
+            $script:RestoreOriginalGit = $original
+            function script:Invoke-Git
+            {
+                param([string]$Worktree, [string[]]$Arguments, [int]$TimeoutSeconds, [int[]]$AllowExitCodes = @(0), [switch]$Bytes, [hashtable]$Environment, [string]$ConfigPath)
+                if ($Arguments -contains 'two.md')
+                {
+                    throw 'simulated restore failure for two.md'
+                }
+
+                return & $script:RestoreOriginalGit @PSBoundParameters
+            }
+        } $originalGit
+
+        Assert-Throws -ErrorId 'Ipe.SyncRestoreFailed' -MessageLike '*holding area retained*two.md*' -ScriptBlock {
+            Invoke-IpePrivate -ScriptBlock { param($state, $tree) Restore-IpeDeniedSyncFiles -Held $state -Tree $tree } -ArgumentList @($held, $repo)
+        } | Out-Null
+        Assert-True (Test-Path -LiteralPath $holding -PathType Container) 'the holding area was deleted after a partial restore'
+        Assert-True (Test-Path -LiteralPath $one -PathType Leaf) 'the first denied file was not restored'
+        Assert-True (-not (Test-Path -LiteralPath $two -PathType Leaf)) 'the failed denied file was reported restored'
+    }
+    finally
+    {
+        if ($originalGit)
+        {
+            & (Get-Module ipe) { param($original) Set-Item -Path Function:\Invoke-Git -Value $original -Force } $originalGit
+        }
+        Remove-TempDir $repo
+        Remove-TempDir $holding
+    }
+}
 function Test-SyncIntegrationSkipsInstallWithoutPackageChange
 {
     Import-IpeForTest

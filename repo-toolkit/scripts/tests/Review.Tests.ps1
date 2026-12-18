@@ -90,6 +90,10 @@ function New-TestPriorReview
     param([Parameter(Mandatory)][hashtable]$Fixture)
 
     $prior = Invoke-TestPrepareReview -Fixture $Fixture -Arguments @{ Base = $Fixture.Base; Head = $Fixture.Head; Label = 'prior'; Scope = 'ticket criteria' }
+    Write-TestBytes -Path $Fixture.Report -Text "# Review
+
+- Run: $($prior.RunDir)
+"
     return $prior.RunDir
 }
 
@@ -233,6 +237,7 @@ function Test-PrepareReviewUsesConfiguredFilterTimeout
                 if ($FilePath -eq 'uv')
                 {
                     $global:ReviewFilterTimeoutCalls.Add($TimeoutSeconds)
+                    [System.IO.File]::WriteAllText($ArgumentList[5], "diff --git a/src/a.txt b/src/a.txt`n")
                     return [pscustomobject]@{ ExitCode = 0; TimedOut = $false; ElapsedSeconds = 0.1; StdOut = 'kept 1 of 2 files'; StdErr = ''; LogPath = $LogPath }
                 }
 
@@ -561,6 +566,9 @@ function Test-PrepareReviewResumeRebuildsContextForAnOlderLaunch
         $resumed = Prepare-Review -ResumeRunDir $prepared.RunDir -SkillDir $script:ReviewSkillDir -KiroHome $fixture.KiroHome
         Assert-Equal 0 $resumed.ExitCode
         Assert-Equal (Join-Path $prepared.RunDir 'context.md') (Read-TestJson $prepared.LaunchPath).inputs.context_path
+        $resumedParams = Read-TestJson (Join-Path $prepared.RunDir 'params.json')
+        Assert-Equal (Join-Path $prepared.RunDir 'context.md') $resumedParams.context_path
+        Assert-Equal ((Get-FileHash -LiteralPath (Join-Path $prepared.RunDir 'diff.patch') -Algorithm SHA256).Hash) $resumedParams.patch_sha256
         Assert-True (Test-Path -LiteralPath (Join-Path $prepared.RunDir 'context.md') -PathType Leaf) 'resume did not rebuild context.md'
         Assert-NotContains ($resumed.Report -join "`n") 'older run has no bounded context'
         Assert-Contains ($resumed.Report -join "`n") (Join-Path $prepared.RunDir 'context.md')
@@ -571,6 +579,67 @@ function Test-PrepareReviewResumeRebuildsContextForAnOlderLaunch
     }
 }
 
+function Test-PrepareReviewResumePersistsContextForAnOlderRepairLaunch
+{
+    Import-IpeForTest
+    $fixture = New-ReviewFixture
+    try
+    {
+        $priorDir = New-TestPriorReview -Fixture $fixture
+        $repairHead = New-TestRepairCommit -Fixture $fixture -Path 'src\a.txt' -Text "one fixed`n"
+        $prepared = Invoke-TestPrepareReview -Fixture $fixture -Arguments @{
+            Base = $fixture.Head; Head = $repairHead; Label = 'old-repair'; Scope = 'repair IDs'; Rules = $fixture.Rules
+            PriorRunDir = $priorDir; PriorReport = $fixture.Report; FindingIds = @('medium-1:C1')
+        }
+        $launch = Read-TestJson $prepared.RepairLaunchPath
+        [void]$launch.inputs.PSObject.Properties.Remove('context_path')
+        $paramsPath = Join-Path $prepared.RepairRunDir 'params.json'
+        $params = Read-TestJson $paramsPath
+        [void]$params.PSObject.Properties.Remove('context_path')
+        Remove-Item -LiteralPath (Join-Path $prepared.RepairRunDir 'context.md') -Force
+        $assignmentPath = Join-Path $prepared.RepairRunDir 'assignment.md'
+        [System.IO.File]::WriteAllText($assignmentPath, ([System.IO.File]::ReadAllText($assignmentPath) -replace '(?m)^- Review context:.*\r?\n', ''))
+        [System.IO.File]::WriteAllText($prepared.RepairLaunchPath, ($launch | ConvertTo-Json -Depth 8))
+        [System.IO.File]::WriteAllText($paramsPath, ($params | ConvertTo-Json -Depth 8))
+
+        $resumed = Prepare-Review -ResumeRunDir $prepared.RepairRunDir -SkillDir $script:ReviewSkillDir -KiroHome $fixture.KiroHome
+        Assert-Equal 0 $resumed.ExitCode
+        $resumedParams = Read-TestJson $paramsPath
+        Assert-Equal (Join-Path $prepared.RepairRunDir 'context.md') $resumedParams.context_path
+        Assert-Contains ([System.IO.File]::ReadAllText($assignmentPath)) "- Review context: $(Join-Path $prepared.RepairRunDir 'context.md')"
+        Assert-Contains ($resumed.Report -join "`n") (Join-Path $prepared.RepairRunDir 'context.md')
+    }
+    finally
+    {
+        Remove-ReviewFixture $fixture
+    }
+}
+
+function Test-PrepareReviewRefusesAPriorReviewWithoutReceiptPins
+{
+    Import-IpeForTest
+    $fixture = New-ReviewFixture
+    try
+    {
+        $priorDir = New-TestPriorReview -Fixture $fixture
+        $paramsPath = Join-Path $priorDir 'params.json'
+        $params = Read-TestJson $paramsPath
+        [void]$params.PSObject.Properties.Remove('context_path')
+        [System.IO.File]::WriteAllText($paramsPath, ($params | ConvertTo-Json -Depth 8))
+        $repairHead = New-TestRepairCommit -Fixture $fixture -Path 'src\a.txt' -Text "one fixed`n"
+        Assert-Throws -ErrorId 'Ipe.ReviewRunInvalid' -MessageLike '*complete prior review receipt*context_path*' -ScriptBlock {
+            Invoke-TestPrepareReview -Fixture $fixture -Arguments @{
+                Base = $fixture.Head; Head = $repairHead; Label = 'missing-pin'; Scope = 'repair IDs';
+                PriorRunDir = $priorDir; PriorReport = $fixture.Report; FindingIds = @('medium-1:C1')
+            }
+        } | Out-Null
+        Assert-Equal 1 @((Get-ChildItem -LiteralPath $fixture.StateRoot -Directory -ErrorAction SilentlyContinue)).Count 'a second run folder was written'
+    }
+    finally
+    {
+        Remove-ReviewFixture $fixture
+    }
+}
 function Test-HelpListsPrepareReview
 {
     Import-IpeForTest
