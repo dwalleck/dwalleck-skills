@@ -39,11 +39,19 @@ Create it with `mkdir -p "<run_dir>/candidates"`. The folder holds:
 | `diff.full.patch` | main agent, only when a scope filter ran: the unfiltered diff |
 | `pr.json` | main agent, PR targets: the `gh pr view` JSON |
 | `instructions.md` | main agent: the user's extra free text verbatim, or `None.` |
+| `context.md` | main agent: the short bounded impact/reviewer context with absolute pins and evidence pointers |
 | `params.json` | main agent: the run parameters (below) |
-| `candidates/<angle-key>.json` | one finder each (`a-line-scan`, `b-removed-behavior`, …, `conventions`); a valid file from an earlier launch on the same folder is kept, and that finder does not run again |
+| `candidates/<angle-key>.json` | one finder each (`a-line-scan`, `b-removed-behavior`, …, `conventions`); a valid file from an earlier launch on the same folder is kept, and only missing or invalid finders run again |
 | `verified.json` | verify step: pooled, deduplicated, judged candidates, plus the verify `mode` |
 | `sweep.json` | sweep step (max only) |
 | `findings.md`, `findings.json` | report step: the review in the Output format, and the same findings as JSON |
+
+A relaunch keeps every valid candidate file, reruns only missing or unparsable finder angles, and always continues to
+verify/report with the missing-angle list rather than treating a failed finder as a reason to discard finished work.
+
+**Context.** `context.md` is a short bounded receipt. It contains only the absolute repository/source-tree and
+base/head pins, the diff or repair-patch path and hash, finding IDs, ticket/spec/rules/impact/evidence paths, scope and
+one recorded escalation condition. It does not copy the implement-spec rules, run ledger or transient handoff.
 
 **Diff.** Phase 0 already wrote the diff. Save it as `<run_dir>/diff.patch`
 (for a PR: `gh pr diff <pr> [--repo <owner>/<repo>] --color never --allow-escape-sequences > <run_dir>/diff.patch`;
@@ -94,6 +102,7 @@ anything to make it match.
   "target_label": "PR #193 (fix/cyril-tqr8 @ 2d1c9384)",
   "pr": {"number": 193, "repo": "owner/repo", "url": "https://github.com/owner/repo/pull/193", "base": "main", "head": "fix/cyril-tqr8", "head_sha": "<full sha>"},
   "repo_dir": "/abs/path/to/checkout",
+  "context_path": "<run_dir>/context.md",
   "repo_matches_head": true,
   "diff": {"path": "<run_dir>/diff.patch", "full_path": "<run_dir>/diff.full.patch", "files_total": 215, "files_kept": 18, "include": ["*.rs"], "exclude": []},
   "notes": ["As you asked, only the Rust files were reviewed: 18 of 215 changed files."],
@@ -177,6 +186,7 @@ run_workflow(
 | `repo_dir` | absolute checkout from W1 |
 | `diff_path` | `<run_dir>/diff.patch` |
 | `instructions_path` | `<run_dir>/instructions.md` |
+| `context_path` | `<run_dir>/context.md` |
 | `level` | `medium`, `high`, or `max` |
 | `level_intro` | the level's intro line from the SKILL.md matrix section, verbatim, joined into one line with single spaces (keep the `**` markup) |
 | `verify_policy` | `precision`, `recall`, or `max`, after any `--verify` override |

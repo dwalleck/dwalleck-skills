@@ -11,9 +11,10 @@ differs between single-step launches and steps inside a multi-step recipe.
 
 Before implementation, point the worker at the rules file's **Pins and impact** section and require a change-impact note
 covering affected callers, interfaces, tests, and compatibility risks. Before independent review, require focused evidence tied
-to the committed candidate pins. After the final review or repair round, point the worker at **Verification window and
-evidence** and require the post-review `Sync-Integration`, one `Invoke-FullCheck`, its passing record and immutable
-evidence for the final candidate.
+to the committed candidate pins. Reusable discoveries belong in committed, one-question research notes with exact source/command
+and revision pointers; transient spikes, logs and handoffs stay outside the product commit. After the final review or repair
+round, point the worker at **Verification window and evidence** and require the post-review `Sync-Integration`, one
+`Invoke-FullCheck`, its passing record and immutable evidence for the final candidate.
 
 Fill `<stack skills>` from the installed skills for the project's language and test framework: the test-quality
 skill (anti-patterns, smells), the test-running skill, and the diagnostics and performance skills. Agents load only
@@ -147,7 +148,7 @@ user decision needed: report it and leave it unmade. Then report ready under the
 ## Exploration
 
 ```
-One note file per question in <dir>, in the form the rules file's "Research notes" section gives. Questions: <list>.
+One committed research note per reusable question in <repo path>; transient spike output stays outside the commit. The note uses the form the rules file's "Research notes" section gives. Questions: <list>.
 ```
 
 ## Resume after decision

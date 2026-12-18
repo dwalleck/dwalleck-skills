@@ -13,7 +13,10 @@ is unavailable, stop and report that the repair gate is unproven.
    deferred items.
 2. Verify the report identifies its reviewed head, original findings, requested repairs, and focused evidence. Confirm
    `git merge-base --is-ancestor <base> <head>` and that a clean checkout matches the repaired head. Record both SHAs and
-   the repair patch hash. A missing report, missing IDs, empty patch, or mismatched checkout cannot prove a fix.
+   the repair patch hash in a short bounded context artifact. That artifact contains only the absolute repository/source
+   tree, base/head, diff or repair-patch path, patch hash, finding IDs, ticket/spec/rules/impact/evidence paths, scope and
+   the one escalation condition. Keep the full rules file, run ledger and transient handoff out of finder prompts. A
+   missing report, missing IDs, empty patch, or mismatched checkout cannot prove a fix.
 3. Escalate to a full review only when (a) the repair touches files outside the file set of the previously reviewed
    diff, (b) it adds a new public seam (a new exported function, command or public API), or (c) the base was rewritten
    or integration changed beneath the review. Root records which condition applied. An escalated full review reviews the
@@ -23,9 +26,10 @@ is unavailable, stop and report that the repair gate is unproven.
 ## Launch
 
 On the workflow route, launch the `code-review-repair` recipe with the inputs `skill_dir`, `run_dir`, `repo_dir` and
-`assignment_path`. `assignment.md` lists the prior report, the pinned repair diff, rules, requirements, evidence, the
-exact IDs, base and head, and the patch hash. repo-toolkit's `Prepare-Review` writes the run folder and prints the
-call; for an escalated repair it prepares the full review and this run together and prints both calls.
+`assignment_path`, plus the absolute `context_path` receipt. `assignment.md` lists the prior report, the pinned repair diff,
+rules, requirements, evidence, the exact IDs, base and head, and the patch hash. The context is deliberately short and does
+not copy the orchestration rules, run ledger or transient handoff. repo-toolkit's `Prepare-Review` writes the run folder
+and prints the call; for an escalated repair it prepares the full review and this run together and prints both calls.
 
 ## Reviewer assignment and result
 

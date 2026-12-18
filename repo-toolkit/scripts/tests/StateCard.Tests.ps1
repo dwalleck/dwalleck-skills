@@ -390,6 +390,61 @@ function Test-UpdateLedgerWritesOpenFindingsAndSkipsALedgerWithoutTheColumn
     }
 }
 
+function Test-RunActivityIsReadOnlyAndReportsPinsErrorsAndVerifierStatus
+{
+    Import-IpeForTest
+    $dir = New-TempDir
+    try
+    {
+        $ledger = Join-Path $dir 'ledger.md'
+        $transcript = Join-Path $dir 'transcript.log'
+        $registry = Join-Path $dir 'registry.json'
+        Write-TestBytes -Path $ledger -Text "# Ledger`n`n- workflow wf_1111111111111111 started`n"
+        Write-TestBytes -Path $transcript -Text "2026-12-17T10:00:00Z open verifier sub-agent wf_2222222222222222 status running`n2026-12-17T10:01:00Z throttle retry`n2026-12-17T10:02:00Z error: worker failed`n"
+        [void](Register-Run -LedgerPath $ledger -Session $script:CardSessionA -RegistryPath $registry -RulesPath (Join-Path $dir 'rules.md') -HandoffPath (Join-Path $dir 'handoff.md'))
+        $beforeLedger = [System.IO.File]::ReadAllBytes($ledger)
+        $beforeTranscript = [System.IO.File]::ReadAllBytes($transcript)
+        $result = Get-RunActivity -LedgerPath $ledger -TranscriptPath $transcript -RegistryPath $registry
+        Assert-Equal 0 $result.ExitCode
+        Assert-Equal 1 $result.ThrottleCount
+        Assert-Equal 1 $result.ErrorCount
+        Assert-Contains $result.Report (('rules=' + (Join-Path $dir 'rules.md')))
+        Assert-Contains $result.Report (('handoff=' + (Join-Path $dir 'handoff.md')))
+        Assert-Contains ($result.Report -join "`n") 'wf_2222222222222222 status=running'
+        Assert-Contains ($result.Report -join "`n") 'throttle_evidence:'
+        Assert-Contains ($result.Report -join "`n") 'error_evidence:'
+        Assert-Equal $beforeLedger ([System.IO.File]::ReadAllBytes($ledger))
+        Assert-Equal $beforeTranscript ([System.IO.File]::ReadAllBytes($transcript))
+    }
+    finally
+    {
+        Remove-TempDir $dir
+    }
+}
+
+function Test-RunActivityLabelsMissingOptionalDataUnknown
+{
+    Import-IpeForTest
+    $dir = New-TempDir
+    try
+    {
+        $ledger = Join-Path $dir 'ledger.md'
+        Write-TestBytes -Path $ledger -Text '# Ledger`n'
+        $missingTranscript = Join-Path $dir 'missing-transcript.log'
+        $result = Get-RunActivity -LedgerPath $ledger -TranscriptPath $missingTranscript -RegistryPath (Join-Path $dir 'missing-registry.json')
+        $text = $result.Report -join "`n"
+        Assert-Contains $text 'activity_sources='
+        Assert-Contains $text 'missing_activity_sources=transcript:'
+        Assert-Contains $text 'run_registry=unknown'
+        Assert-Contains $text 'open_verifier_subagents=unknown'
+        Assert-Contains $text 'recent_activity=unknown'
+    }
+    finally
+    {
+        Remove-TempDir $dir
+    }
+}
+
 function Test-StateCardHookFilesParseAndRunQuietlyForAnUnregisteredSession
 {
     Import-IpeForTest

@@ -62,7 +62,7 @@ $script:DefaultInstallSeconds = 1800
 $script:TimeoutsSchema = [ordered]@{
     BuildSeconds = 'int'; XunitSeconds = 'int'; TunitSeconds = 'int'; TunitInner = 'string'; FormatSeconds = 'int'
     GitSeconds = 'int'; SubstSeconds = 'int'; SqlStartSeconds = 'int'; SqlProbeSeconds = 'int'; CleanupSeconds = 'int'
-    FocusedSeconds = 'int'; MutationHangSeconds = 'int'; InstallSeconds = 'int?'
+    FocusedSeconds = 'int'; MutationHangSeconds = 'int'; InstallSeconds = 'int?'; ReviewFilterSeconds = 'int?'
 }
 # Default config file names under <main repo root>\.kiro, newest first; the second is the pre-repo-toolkit name.
 $script:ConfigFileNames = @('repo-toolkit.psd1', 'implement-spec.psd1')
@@ -1512,6 +1512,16 @@ function ConvertTo-IpeSplat
     return $splat
 }
 
+$script:IpeHelpMetadata = [ordered]@{
+    'Get-RunActivity' = @{ Synopsis = 'Read workflow ledger and transcript activity without writing files.'; Parameters = 'LedgerPath is required; ActivityPath or TranscriptPath is optional; missing data is reported as unknown.'; Example = 'Get-RunActivity -LedgerPath C:\run\ledger.md -TranscriptPath C:\run\transcript.log' }
+    'Prepare-Review' = @{ Synopsis = 'Prepare a pinned full, bounded repair, escalated, or resumable code review.'; Parameters = 'Review paths and pins are absolute; use -ReviewFilterSeconds to own the diff-filter timeout.'; Example = 'Prepare-Review -Worktree C:\repo -Base <sha> -Head <sha> -Label ticket -Scope criteria' }
+    'Sync-Integration' = @{ Synopsis = 'Merge an integration tip and restore denied handoff files automatically.'; Parameters = 'Only the configured Commit.DenyNames files are held aside; ordinary dirty source files still refuse the merge.'; Example = 'Sync-Integration -Worktree C:\ticket -Integration C:\integration' }
+    'Invoke-Playwright' = @{ Synopsis = 'Run a focused PowerShell Playwright script through the configured process timeout.'; Parameters = 'Script, Worktree, WorkingDirectory and Filter identify the run; TimeoutSeconds overrides FocusedSeconds.'; Example = 'Invoke-Playwright -Worktree C:\repo -Script C:\repo\eng\Run-WebE2E.ps1 -Filter smoke' }
+    'Claim-Ticket' = @{ Synopsis = 'Run a configured ticket-claim command without product-specific assumptions.'; Parameters = 'Command accepts only the {ticket} and {worktree} placeholders; timeout and working directory are caller-owned.'; Example = 'Claim-Ticket -Ticket PAY-123 -Worktree C:\ticket -WorkingDirectory C:\ticket -Command pwsh,-File,C:\claim.ps1,-Ticket,{ticket}' }
+    'Commit-Change' = @{ Synopsis = 'Validate, stage and commit exactly the requested paths.'; Parameters = 'On a line-ending refusal, the requested paths remain staged for Test-LineEndings -Fix.'; Example = 'Commit-Change -Worktree C:\repo -Id PAY-123 -Paths C:\repo\src\File.cs -Message "fix(PAY-123): summary"' }
+    'Test-LineEndings' = @{ Synopsis = 'Check changed text files for BOM and line-ending drift.'; Parameters = 'Use -Fix to normalize mixed endings while preserving each file BOM.'; Example = 'Test-LineEndings -Worktree C:\repo -Base HEAD -Path src\File.cs -Fix' }
+}
+
 # With -Name, returns only that command's syntax lines, so a caller can check one command's parameters.
 function Get-IpeHelp
 {
@@ -1537,13 +1547,30 @@ function Get-IpeHelp
 
     foreach ($command in $commands)
     {
+        $syntaxLines = [System.Collections.Generic.List[string]]::new()
+        $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
         foreach ($syntax in (Split-IpeLines (Get-Command $command.Name -Syntax | Out-String)))
         {
-            if ($syntax.Trim())
+            $clean = $syntax.Trim().Replace(' [<CommonParameters>]', '')
+            if ($clean -and $seen.Add($clean))
             {
-                $lines.Add($syntax.Trim().Replace(' [<CommonParameters>]', ''))
+                $syntaxLines.Add($clean)
             }
         }
+
+        $metadata = if ($script:IpeHelpMetadata.Contains($command.Name)) { $script:IpeHelpMetadata[$command.Name] } else { $null }
+        for ($index = 0; $index -lt $syntaxLines.Count; $index++)
+        {
+            $line = $syntaxLines[$index]
+            if ($metadata -and $index -eq 0)
+            {
+                $line += "  # synopsis: $($metadata.Synopsis) parameters: $($metadata.Parameters) example: $($metadata.Example)"
+            }
+
+            $lines.Add($line)
+        }
+
+        $lines.Add('')
     }
 
     return , $lines.ToArray()
@@ -4511,6 +4538,127 @@ function Invoke-Focused
     return [pscustomobject]@{ ExitCode = if ($verdict.Passed) { 0 } else { 1 }; Run = $focusedRun; Filter = $testFilter; Report = $report.ToArray() }
 }
 
+function Invoke-Playwright
+{
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$Worktree,
+        [Parameter(Mandatory)][string]$Script,
+        [string]$Filter = '*',
+        [string]$WorkingDirectory,
+        [int]$TimeoutSeconds,
+        [string]$Tag = 'playwright',
+        [string]$ConfigPath
+    )
+
+    Assert-IpeAbsolutePath -Path $Worktree -Name 'Worktree'
+    Assert-IpeAbsolutePath -Path $Script -Name 'Script'
+    $tree = Get-IpeNormalPath $Worktree
+    $scriptPath = Get-IpeNormalPath $Script
+    if (-not (Test-Path -LiteralPath $scriptPath -PathType Leaf))
+    {
+        throw (New-IpeErrorRecord -ErrorId 'Ipe.BadArguments' -Message "-Script $scriptPath does not exist" -Category ObjectNotFound)
+    }
+
+    $config = Resolve-IpeConfig -Worktree $tree -ConfigPath $ConfigPath
+    if (-not $WorkingDirectory)
+    {
+        $WorkingDirectory = $tree
+    }
+    Assert-IpeAbsolutePath -Path $WorkingDirectory -Name 'WorkingDirectory'
+    $working = Get-IpeNormalPath $WorkingDirectory
+    if (-not (Test-Path -LiteralPath $working -PathType Container))
+    {
+        throw (New-IpeErrorRecord -ErrorId 'Ipe.BadArguments' -Message "-WorkingDirectory $working does not exist" -Category ObjectNotFound)
+    }
+
+    Assert-IpeName -Value $Tag -Name 'Tag'
+    if (-not $PSBoundParameters.ContainsKey('TimeoutSeconds'))
+    {
+        $TimeoutSeconds = $config.Timeouts.FocusedSeconds
+    }
+
+    $logDirectory = Get-IpeLogDirectory -Tree $tree -Config $config
+    $logPath = Join-Path $logDirectory "$Tag-playwright.log"
+    $pwsh = (Get-Process -Id $PID).Path
+    $arguments = [string[]]@('-NoProfile', '-File', $scriptPath, '-Filter', $Filter)
+    $process = Invoke-IpeProcess -FilePath $pwsh -ArgumentList $arguments -WorkingDirectory $working -TimeoutSeconds $TimeoutSeconds -LogPath $logPath
+    $report = [System.Collections.Generic.List[string]]::new()
+    $status = if ($process.TimedOut) { "FAIL (timed out after $TimeoutSeconds s)" } elseif ($process.ExitCode -ne 0) { "FAIL (exit $($process.ExitCode))" } else { 'pass' }
+    $report.Add("playwright $scriptPath filter '$Filter' in ${working}: $status, $($process.ElapsedSeconds) s")
+    $report.Add("log: $logPath")
+    $report.Add("playwright: $status")
+    return [pscustomobject]@{ ExitCode = if ($process.TimedOut -or $process.ExitCode -ne 0) { 1 } else { 0 }; Script = $scriptPath; Filter = $Filter; WorkingDirectory = $working; TimeoutSeconds = $TimeoutSeconds; LogPath = $logPath; Process = $process; Report = $report.ToArray() }
+}
+
+function Claim-Ticket
+{
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$Ticket,
+        [Parameter(Mandatory)][string]$Worktree,
+        [string]$WorkingDirectory,
+        [Parameter(Mandatory)][string[]]$Command,
+        [int]$TimeoutSeconds,
+        [string]$Tag,
+        [string]$ConfigPath
+    )
+
+    Assert-IpeAbsolutePath -Path $Worktree -Name 'Worktree'
+    $tree = Get-IpeNormalPath $Worktree
+    if (-not $WorkingDirectory)
+    {
+        $WorkingDirectory = $tree
+    }
+    Assert-IpeAbsolutePath -Path $WorkingDirectory -Name 'WorkingDirectory'
+    $working = Get-IpeNormalPath $WorkingDirectory
+    if (-not (Test-Path -LiteralPath $working -PathType Container))
+    {
+        throw (New-IpeErrorRecord -ErrorId 'Ipe.BadArguments' -Message "-WorkingDirectory $working does not exist" -Category ObjectNotFound)
+    }
+
+    if ($Command.Count -eq 0 -or [string]::IsNullOrWhiteSpace($Command[0]))
+    {
+        throw (New-IpeErrorRecord -ErrorId 'Ipe.BadArguments' -Message '-Command must contain an executable' -Category InvalidArgument)
+    }
+
+    $config = Resolve-IpeConfig -Worktree $tree -ConfigPath $ConfigPath
+    if (-not $PSBoundParameters.ContainsKey('TimeoutSeconds'))
+    {
+        $TimeoutSeconds = $config.Timeouts.FocusedSeconds
+    }
+
+    $expanded = [System.Collections.Generic.List[string]]::new()
+    foreach ($part in $Command)
+    {
+        $value = ([string]$part).Replace('{ticket}', $Ticket, [System.StringComparison]::Ordinal)
+        $value = $value.Replace('{worktree}', $tree, [System.StringComparison]::Ordinal)
+        $expanded.Add($value)
+    }
+
+    if (-not $Tag)
+    {
+        $Tag = "claim-$Ticket"
+    }
+    $Tag = $Tag -replace '[^A-Za-z0-9._-]', '_'
+    if ($Tag.Length -gt 80)
+    {
+        $Tag = $Tag.Substring(0, 80)
+    }
+    Assert-IpeName -Value $Tag -Name 'Tag'
+    $logDirectory = Get-IpeLogDirectory -Tree $tree -Config $config
+    $logPath = Join-Path $logDirectory "$Tag.log"
+    $arguments = if ($expanded.Count -gt 1) { [string[]]$expanded.ToArray()[1..($expanded.Count - 1)] } else { [string[]]@() }
+    $process = Invoke-IpeProcess -FilePath $expanded[0] -ArgumentList $arguments -WorkingDirectory $working -TimeoutSeconds $TimeoutSeconds -LogPath $logPath
+    $status = if ($process.TimedOut) { "FAIL (timed out after $TimeoutSeconds s)" } elseif ($process.ExitCode -ne 0) { "FAIL (exit $($process.ExitCode))" } else { 'pass' }
+    $report = [System.Collections.Generic.List[string]]::new()
+    $report.Add("claim ${Ticket}: $status in $working")
+    $report.Add("command: $($expanded -join ' ')")
+    $report.Add("log: $logPath")
+    $report.Add("claim: $status")
+    return [pscustomobject]@{ ExitCode = if ($process.TimedOut -or $process.ExitCode -ne 0) { 1 } else { 0 }; Ticket = $Ticket; Worktree = $tree; WorkingDirectory = $working; Command = $expanded.ToArray(); TimeoutSeconds = $TimeoutSeconds; LogPath = $logPath; Process = $process; Report = $report.ToArray() }
+}
+
 function Repeat-Tests
 {
     [CmdletBinding()]
@@ -5646,7 +5794,7 @@ function Commit-Change
     if ($lineEndings.ExitCode -ne 0)
     {
         $failures = @($lineEndings.Report | Where-Object { $_ -like 'FAIL *' })
-        throw (New-IpeErrorRecord -ErrorId 'Ipe.CommitRefused' -Message "Commit-Change refused, line endings vs ${Base}: $($failures -join '; '); the -Paths changes stay staged" -Category InvalidData)
+        throw (New-IpeErrorRecord -ErrorId 'Ipe.CommitRefused' -Message "Commit-Change refused, line endings vs ${Base}: $($failures -join '; '); the -Paths changes stay staged. Run: pwsh -NoProfile -File ipe.ps1 Test-LineEndings -Worktree '$top' -Base '$Base' -Path $($wanted -join ',') -Fix" -Category InvalidData)
     }
 
     $commit = Invoke-IpeCommitMessage -Worktree $top -Message $text -TimeoutSeconds $config.Timeouts.GitSeconds
@@ -6389,10 +6537,133 @@ function Merge-Ticket
     return [pscustomobject]@{ ExitCode = 0; Commit = $commit.Sha; Verification = $verification.Line; SummaryPath = $verification.SummaryPath; Report = $report.ToArray() }
 }
 
+function Test-IpeDeniedFileName
+{
+    param([Parameter(Mandatory)][string]$RelativePath, [Parameter(Mandatory)][hashtable]$Config)
+
+    $leaf = $RelativePath.Replace('\', '/').Split('/')[-1]
+    foreach ($pattern in @($Config.Commit.DenyNames))
+    {
+        if ([System.Management.Automation.WildcardPattern]::new($pattern, [System.Management.Automation.WildcardOptions]::IgnoreCase).IsMatch($leaf))
+        {
+            return $true
+        }
+    }
+
+    return $false
+}
+
+function Hold-IpeDeniedSyncFiles
+{
+    param([Parameter(Mandatory)][string]$Tree, [Parameter(Mandatory)][hashtable]$Config)
+
+    $status = Invoke-Git -Worktree $Tree -Arguments @('status', '--porcelain=v1', '-z', '--untracked-files=all', '--no-renames')
+    $held = [System.Collections.Generic.List[object]]::new()
+    $root = $null
+    foreach ($entry in (Split-IpeNul $status.StdOut))
+    {
+        if ($entry.Length -le 3)
+        {
+            continue
+        }
+
+        $indexState = $entry[0]
+        $worktreeState = $entry[1]
+        $relative = $entry.Substring(3).Replace('\', '/')
+        if (-not (Test-IpeDeniedFileName -RelativePath $relative -Config $Config))
+        {
+            continue
+        }
+
+        if ($null -eq $root)
+        {
+            $root = Join-Path ([System.IO.Path]::GetTempPath()) "ipe-sync-denied-$([guid]::NewGuid().ToString('N'))"
+            [void][System.IO.Directory]::CreateDirectory($root)
+        }
+
+        $full = Join-IpeTreePath -Root $Tree -Relative $relative
+        $exists = [System.IO.File]::Exists($full)
+        $bytes = if ($exists) { [System.IO.File]::ReadAllBytes($full) } else { $null }
+        $holding = Join-IpeTreePath -Root $root -Relative $relative
+        if ($exists)
+        {
+            [void][System.IO.Directory]::CreateDirectory([System.IO.Path]::GetDirectoryName($holding))
+            [System.IO.File]::WriteAllBytes($holding, $bytes)
+        }
+
+        $tracked = $indexState -ne '?' -or $worktreeState -ne '?'
+        if ($tracked)
+        {
+            [void](Invoke-Git -Worktree $Tree -Arguments @('restore', '--source=HEAD', '--staged', '--worktree', '--', $relative))
+        }
+        elseif ($exists)
+        {
+            Remove-Item -LiteralPath $full -Force
+        }
+
+        $held.Add([pscustomobject]@{
+                RelativePath = $relative
+                FullPath = $full
+                HoldingPath = $holding
+                Exists = $exists
+                Bytes = $bytes
+                WasStaged = $indexState -ne ' ' -and $indexState -ne '?'
+                WasTracked = $tracked
+            })
+    }
+
+    $preservedReport = if ($held.Count -gt 0) { [string[]]@("preserved denied handoff file(s): $(@($held | ForEach-Object { $_.RelativePath }) -join ', ')") } else { [string[]]@() }
+    return [pscustomobject]@{ Root = $root; Files = $held.ToArray(); Report = $preservedReport }
+}
+
+function Restore-IpeDeniedSyncFiles
+{
+    param([Parameter(Mandatory)][object]$Held, [Parameter(Mandatory)][string]$Tree)
+
+    if ($null -eq $Held -or @($Held.Files).Count -eq 0)
+    {
+        return [string[]]@()
+    }
+
+    $restored = [System.Collections.Generic.List[string]]::new()
+    foreach ($file in @($Held.Files))
+    {
+        if ($file.Exists)
+        {
+            if (Test-Path -LiteralPath $file.FullPath -PathType Container)
+            {
+                Remove-Item -LiteralPath $file.FullPath -Recurse -Force
+            }
+
+            [void][System.IO.Directory]::CreateDirectory([System.IO.Path]::GetDirectoryName($file.FullPath))
+            [System.IO.File]::WriteAllBytes($file.FullPath, [byte[]]$file.Bytes)
+        }
+        elseif (Test-Path -LiteralPath $file.FullPath)
+        {
+            Remove-Item -LiteralPath $file.FullPath -Recurse -Force
+        }
+
+        if ($file.WasStaged)
+        {
+            [void](Invoke-Git -Worktree $Tree -Arguments @('add', '-A', '--', $file.RelativePath))
+        }
+
+        $restored.Add($file.RelativePath)
+    }
+
+    if ($Held.Root -and (Test-Path -LiteralPath $Held.Root))
+    {
+        Remove-Item -LiteralPath $Held.Root -Recurse -Force -ErrorAction SilentlyContinue
+    }
+
+    return [string[]]$restored.ToArray()
+}
+
 function Sync-Integration
 {
     # Brings the integration branch tip into a ticket branch with a --no-ff merge, then reruns WorktreeSeed.Install
-    # when the merge changed a package input under its WorkingDirectory. A conflict leaves the merge in progress.
+    # when the merge changed a package input under its WorkingDirectory. Configured denied handoff files are held aside
+    # for the transaction and restored in finally; ordinary source changes still refuse the merge.
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][string]$Worktree,
@@ -6428,87 +6699,146 @@ function Sync-Integration
     $tip = Get-IpeHead -Worktree $integrationTree
     $tipShort = Get-IpeShortSha -Worktree $integrationTree -Revision $tip
     $mergeHead = Get-IpeMergeHead -Worktree $ticketTree
+    if ($Continue -and -not $mergeHead)
+    {
+        throw (New-IpeErrorRecord -ErrorId 'Ipe.NoMergeInProgress' -Message "no merge in progress in $ticketTree; run Sync-Integration without -Continue" -Category InvalidOperation)
+    }
+
+    if (-not $Continue -and $mergeHead)
+    {
+        throw (New-IpeErrorRecord -ErrorId 'Ipe.MergeInProgress' -Message "a merge is already in progress in $ticketTree; resolve it and run Sync-Integration -Continue, or git merge --abort" -Category InvalidOperation)
+    }
+
     $report = [System.Collections.Generic.List[string]]::new()
-    if ($Continue)
+    $held = $null
+    $failure = $null
+    $result = $null
+    try
     {
-        if (-not $mergeHead)
-        {
-            throw (New-IpeErrorRecord -ErrorId 'Ipe.NoMergeInProgress' -Message "no merge in progress in $ticketTree; run Sync-Integration without -Continue" -Category InvalidOperation)
-        }
+        $held = Hold-IpeDeniedSyncFiles -Tree $ticketTree -Config $config
+        $report.AddRange([string[]]@($held.Report))
 
-        if ($mergeHead -ne $tip)
+        if ($Continue)
         {
-            throw (New-IpeErrorRecord -ErrorId 'Ipe.BadArguments' -Message "the merge in progress is of $mergeHead, but $integrationBranch is at $tip" -Category InvalidArgument)
-        }
+            if ($mergeHead -ne $tip)
+            {
+                throw (New-IpeErrorRecord -ErrorId 'Ipe.BadArguments' -Message "the merge in progress is of $mergeHead, but $integrationBranch is at $tip" -Category InvalidArgument)
+            }
 
-        $conflicts = Get-IpeUnmergedPaths -Worktree $ticketTree
-        if ($conflicts.Count -gt 0)
-        {
-            throw (New-IpeErrorRecord -ErrorId 'Ipe.MergeConflict' -Message "still conflicted: $($conflicts -join ', '). Resolve each conflict by hand, stage it, then run Sync-Integration -Continue" -Category ResourceExists)
-        }
-
-        $unstaged = Get-IpeDirtyPaths -Worktree $ticketTree -Config $config -UnstagedOnly
-        if ($unstaged.Count -gt 0)
-        {
-            throw (New-IpeErrorRecord -ErrorId 'Ipe.DirtyTree' -Message "unstaged or untracked changes during the merge: $($unstaged -join ', '). Stage the resolution (or remove the files), then run Sync-Integration -Continue" -Category InvalidOperation)
-        }
-
-        $preHead = Get-IpeHead -Worktree $ticketTree
-        [void](Invoke-Git -Worktree $ticketTree -Arguments @('commit', '--no-edit') -TimeoutSeconds $gitSeconds)
-        $report.Add("continued the merge of $integrationBranch at $tipShort into $branch")
-    }
-    else
-    {
-        if ($mergeHead)
-        {
-            throw (New-IpeErrorRecord -ErrorId 'Ipe.MergeInProgress' -Message "a merge is already in progress in $ticketTree; resolve it and run Sync-Integration -Continue, or git merge --abort" -Category InvalidOperation)
-        }
-
-        $dirty = Get-IpeDirtyPaths -Worktree $ticketTree -Config $config
-        if ($dirty.Count -gt 0)
-        {
-            throw (New-IpeErrorRecord -ErrorId 'Ipe.DirtyTree' -Message "refusing to merge into a tree with $($dirty.Count) changed path(s): $($dirty -join ', ')" -Category InvalidOperation)
-        }
-
-        $contained = Invoke-Git -Worktree $ticketTree -Arguments @('merge-base', '--is-ancestor', $tip, 'HEAD') -AllowExitCodes @(0, 1)
-        if ($contained.ExitCode -eq 0)
-        {
-            return [pscustomobject]@{ ExitCode = 0; Commit = (Get-IpeHead -Worktree $ticketTree); Report = [string[]]@("nothing to merge: $branch already contains $integrationBranch at $tipShort") }
-        }
-
-        $preHead = Get-IpeHead -Worktree $ticketTree
-        $merge = Invoke-Git -Worktree $ticketTree -Arguments @('merge', '--no-ff', '--no-edit', $tip) -AllowExitCodes @(0, 1, 2, 128) -TimeoutSeconds $gitSeconds
-        if ($merge.ExitCode -ne 0)
-        {
-            $mergeHead = Get-IpeMergeHead -Worktree $ticketTree
             $conflicts = Get-IpeUnmergedPaths -Worktree $ticketTree
-            if ($mergeHead -and $conflicts.Count -gt 0)
+            if ($conflicts.Count -gt 0)
             {
-                throw (New-IpeErrorRecord -ErrorId 'Ipe.MergeConflict' -Message "merge of $integrationBranch at $tipShort into $branch stopped with conflicts in: $($conflicts -join ', '). Resolve each conflict by hand, stage the resolution, then run Sync-Integration -Continue (or git merge --abort)" -Category ResourceExists)
+                throw (New-IpeErrorRecord -ErrorId 'Ipe.MergeConflict' -Message "still conflicted: $($conflicts -join ', '). Resolve each conflict by hand, stage it, then run Sync-Integration -Continue" -Category ResourceExists)
             }
 
-            if ($mergeHead)
+            $unstaged = Get-IpeDirtyPaths -Worktree $ticketTree -Config $config -UnstagedOnly
+            if ($unstaged.Count -gt 0)
             {
-                [void](Undo-IpeMerge -Worktree $ticketTree -PreTip $preHead)
+                throw (New-IpeErrorRecord -ErrorId 'Ipe.DirtyTree' -Message "unstaged or untracked changes during the merge: $($unstaged -join ', '). Stage the resolution (or remove the files), then run Sync-Integration -Continue" -Category InvalidOperation)
             }
 
-            $detail = ("$($merge.StdOut) $($merge.StdErr)").Trim()
-            throw (New-IpeErrorRecord -ErrorId 'Ipe.GitFailed' -Message "git merge --no-ff --no-edit $tipShort exited $($merge.ExitCode) in ${ticketTree}: $detail")
+            $preHead = Get-IpeHead -Worktree $ticketTree
+            [void](Invoke-Git -Worktree $ticketTree -Arguments @('commit', '--no-edit') -TimeoutSeconds $gitSeconds)
+            $report.Add("continued the merge of $integrationBranch at $tipShort into $branch")
+        }
+        else
+        {
+            $dirty = Get-IpeDirtyPaths -Worktree $ticketTree -Config $config
+            if ($dirty.Count -gt 0)
+            {
+                throw (New-IpeErrorRecord -ErrorId 'Ipe.DirtyTree' -Message "refusing to merge into a tree with $($dirty.Count) changed path(s): $($dirty -join ', ')" -Category InvalidOperation)
+            }
+
+            $contained = Invoke-Git -Worktree $ticketTree -Arguments @('merge-base', '--is-ancestor', $tip, 'HEAD') -AllowExitCodes @(0, 1)
+            if ($contained.ExitCode -eq 0)
+            {
+                $result = [pscustomobject]@{ ExitCode = 0; Commit = (Get-IpeHead -Worktree $ticketTree); Report = $null }
+                $report.Add("nothing to merge: $branch already contains $integrationBranch at $tipShort")
+            }
+            else
+            {
+                $preHead = Get-IpeHead -Worktree $ticketTree
+                $merge = Invoke-Git -Worktree $ticketTree -Arguments @('merge', '--no-ff', '--no-edit', $tip) -AllowExitCodes @(0, 1, 2, 128) -TimeoutSeconds $gitSeconds
+                if ($merge.ExitCode -ne 0)
+                {
+                    $mergeHead = Get-IpeMergeHead -Worktree $ticketTree
+                    $conflicts = Get-IpeUnmergedPaths -Worktree $ticketTree
+                    if ($mergeHead -and $conflicts.Count -gt 0)
+                    {
+                        throw (New-IpeErrorRecord -ErrorId 'Ipe.MergeConflict' -Message "merge of $integrationBranch at $tipShort into $branch stopped with conflicts in: $($conflicts -join ', '). Resolve each conflict by hand, stage the resolution, then run Sync-Integration -Continue (or git merge --abort)" -Category ResourceExists)
+                    }
+
+                    if ($mergeHead)
+                    {
+                        [void](Undo-IpeMerge -Worktree $ticketTree -PreTip $preHead)
+                    }
+
+                    $detail = ("$($merge.StdOut) $($merge.StdErr)").Trim()
+                    throw (New-IpeErrorRecord -ErrorId 'Ipe.GitFailed' -Message "git merge --no-ff --no-edit $tipShort exited $($merge.ExitCode) in ${ticketTree}: $detail")
+                }
+
+                $report.Add("merged $integrationBranch at $tipShort into $branch")
+            }
         }
 
-        $report.Add("merged $integrationBranch at $tipShort into $branch")
+        if ($null -eq $result)
+        {
+            $changed = Split-IpeNul (Invoke-Git -Worktree $ticketTree -Arguments @('diff', '--name-only', '--no-renames', '-z', $preHead, 'HEAD')).StdOut
+            $headShort = Get-IpeHead -Worktree $ticketTree -Short
+            $hintFor = {
+                param($install)
+                "the merge commit $headShort stays on $branch; fix the cause and run '$($install.Command -join ' ')' in $($install.WorkingDirectory)"
+            }.GetNewClosure()
+            $report.AddRange([string[]](Invoke-IpeInstallRefresh -Config $config -Target $ticketTree -Branch $branch -ChangedPaths $changed -FailureHintFor $hintFor))
+            $report.AddRange([string[]](Invoke-Git -Worktree $ticketTree -Arguments @('log', '-1', '--oneline')).Lines)
+            $result = [pscustomobject]@{ ExitCode = 0; Commit = (Get-IpeHead -Worktree $ticketTree); Report = $null }
+        }
+    }
+    catch
+    {
+        $failure = $_
+        throw
+    }
+    finally
+    {
+        if ($held)
+        {
+            $restoreError = $null
+            $restored = [string[]]@()
+            try
+            {
+                $restored = @(Restore-IpeDeniedSyncFiles -Held $held -Tree $ticketTree)
+            }
+            catch
+            {
+                $restoreError = $_.Exception.Message
+            }
+
+            if ($restoreError)
+            {
+                $message = "could not restore denied handoff file(s): $restoreError"
+                if ($failure)
+                {
+                    $message = "$($failure.Exception.Message); $message"
+                }
+
+                throw (New-IpeErrorRecord -ErrorId 'Ipe.SyncRestoreFailed' -Message $message -Category WriteError)
+            }
+
+            if ($failure -and $restored.Count -gt 0)
+            {
+                throw (New-IpeErrorRecord -ErrorId (Get-IpeErrorId $failure) -Message "$($failure.Exception.Message); restored denied handoff file(s): $($restored -join ', ')" -Category InvalidOperation)
+            }
+
+            if ($restored.Count -gt 0)
+            {
+                $report.Add("restored denied handoff file(s): $($restored -join ', ')")
+            }
+        }
     }
 
-    $changed = Split-IpeNul (Invoke-Git -Worktree $ticketTree -Arguments @('diff', '--name-only', '--no-renames', '-z', $preHead, 'HEAD')).StdOut
-    $headShort = Get-IpeHead -Worktree $ticketTree -Short
-    $hintFor = {
-        param($install)
-        "the merge commit $headShort stays on $branch; fix the cause and run '$($install.Command -join ' ')' in $($install.WorkingDirectory)"
-    }.GetNewClosure()
-    $report.AddRange([string[]](Invoke-IpeInstallRefresh -Config $config -Target $ticketTree -Branch $branch -ChangedPaths $changed -FailureHintFor $hintFor))
-
-    $report.AddRange([string[]](Invoke-Git -Worktree $ticketTree -Arguments @('log', '-1', '--oneline')).Lines)
-    return [pscustomobject]@{ ExitCode = 0; Commit = (Get-IpeHead -Worktree $ticketTree); Report = $report.ToArray() }
+    $result.Report = $report.ToArray()
+    return $result
 }
 
 function Invoke-Checkpoint
@@ -7859,6 +8189,229 @@ function Register-Run
     }
 }
 
+function Get-RunActivity
+{
+    <# .SYNOPSIS Read-only workflow ledger and transcript diagnostics. #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$LedgerPath,
+        [string]$ActivityPath,
+        [string]$TranscriptPath,
+        [string]$RegistryPath,
+        [ValidateRange(1, 200)][int]$MaxLines = 20,
+        [string]$ConfigPath
+    )
+
+    foreach ($item in @(
+            @{ Name = 'LedgerPath'; Value = $LedgerPath; Required = $true }
+            @{ Name = 'ActivityPath'; Value = $ActivityPath; Required = $false }
+            @{ Name = 'TranscriptPath'; Value = $TranscriptPath; Required = $false }
+            @{ Name = 'RegistryPath'; Value = $RegistryPath; Required = $false }))
+    {
+        if ($item.Value)
+        {
+            Assert-IpeAbsolutePath -Path $item.Value -Name $item.Name
+        }
+    }
+
+    if (-not (Test-Path -LiteralPath $LedgerPath -PathType Leaf))
+    {
+        throw (New-IpeErrorRecord -ErrorId 'Ipe.BadArguments' -Message "-LedgerPath $LedgerPath does not exist" -Category ObjectNotFound)
+    }
+
+    $sources = [System.Collections.Generic.List[object]]::new()
+    $missingSources = [System.Collections.Generic.List[string]]::new()
+    $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($item in @(
+            @{ Name = 'ledger'; Path = $LedgerPath }
+            @{ Name = 'activity'; Path = $ActivityPath }
+            @{ Name = 'transcript'; Path = $TranscriptPath }))
+    {
+        if (-not $item.Path)
+        {
+            continue
+        }
+
+        if (-not (Test-Path -LiteralPath $item.Path -PathType Leaf))
+        {
+            if ($item.Name -eq 'ledger')
+            {
+                throw (New-IpeErrorRecord -ErrorId 'Ipe.BadArguments' -Message "-$($item.Name)Path $($item.Path) does not exist" -Category ObjectNotFound)
+            }
+
+            $missingSources.Add("$($item.Name): $($item.Path)")
+            continue
+        }
+
+        $normal = Get-IpeNormalPath $item.Path
+        if ($seen.Add($normal))
+        {
+            try
+            {
+                $lines = [string[]](Split-IpeLines ([System.IO.File]::ReadAllText($normal)))
+                $lastWrite = [System.IO.File]::GetLastWriteTimeUtc($normal)
+                $sources.Add([pscustomobject]@{
+                        Name = $item.Name
+                        Path = $normal
+                        Lines = $lines
+                        LastWriteUtc = $lastWrite
+                    })
+            }
+            catch
+            {
+                $missingSources.Add("$($item.Name): $($item.Path) (unreadable: $($_.Exception.Message))")
+            }
+        }
+    }
+
+    $last = $sources | Sort-Object LastWriteUtc -Descending | Select-Object -First 1
+    $activityLines = [System.Collections.Generic.List[object]]::new()
+    $throttleEvidence = [System.Collections.Generic.List[string]]::new()
+    $errorEvidence = [System.Collections.Generic.List[string]]::new()
+    $verifiers = [ordered]@{}
+    foreach ($source in $sources)
+    {
+        foreach ($line in $source.Lines)
+        {
+            if ($line -match '(?i)(workflow|step|launch|thrott|error|fail|verif|sub.?agent|paused|running)')
+            {
+                $activityLines.Add([pscustomobject]@{ Source = $source.Name; Text = $line })
+            }
+
+            if ($line -match '(?i)thrott')
+            {
+                $throttleEvidence.Add("$($source.Name): $line")
+            }
+
+            if (($line -match '(?i)(?:error|fail(?:ed|ure)?|timeout)') -and $line -notmatch '(?i)thrott')
+            {
+                $errorEvidence.Add("$($source.Name): $line")
+            }
+
+            if ($line -match '(?i)(?<status>open|running|pending|paused|failed|unknown)?[^\r\n]*(?:verifier(?:[- ]sub.?agent)?|sub.?agent[^\r\n]*verifier)[^\r\n]*(?<id>wf_[0-9a-f]{16})')
+            {
+                $id = $Matches['id']
+                $statusMatch = [regex]::Match($line, '(?i)\b(?:status|state)\s*[:=]?\s*(open|running|pending|paused|failed|unknown)\b')
+                $status = if ($statusMatch.Success) { $statusMatch.Groups[1].Value.ToLowerInvariant() } elseif ($Matches['status']) { $Matches['status'].ToLowerInvariant() } else { 'unknown' }
+                $verifiers[$id] = $status
+            }
+        }
+    }
+
+    $registry = Get-IpeRunRegistryPath -RegistryPath $RegistryPath
+    $registered = $null
+    $registryError = $null
+    if (Test-Path -LiteralPath $registry -PathType Leaf)
+    {
+        try
+        {
+            $registered = @(Read-IpeRunRegistry -Path $registry | Where-Object { Test-IpeSamePath $_.ledger $LedgerPath }) | Select-Object -First 1
+        }
+        catch
+        {
+            $registryError = $_.Exception.Message
+        }
+    }
+
+    $report = [System.Collections.Generic.List[string]]::new()
+    $report.Add("ledger=$([System.IO.Path]::GetFullPath($LedgerPath))")
+    if ($last)
+    {
+        $report.Add("last_activity_utc=$($last.LastWriteUtc.ToString('o')) source=$($last.Path)")
+        $report.Add("last_transcript_activity_utc=$($last.LastWriteUtc.ToString('o'))")
+    }
+    else
+    {
+        $report.Add('last_activity_utc=unknown (no readable activity source)')
+        $report.Add('last_transcript_activity_utc=unknown')
+    }
+
+    if ($ActivityPath -or $TranscriptPath)
+    {
+        $report.Add("activity_sources=$((@($sources | ForEach-Object { $_.Path }) -join ', '))")
+    }
+    else
+    {
+        $report.Add('activity_sources=ledger only (no ActivityPath or TranscriptPath supplied)')
+    }
+
+    if ($missingSources.Count -gt 0)
+    {
+        $report.Add("missing_activity_sources=$($missingSources -join '; ')")
+    }
+    else
+    {
+        $report.Add('missing_activity_sources=none')
+    }
+
+    $registryState = if ($registryError) { "unknown (unreadable: $registryError)" } elseif ($registered) { $registry } elseif (Test-Path -LiteralPath $registry -PathType Leaf) { "$registry (no matching ledger entry)" } else { "unknown (not found: $registry)" }
+    $report.Add("run_registry=$registryState")
+    if ($registered)
+    {
+        $report.Add("rules=$(if ($registered.rules) { $registered.rules } else { 'unknown' })")
+        $report.Add("handoff=$(if ($registered.handoff) { $registered.handoff } else { 'unknown' })")
+        $report.Add("sessions=$(if (@($registered.sessions).Count -gt 0) { $registered.sessions -join ', ' } else { 'unknown' })")
+    }
+    else
+    {
+        $report.Add('rules=unknown')
+        $report.Add('handoff=unknown')
+        $report.Add('sessions=unknown')
+    }
+
+    $report.Add("throttle_count=$($throttleEvidence.Count)$(if ($throttleEvidence.Count -eq 0) { ' (no matching evidence in supplied sources)' } else { '' })")
+    $report.Add("error_count=$($errorEvidence.Count)$(if ($errorEvidence.Count -eq 0) { ' (no matching evidence in supplied sources)' } else { '' })")
+    if ($throttleEvidence.Count -gt 0)
+    {
+        $report.Add('throttle_evidence:')
+        $report.AddRange([string[]]@($throttleEvidence | Select-Object -Last $MaxLines))
+    }
+    if ($errorEvidence.Count -gt 0)
+    {
+        $report.Add('error_evidence:')
+        $report.AddRange([string[]]@($errorEvidence | Select-Object -Last $MaxLines))
+    }
+
+    if ($verifiers.Count -gt 0)
+    {
+        $report.Add('open_verifier_subagents:')
+        foreach ($id in $verifiers.Keys)
+        {
+            $report.Add("  $id status=$($verifiers[$id])")
+        }
+    }
+    else
+    {
+        $report.Add('open_verifier_subagents=unknown (no verifier sub-agent status evidence)')
+    }
+
+    $recent = @($activityLines | Select-Object -Last $MaxLines)
+    if ($recent.Count -gt 0)
+    {
+        $report.Add('recent_activity:')
+        foreach ($entry in $recent)
+        {
+            $report.Add("[$($entry.Source)] $($entry.Text)")
+        }
+    }
+    else
+    {
+        $report.Add('recent_activity=unknown (no activity lines recorded)')
+    }
+
+    return [pscustomobject]@{
+        ExitCode = 0
+        LedgerPath = Get-IpeNormalPath $LedgerPath
+        ActivityPath = if ($ActivityPath) { Get-IpeNormalPath $ActivityPath } else { $null }
+        TranscriptPath = if ($TranscriptPath) { Get-IpeNormalPath $TranscriptPath } else { $null }
+        LastActivityUtc = if ($last) { $last.LastWriteUtc } else { $null }
+        ThrottleCount = $throttleEvidence.Count
+        ErrorCount = $errorEvidence.Count
+        OpenVerifierSubagents = $verifiers
+        Report = $report.ToArray()
+    }
+}
+
 function Get-StateCard
 {
     [CmdletBinding()]
@@ -8567,6 +9120,60 @@ function Write-IpeReviewFile
     [System.IO.File]::WriteAllText($Path, $Text, [System.Text.UTF8Encoding]::new($false))
 }
 
+function Write-IpeReviewContext
+{
+    # Writes the small receipt every review step can read without copying orchestration rules or a transient handoff.
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)][string]$RepoDir,
+        [Parameter(Mandatory)][string]$SourceTree,
+        [Parameter(Mandatory)][string]$BaseSha,
+        [Parameter(Mandatory)][string]$HeadSha,
+        [AllowNull()][string]$DiffPath,
+        [AllowNull()][string]$RepairPatchPath,
+        [AllowNull()][string]$PatchSha256,
+        [AllowEmptyCollection()][string[]]$FindingIds = @(),
+        [AllowNull()][string]$Ticket,
+        [AllowNull()][string]$Spec,
+        [AllowNull()][string]$Rules,
+        [AllowNull()][string]$ImpactNote,
+        [AllowEmptyCollection()][string[]]$Evidence = @(),
+        [Parameter(Mandatory)][string]$Scope,
+        [AllowNull()][string]$Escalation,
+        [AllowNull()][string]$EscalationNote,
+        [AllowNull()][bool]$RepoMatchesHead
+    )
+
+    Assert-IpeAbsolutePath -Path $Path -Name 'ContextPath'
+    $none = { param($value) if ($value) { $value } else { 'None' } }
+    $lines = [System.Collections.Generic.List[string]]::new()
+    $lines.Add('# Bounded review context')
+    $lines.Add('')
+    $lines.Add("repo_dir: $RepoDir")
+    $lines.Add("tree: $SourceTree")
+    $lines.Add("source_tree: $SourceTree")
+    $lines.Add("base_sha: $BaseSha")
+    $lines.Add("head_sha: $HeadSha")
+    if ($null -ne $RepoMatchesHead)
+    {
+        $lines.Add("repo_matches_head: $($RepoMatchesHead.ToString().ToLowerInvariant())")
+    }
+    $lines.Add("diff_path: $(& $none $DiffPath)")
+    $lines.Add("repair_patch_path: $(& $none $RepairPatchPath)")
+    $lines.Add("patch_sha256: $(& $none $PatchSha256)")
+    $lines.Add("finding_ids: $(if ($FindingIds.Count -gt 0) { $FindingIds -join ', ' } else { 'None' })")
+    $lines.Add("ticket: $(& $none $Ticket)")
+    $lines.Add("spec: $(& $none $Spec)")
+    $lines.Add("rules_path: $(& $none $Rules)")
+    $lines.Add("impact_note_path: $(& $none $ImpactNote)")
+    $lines.Add("evidence_paths: $(if ($Evidence.Count -gt 0) { $Evidence -join '; ' } else { 'None' })")
+    $lines.Add("scope: $($Scope.Trim().TrimEnd('.'))")
+    $lines.Add("escalation_condition: $(& $none $Escalation)")
+    $lines.Add("escalation_note: $(& $none $EscalationNote)")
+    Write-IpeReviewFile -Path $Path -Text (($lines -join "`n") + "`n")
+    return $Path
+}
+
 function Invoke-IpeReviewResume
 {
     param([Parameter(Mandatory)][string]$RunDir, [Parameter(Mandatory)][string]$SkillDir, [Parameter(Mandatory)][string]$KiroHome)
@@ -8581,6 +9188,11 @@ function Invoke-IpeReviewResume
 
     $launchText = [System.IO.File]::ReadAllText($launchPath)
     $launch = Read-IpeJsonFile -Path $launchPath -ErrorId 'Ipe.ReviewRunInvalid'
+    $contextPath = [string](Get-IpeJsonValue (Get-IpeJsonValue $launch 'inputs') 'context_path')
+    if ($contextPath -and -not (Test-Path -LiteralPath $contextPath -PathType Leaf))
+    {
+        throw (New-IpeErrorRecord -ErrorId 'Ipe.ReviewRunInvalid' -Message "$launchPath points to missing context_path $contextPath" -Category ObjectNotFound)
+    }
     $workflowPath = [string](Get-IpeJsonValue $launch 'workflowPath')
     if (-not $workflowPath)
     {
@@ -8612,6 +9224,7 @@ function Invoke-IpeReviewResume
 
     $report = [System.Collections.Generic.List[string]]::new()
     $report.Add("run_dir=$RunDir")
+    $report.Add("context_path=$(if ($contextPath) { $contextPath } else { 'unknown (older run has no bounded context)' })")
     $report.Add("copied=$(if ($copied.Count -gt 0) { $copied -join ', ' } else { '(none)' })")
     if ($angles.Count -eq 0)
     {
@@ -8667,6 +9280,7 @@ function Prepare-Review
         [Parameter(ParameterSetName = 'Full')][string]$EscalationNote,
         [Parameter(ParameterSetName = 'Full')][string]$StateRoot,
         [Parameter(Mandatory, ParameterSetName = 'Resume')][string]$ResumeRunDir,
+        [Alias('ReviewFilterTimeoutSeconds', 'FilterTimeoutSeconds', 'TimeoutSeconds')][ValidateRange(1, 86400)][int]$ReviewFilterSeconds,
         [string]$SkillDir,
         [string]$KiroHome,
         [string]$ConfigPath
@@ -8790,6 +9404,7 @@ function Prepare-Review
     }
 
     $config = Resolve-IpeConfig -Worktree $Worktree -ConfigPath $ConfigPath -Optional
+    $reviewFilterTimeout = if ($PSBoundParameters.ContainsKey('ReviewFilterSeconds')) { $ReviewFilterSeconds } elseif ($config -and $config.Timeouts.ContainsKey('ReviewFilterSeconds') -and $config.Timeouts.ReviewFilterSeconds) { $config.Timeouts.ReviewFilterSeconds } else { $script:ReviewFilterSeconds }
     $excludes = [string[]]@(@(if ($config) { $config.Review.Exclude }) + @($Exclude) | Where-Object { $_ })
     $extraInstructions = [string[]]@(if ($config) { $config.Review.Instructions })
     $baseSha = Resolve-IpeReviewCommit -Worktree $Worktree -Revision $Base -Name 'Base'
@@ -8992,6 +9607,7 @@ function Prepare-Review
             [void][System.IO.Directory]::CreateDirectory($runDir)
             $run = [pscustomobject]@{ RunDir = $runDir; Recipe = $null; LaunchPath = $null; LaunchText = $null; Kept = 0; Total = 0; LedgerNote = $null }
             $runs.Add($run)
+            $contextPath = Join-Path $runDir 'context.md'
             if ($bounded)
             {
                 $patch = Join-Path $runDir 'repair.patch'
@@ -9009,6 +9625,7 @@ function Prepare-Review
                 $assignment.Add("- Prior report: $PriorReport")
                 $assignment.Add("- Prior review run: $PriorRunDir")
                 $assignment.Add("- Repair diff: $patch ($patchSource)")
+                $assignment.Add("- Review context: $contextPath")
                 $assignment.Add("- Patch SHA-256: $patchHash")
                 $assignment.Add("- Base: $baseSha")
                 $assignment.Add("- Repaired head: $headSha")
@@ -9044,12 +9661,15 @@ function Prepare-Review
                 }
 
                 Write-IpeReviewFile -Path $assignmentPath -Text (($assignment -join "`n") + "`n")
+                [void](Write-IpeReviewContext -Path $contextPath -RepoDir $Worktree -SourceTree $Worktree -BaseSha $baseSha -HeadSha $headSha -DiffPath $null -RepairPatchPath $patch -PatchSha256 $patchHash -FindingIds $FindingIds -Ticket $Ticket -Spec $Spec -Rules $Rules -ImpactNote $ImpactNote -Evidence $Evidence -Scope $scopeText -Escalation $Escalation -EscalationNote $EscalationNote -RepoMatchesHead $repoMatchesHead)
                 $params = [ordered]@{
                     recipe = $script:ReviewRepairRecipe
                     level = 'repair'
                     target_kind = 'repair'
                     target_label = "$Label ($base12..$head12)"
                     repo_dir = $Worktree
+                    context_path = $contextPath
+                    source_tree = $Worktree
                     repo_matches_head = $repoMatchesHead
                     base_sha = $baseSha
                     head_sha = $headSha
@@ -9061,6 +9681,13 @@ function Prepare-Review
                     outside_files = $outside
                     reviewed_files = $reviewedFiles
                     notes = [string[]]@("Diff base: $baseSha.")
+                    ticket = $Ticket
+                    spec = $Spec
+                    rules = $Rules
+                    impact_note = $ImpactNote
+                    evidence = [string[]]@($Evidence)
+                    scope = $scopeText
+                    escalation_note = $EscalationNote
                     created_utc = $stamp
                     escalation = if ($Escalation) { $Escalation } else { $null }
                 }
@@ -9070,10 +9697,11 @@ function Prepare-Review
                     run_dir = $runDir
                     repo_dir = $Worktree
                     assignment_path = $assignmentPath
+                    context_path = $contextPath
                 }
                 $runLabel = "code-review-repair-$repo-$Label"
                 $ledgerNote = if ($Escalation) {
-                    "Bounded repair review of the same IDs prepared at $runDir ($base12..$head12, patch SHA-256 $patchHash)."
+                    "Bounded repair review of the same IDs prepared at $runDir ($base12..$head12, patch SHA-256 $patchHash); escalation condition ${Escalation}: $escalationDetail."
                 } else {
                     "review ${Label}: bounded repair review of $($FindingIds -join ', ') prepared at $runDir ($base12..$head12, patch SHA-256 $patchHash); no escalation condition applied."
                 }
@@ -9109,7 +9737,7 @@ function Prepare-Review
                         $filterArguments.Add($glob)
                     }
 
-                    $filter = Invoke-IpeProcess -FilePath 'uv' -ArgumentList $filterArguments.ToArray() -WorkingDirectory $runDir -TimeoutSeconds $script:ReviewFilterSeconds
+                    $filter = Invoke-IpeProcess -FilePath 'uv' -ArgumentList $filterArguments.ToArray() -WorkingDirectory $runDir -TimeoutSeconds $reviewFilterTimeout
                     $filterMatch = [regex]::Match([string]$filter.StdOut, 'kept (\d+) of (\d+) files')
                     if ($filter.TimedOut -or $filter.ExitCode -ne 0 -or -not $filterMatch.Success)
                     {
@@ -9162,6 +9790,7 @@ function Prepare-Review
 
                 $instructionsPath = Join-Path $runDir 'instructions.md'
                 Write-IpeReviewFile -Path $instructionsPath -Text (($instructions -join "`n") + "`n")
+                [void](Write-IpeReviewContext -Path $contextPath -RepoDir $Worktree -SourceTree $Worktree -BaseSha $diffBase -HeadSha $headSha -DiffPath $patch -RepairPatchPath $null -PatchSha256 $null -FindingIds $FindingIds -Ticket $Ticket -Spec $Spec -Rules $Rules -ImpactNote $ImpactNote -Evidence $Evidence -Scope $fullScope -Escalation $Escalation -EscalationNote $EscalationDetail -RepoMatchesHead $repoMatchesHead)
                 $params = [ordered]@{
                     recipe = $levelData.Recipe
                     level = $Level
@@ -9169,11 +9798,14 @@ function Prepare-Review
                     verify_policy = $policy
                     candidate_cap = $levelData.CandidateCap
                     findings_cap = $FindingsCap
+                    review_filter_seconds = $reviewFilterTimeout
                     target_kind = 'branch'
                     target_label = "$Label ($diff12...$head12)"
                     pr = $null
                     repo_dir = $Worktree
                     repo_matches_head = $repoMatchesHead
+                    context_path = $contextPath
+                    source_tree = $Worktree
                     diff = [ordered]@{
                         path = $patch
                         full_path = $fullPath
@@ -9183,6 +9815,12 @@ function Prepare-Review
                         exclude = $excludes
                     }
                     notes = [string[]]$notes.ToArray()
+                    ticket = $Ticket
+                    spec = $Spec
+                    rules = $Rules
+                    impact_note = $ImpactNote
+                    evidence = [string[]]@($Evidence)
+                    scope = $fullScope
                     comment_requested = $false
                     created_utc = $stamp
                     base_sha = $diffBase
@@ -9202,6 +9840,7 @@ function Prepare-Review
                     repo_dir = $Worktree
                     diff_path = $patch
                     instructions_path = $instructionsPath
+                    context_path = $contextPath
                     level = $Level
                     level_intro = $levelData.Intro
                     verify_policy = $policy
@@ -9828,6 +10467,8 @@ Export-ModuleMember -Function @(
     'Compare-Warnings'
     'Remove-LeakedTestDatabases'
     'Invoke-Focused'
+    'Invoke-Playwright'
+    'Claim-Ticket'
     'Repeat-Tests'
     'Invoke-FullCheck'
     'Invoke-Mutations'
@@ -9839,6 +10480,7 @@ Export-ModuleMember -Function @(
     'New-TicketWorktree'
     'Update-Ledger'
     'Register-Run'
+    'Get-RunActivity'
     'Get-StateCard'
     'Write-CompactionNote'
     'Export-ReviewFindings'

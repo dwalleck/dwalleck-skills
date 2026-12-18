@@ -204,8 +204,13 @@ line came from a retro of an earlier run. The rules file is the single source of
 
 ## Research notes
 
-- One file per question; each claim is marked `verified (<how>)` or `unverified`. Treat an unverified claim as a
-  question: run a spike or ask root before building on it.
+- Write one committed Markdown note per question when a discovery is reusable beyond the current transient spike. Every claim
+  is marked `verified (<how>)` or `unverified`; a verified claim names the exact source or command and the revision/tree
+  pin that produced it. Include the question, the claim, the evidence pointer, and the handoff pointer a later implementer
+  should read. Commit reusable notes with `Commit-Change`; do not commit raw scratch output.
+- Transient spike output, temporary probes, run ledgers, workflow logs, and handoffs stay outside the product commit or
+  untracked. They remain pointers in the ledger or handoff, not copied into prompts or committed as research.
+- Treat an unverified claim as a question: run a spike or ask root before building on it.
 
 ## Merges and waiting
 

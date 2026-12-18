@@ -806,6 +806,20 @@ function Test-HelpForOneCommandPrintsOnlyItsSyntax
     Assert-True ((@($err) -join "`n") -like "*unknown command 'Bogus-Command'*") "unexpected error output: $err"
 }
 
+function Test-HelpIncludesMetadataForEfficiencyCommandsWithoutDuplicateEntries
+{
+    Import-IpeForTest
+    foreach ($name in @('Get-RunActivity', 'Prepare-Review', 'Sync-Integration', 'Invoke-Playwright', 'Claim-Ticket', 'Commit-Change', 'Test-LineEndings'))
+    {
+        $help = @(& $script:PwshPath -NoProfile -File $script:IpeEntryPath help $name)
+        Assert-Equal 0 $LASTEXITCODE "help $name"
+        $text = $help -join "`n"
+        Assert-Contains $text '# synopsis:' " ($name has no synopsis)"
+        Assert-Contains $text 'example:' " ($name has no example)"
+        Assert-Equal 1 @($help | Where-Object { $_ -like "$name *# synopsis:*" }).Count " ($name metadata duplicated)"
+    }
+}
+
 function Test-UseDriveMapsReusesConflictsAndUnmaps
 {
     Import-IpeForTest

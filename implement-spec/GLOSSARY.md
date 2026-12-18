@@ -28,6 +28,12 @@ These terms describe an implementation run, not the product being built. The [sk
 
 **Handoff**: A dated worker account of its worktree, checks, outstanding changes, and next action.
 
+**Research note**: A committed, one-question Markdown record of a reusable system discovery. Each claim is marked
+`verified (<how>)` or `unverified` and points to its exact source or command, revision/tree pin, evidence and next handoff.
+
+**Transient handoff**: Uncommitted or out-of-repo run state such as spike output, logs, ledgers and handoffs. It is a
+pointer for resumption, not durable product knowledge and not a substitute for a research note.
+
 **State card**: A short summary of the run's state that `Get-StateCard` prints into root's session after compaction: rules version and model, integration pins, active ledger rows, decision IDs, and the files to re-read before acting.
 
 **Pin**: An exact commit or tree identifier tying a review, build, or test result to the checked source. A moving branch name is not a pin.

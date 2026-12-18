@@ -14,6 +14,11 @@ The tickets are not a list of steps. They are a **task graph** with blocking rel
 
 Communication to and from subagents should be sparse. Communicate primarily through **context pointers**: to the spec, tickets, research notes, and previous commits. Don't duplicate information already available via pointers.
 
+Reusable system discoveries belong in committed, one-question research notes in the form required by RULES-BASE.md. Keep
+transient spike output, run ledgers, workflow logs and handoffs outside the product commit or untracked; point to them
+rather than copying them into prompts. A note is durable knowledge only when its claim, exact source or command, revision
+pin and next handoff pointer are recorded.
+
 **Implementer subagents** should be run in the background where possible for maximum concurrency.
 
 Keep a **run ledger**: one file, in an out-of-repo directory every subagent can read, from which a fresh session can resume the run. Update it after every merge, every subagent start or stop, and every user decision. It records the integration branch tip; each ticket as resolved, active (worktree, branch, HEAD), blocked (by what), decision needed, or not started; the frontier; decisions the user made during the run and where each is recorded; and shared resources with their holders. Point to tickets, commits and evidence rather than copying them. An optional `Open findings` column lists each active ticket's open finding IDs; keep it current with `Update-Ledger -OpenFindings`, because the compaction state card reads it.
@@ -64,7 +69,7 @@ the initial frontier from the tracker; a ticket outside scope or with an unresol
 ledger exists, register the run with `Register-Run -LedgerPath <ledger> -Session <root's session id>`, so the
 compaction hooks find it ("Compaction (root)").
 
-2. (optional) Use an **exploration subagent** to conduct any exploration required by the tickets - relevant codebase files or external documentation. Ensure the exploration subagent can save files - it should save its markdown notes in a directory outside the repo, accessible by all future subagents, in the form the rules file's "Research notes" section gives. This lets **implementer subagents** focus on implementation rather than exploration. Before ticket 01, run a short **spike** (a throwaway test in a scratch folder) for every `unverified` framework behaviour the plan relies on and for every seam a ticket says to test, and update the note. The spike shows the seam can be exercised as the ticket asks; when it cannot, root puts the ticket to the user as a decision before dispatching it.
+2. (optional) Use an **exploration subagent** to conduct any exploration required by the tickets - relevant codebase files or external documentation. Ensure the exploration subagent can save one committed, one-question Markdown research note per reusable discovery, in the form the rules file's "Research notes" section gives. Raw spike output stays in a scratch directory outside the repo and is transient. This lets **implementer subagents** focus on implementation rather than exploration. Before ticket 01, run a short **spike** (a throwaway test in a scratch folder) for every `unverified` framework behaviour the plan relies on and for every seam a ticket says to test, and update the note. The spike shows the seam can be exercised as the ticket asks; when it cannot, root puts the ticket to the user as a decision before dispatching it.
 
 3. Create the integration branch. First list the uncommitted and untracked files in the main branch's working tree that the integration branch will carry (spec, tickets, docs); ask the user to commit them on the main branch or set them aside, so the closing merge has nothing in its way. If the issue tracker closes work through PRs, or the user asks for one, open a draft PR after the first merge in step 5 (a branch with no commits ahead of main can't open one), marked as closing the spec and tickets.
 
@@ -105,7 +110,10 @@ Root only.
 Root only.
 
 - On any failure or crash notification, first `inspect_workflow` the run, then relaunch or resume it, before any other action.
-- After any reconnect, `inspect_workflow` every workflow id in the ledger before relaunching anything, so that a workflow Kiro continued by itself and a manual relaunch never work the same ticket at once.
+- After any reconnect, derive workflow IDs only from ledger rows that are unfinished or unresolved (for example active,
+  decision needed, or a non-terminal review/repair row). `inspect_workflow` every selected ID regardless of whether it
+  reports running, unknown, failed, or paused, then reconcile that state before relaunching or starting work. Do not
+  re-inspect workflow IDs recorded only on completed historical rows.
 - Launch a brief that depends on a file another step is writing only after that file exists and its writer has reported it final; put numbers into a brief only from that final file.
 - At every turn, check each ledger row that is `active`: one with no notification for 45 minutes gets `inspect_workflow` and a handoff read, with the result recorded via `Update-Ledger -AppendNote`.
 - At each gate (merge, review verdict, decision), check that the ticket's handoff is dated after the gate, and ask the agent to update a stale one before going on.

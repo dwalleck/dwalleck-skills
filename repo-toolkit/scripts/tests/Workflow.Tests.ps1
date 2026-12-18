@@ -128,6 +128,29 @@ function Test-CommitChangeRefusesDeniedPathsBadMessagesAndStrayStaging
     }
 }
 
+function Test-CommitChangeLineEndingRefusalKeepsPathsStagedAndPrintsExactFixCommand
+{
+    Import-IpeForTest
+    $repo = New-TempRepo
+    $configDir = New-TempDir
+    try
+    {
+        $config = New-WorkflowConfig -Directory $configDir
+        $path = Join-Path $repo 'src\a.cs'
+        Write-TestBytes -Path $path -Text "class A`r`n{`r`n}`r`n"
+        New-TempCommit -Repo $repo -Message 'base'
+        Write-TestBytes -Path $path -Text "class A`r`n{`n    int X;`r`n}`r`n"
+        $caught = Assert-Throws { Commit-Change -Worktree $repo -Id '01' -Paths @($path) -Message 'feat(01): mixed endings' -ConfigPath $config } -ErrorId 'Ipe.CommitRefused' -MessageLike '*Test-LineEndings* -Fix*'
+        Assert-Contains $caught.Exception.Message "-Path src/a.cs -Fix"
+        Assert-Equal @('src/a.cs') @((Invoke-Git -Worktree $repo -Arguments @('diff', '--cached', '--name-only')).Lines)
+    }
+    finally
+    {
+        Remove-TempDir $repo
+        Remove-TempDir $configDir
+    }
+}
+
 function Test-CommitChangeCommitsExactlyThePathsWithTheExactMessage
 {
     Import-IpeForTest
@@ -962,6 +985,33 @@ function Test-MergeTicketInstallFailureAbortsTheMerge
     }
 }
 
+function Test-ClaimTicketSubstitutesOnlyDocumentedPlaceholdersAndUsesCallerTimeout
+{
+    Import-IpeForTest
+    Install-ProcessSeam
+    $root = New-TempDir
+    $configDir = New-TempDir
+    try
+    {
+        $config = New-TestConfig -Directory $configDir -Overrides @{ UseSubst = '$false' }
+        $global:IpeProcessTest = @{ Calls = [System.Collections.Generic.List[object]]::new() }
+        $result = Claim-Ticket -Ticket 'PAY-123' -Worktree $root -WorkingDirectory $root -Command @('claim.exe', '--ticket', '{ticket}', '--worktree', '{worktree}', '--literal', '$env:KEEP') -TimeoutSeconds 23 -ConfigPath $config
+        Assert-Equal 0 $result.ExitCode
+        Assert-Equal @('claim.exe', '--ticket', 'PAY-123', '--worktree', $root, '--literal', '$env:KEEP') @($result.Command)
+        Assert-Equal 'claim.exe' $global:IpeProcessTest.Calls[0].FilePath
+        Assert-Equal @('--ticket', 'PAY-123', '--worktree', $root, '--literal', '$env:KEEP') $global:IpeProcessTest.Calls[0].Arguments
+        Assert-Equal $root $global:IpeProcessTest.Calls[0].WorkingDirectory
+        Assert-Equal 23 $global:IpeProcessTest.Calls[0].TimeoutSeconds
+        Assert-Contains ($result.Report -join "`n") 'claim PAY-123: pass'
+    }
+    finally
+    {
+        Remove-Variable -Name IpeProcessTest -Scope Global -ErrorAction SilentlyContinue
+        Remove-TempDir $root
+        Remove-TempDir $configDir
+    }
+}
+
 function New-SyncFixture
 {
     # The main tree (branch main) is the integration tree: web/package.json, src/a.txt and a .gitignore for the install
@@ -1057,6 +1107,43 @@ function Test-SyncIntegrationMergesTheTipAndRunsInstallOnPackageChange
         Assert-True (@($result.Report | Where-Object { $_ -like "install: ran 'cmd.exe /d /c echo ok> installed.txt' in web (*s)" }).Count -eq 1) 'the install report line is missing or malformed'
         Assert-Equal @() (Get-TestStatus $fixture.Ticket)
         Assert-Equal $fixture.Tip (Get-TestRevision $fixture.Repo) ' (the integration branch moved)'
+    }
+    finally
+    {
+        Remove-SyncFixture $fixture
+    }
+}
+
+function Test-SyncIntegrationPreservesDeniedHandoffBytesAcrossMergeAndConflict
+{
+    Import-IpeForTest
+    $fixture = $null
+    try
+    {
+        $fixture = New-SyncFixture -Move package
+        $handoff = Join-Path $fixture.Ticket 'HANDOFF.md'
+        Write-TestBytes -Path $handoff -Text "# durable handoff`r`nbytes`n"
+        $result = Invoke-TestSync -Fixture $fixture
+        Assert-Equal 0 $result.ExitCode
+        Assert-Equal "# durable handoff`r`nbytes`n" ([System.IO.File]::ReadAllText($handoff))
+        Assert-Contains $result.Report 'preserved denied handoff file(s): HANDOFF.md'
+        Assert-Contains $result.Report 'restored denied handoff file(s): HANDOFF.md'
+        Assert-Contains (Get-TestStatus $fixture.Ticket) '?? HANDOFF.md'
+
+        Remove-SyncFixture $fixture
+        $fixture = New-SyncFixture -Move conflict
+        $handoff = Join-Path $fixture.Ticket 'HANDOFF.md'
+        Write-TestBytes -Path $handoff -Text "# conflict handoff`n"
+        $output = & $script:PwshPath -NoProfile -File $script:IpeEntryPath Sync-Integration -Worktree $fixture.Ticket -Integration $fixture.Repo -ConfigPath $fixture.Config 2>&1
+        Assert-Equal 3 $LASTEXITCODE
+        Assert-Equal "# conflict handoff`n" ([System.IO.File]::ReadAllText($handoff))
+        Assert-Contains (($output | ForEach-Object { "$_" }) -join "`n") 'HANDOFF.md'
+        Write-TestBytes -Path (Join-Path $fixture.Ticket 'src\a.txt') -Text "a from both`n"
+        Invoke-TestGit -Repo $fixture.Ticket -Arguments @('add', 'src/a.txt') | Out-Null
+        $continued = Invoke-TestSync -Fixture $fixture -Continue
+        Assert-Equal 0 $continued.ExitCode
+        Assert-Equal "# conflict handoff`n" ([System.IO.File]::ReadAllText($handoff))
+        Assert-Contains $continued.Report 'restored denied handoff file(s): HANDOFF.md'
     }
     finally
     {

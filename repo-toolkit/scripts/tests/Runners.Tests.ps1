@@ -77,7 +77,7 @@ function Install-ProcessSeam
                 [string]$LogPath, [hashtable]$Environment, [switch]$CaptureBytes
             )
 
-            $call = [pscustomobject]@{ FilePath = $FilePath; Arguments = [string[]]$ArgumentList; LogPath = $LogPath; TimeoutSeconds = $TimeoutSeconds }
+            $call = [pscustomobject]@{ FilePath = $FilePath; Arguments = [string[]]$ArgumentList; WorkingDirectory = $WorkingDirectory; LogPath = $LogPath; TimeoutSeconds = $TimeoutSeconds }
             $global:IpeProcessTest.Calls.Add($call)
             if ($LogPath)
             {
@@ -1283,6 +1283,36 @@ function Test-FullCheckBuildErrorStopsBeforeTests
     finally
     {
         Remove-RunnerTree $fixture
+    }
+}
+
+function Test-PlaywrightUsesThePowerShellContractAndConfiguredProcessSeam
+{
+    Import-IpeForTest
+    Install-ProcessSeam
+    $root = New-TempDir
+    $configDir = New-TempDir
+    try
+    {
+        $scriptPath = Join-Path $root 'Run-WebE2E.ps1'
+        Write-TestBytes -Path $scriptPath -Text "param([string]`$Filter)`n"
+        $config = New-TestConfig -Directory $configDir -Overrides @{ UseSubst = '$false' }
+        $global:IpeProcessTest = @{ Calls = [System.Collections.Generic.List[object]]::new() }
+        $result = Invoke-Playwright -Worktree $root -Script $scriptPath -Filter 'smoke' -WorkingDirectory $root -TimeoutSeconds 17 -Tag 'pw' -ConfigPath $config
+        Assert-Equal 0 $result.ExitCode
+        Assert-Equal 1 $global:IpeProcessTest.Calls.Count
+        Assert-Equal $script:PwshPath $global:IpeProcessTest.Calls[0].FilePath
+        Assert-Equal @('-NoProfile', '-File', $scriptPath, '-Filter', 'smoke') $global:IpeProcessTest.Calls[0].Arguments
+        Assert-Equal 17 $global:IpeProcessTest.Calls[0].TimeoutSeconds
+        Assert-Equal (Join-Path $root '.ipe-logs\pw-playwright.log') $global:IpeProcessTest.Calls[0].LogPath
+        Assert-Contains ($result.Report -join "`n") "playwright $scriptPath filter 'smoke'"
+        Assert-Contains $result.Report "log: $(Join-Path $root '.ipe-logs\pw-playwright.log')"
+    }
+    finally
+    {
+        Remove-Variable -Name IpeProcessTest -Scope Global -ErrorAction SilentlyContinue
+        Remove-TempDir $root
+        Remove-TempDir $configDir
     }
 }
 

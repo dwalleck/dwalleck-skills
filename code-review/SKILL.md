@@ -123,13 +123,14 @@ before W1.
   `~/.local/state/kiro-code-review/runs/<repo>-<target>-<stamp>/` (absolute
   path; outside the reviewed repository). Write `diff.patch` (and
   `diff.full.patch` when a scope filter ran), `pr.json` for a PR,
-  `instructions.md` (the extra free text, or `None.`), and `params.json`.
+  `instructions.md` (the extra free text, or `None.`), `context.md` (the short
+  bounded impact/reviewer context), and `params.json`.
 - **W2 — Install.** Resolve the absolute `KIRO_HOME` once using `references/workflow-route.md` (falling back to `~/.kiro`). Compare `<skill_dir>/assets/workflows/*.workflow.json` with `<kiro_home>/workflows/` and `<skill_dir>/assets/agents/*.json` with `<kiro_home>/agents/`; copy what is missing or different. If the workflow cannot find an installed agent, diagnose a different Kiro home before asking for a restart.
 - **W3 — Launch** `run_workflow` with `workflowPath` set to the absolute path
   of `<kiro_home>/workflows/code-review-8.workflow.json` (medium, high) or
-  `<kiro_home>/workflows/code-review-10.workflow.json` (max), passing the ten
-  string inputs: `skill_dir`, `run_dir`, `repo_dir`, `diff_path`,
-  `instructions_path`, `level`, `level_intro`, `verify_policy` (after
+  `<kiro_home>/workflows/code-review-10.workflow.json` (max), passing the eleven
+  string inputs: `skill_dir`, `run_dir`, `repo_dir`, `diff_path`, `instructions_path`,
+  `context_path`, `level`, `level_intro`, `verify_policy` (after
   `--verify`), `candidate_cap`, `findings_cap` (after `--max-findings`).
 - **W4 — Hand off.** `run_workflow` returns at once. Reply in one short
   message that the review is running in the background, with the workflow id
@@ -163,16 +164,18 @@ and finish only the remaining phases in context, as that file describes.
 1. **Dispatch 1 — finders.** Read `references/finder-rules.md` and the
    level's angle files. Start one general-purpose sub-agent per angle with
    `invoke_sub_agent`, all in one parallel dispatch with no dependencies
-   between them. Each prompt holds: the level intro line; the diff text (if it
-   is too large to paste, the path of a file holding it, or the exact diff
-   command and target — every finder must review the same diff, so never let
-   a finder pick its own target); the user's extra instructions; the text of
+   between them. Each prompt holds: the level intro line; the absolute diff path;
+   the short bounded context path; the user's extra instructions; the text of
    `references/finder-rules.md`; the text of exactly one angle file; and the
    candidate cap.
 2. **Dedup** the pooled candidates by `references/dedup.md`.
-3. **Dispatch 2 — verifiers.** Read `references/verify.md` and run one
-   verifier sub-agent per deduplicated candidate, under the policy in effect.
-   If no candidates remain, skip this step.
+3. **Dispatch 2 - verifiers.** Read `references/verify.md` and run one
+   verifier sub-agent per deduplicated candidate, in sequential batches of
+   exactly four (the final batch may be smaller). Each worker judges one
+   candidate; wait for a batch before starting the next. If a worker fails or
+   returns no clear vote, judge that candidate once in context and record the
+   incomplete result. Never omit a candidate. If no candidates remain, skip
+   this step.
 4. **Dispatch 3 — sweep (max only).** Read `references/gap-sweep.md` and run
    one fresh sweep sub-agent with the current list.
 

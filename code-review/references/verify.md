@@ -5,8 +5,12 @@ For each deduplicated candidate, run **one verifier** subagent: give it the
 diff (or the exact diff command), the relevant file(s), and the candidate, and
 have it return exactly one of **CONFIRMED / PLAUSIBLE / REFUTED**. One
 verifier judges one candidate — never hand several candidates to one verifier.
-Dispatch all verifiers in parallel in one dispatch; if the session limits how
-many subagents run at once, run them in batches, still one candidate each.
+Dispatch verifiers in sequential batches of exactly **four** candidates. Start
+the candidates in a batch together, wait for the batch, then start the next;
+the final batch may contain fewer than four. If a verifier cannot start, times
+out or returns no clear vote, record the incomplete attempt and judge that
+candidate once in the verify step. Keep one verdict per candidate and never
+silently drop an incomplete candidate.
 
 ### Verifier prompt
 

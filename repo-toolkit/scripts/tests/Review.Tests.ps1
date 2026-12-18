@@ -118,6 +118,15 @@ function Test-PrepareReviewWritesAFullMediumReview
         Assert-Contains $instructions "Integration base: $($fixture.Base). Reviewed head: $($fixture.Head). Source tree: $($fixture.Repo)."
         Assert-Contains $instructions 'Scope: ticket 01 criteria.'
         Assert-Contains $instructions 'Challenge the impact note against affected callers and requirements'
+        $contextPath = Join-Path $runDir 'context.md'
+        Assert-True (Test-Path -LiteralPath $contextPath -PathType Leaf) 'no bounded context'
+        $context = [System.IO.File]::ReadAllText($contextPath)
+        Assert-Contains $context "source_tree: $($fixture.Repo)"
+        Assert-Contains $context "base_sha: $($fixture.Base)"
+        Assert-Contains $context "head_sha: $($fixture.Head)"
+        Assert-Contains $context "diff_path: $(Join-Path $runDir 'diff.patch')"
+        Assert-Contains $context "rules_path: $($fixture.Rules)"
+        Assert-NotContains $context 'Rules version:' 'the bounded context copied orchestration rules'
 
         $params = Read-TestJson (Join-Path $runDir 'params.json')
         Assert-Equal 'code-review-8' $params.recipe
@@ -129,6 +138,7 @@ function Test-PrepareReviewWritesAFullMediumReview
         Assert-Equal 'branch' $params.target_kind
         Assert-Equal $fixture.Base $params.base_sha
         Assert-Equal $fixture.Head $params.head_sha
+        Assert-Equal (Join-Path $runDir 'context.md') $params.context_path
         Assert-Equal 2 $params.diff.files_total
         Assert-Equal $null $params.diff.full_path
         Assert-Equal $null $params.escalation
@@ -140,7 +150,7 @@ function Test-PrepareReviewWritesAFullMediumReview
         Assert-Equal "code-review-medium-$($fixture.RepoName)-t01" $launch.runLabel
         Assert-Equal 'claude-test-model' $launch.modelId
         $names = @($launch.inputs.PSObject.Properties.Name)
-        Assert-Equal @('skill_dir', 'run_dir', 'repo_dir', 'diff_path', 'instructions_path', 'level', 'level_intro', 'verify_policy', 'candidate_cap', 'findings_cap') $names
+        Assert-Equal @('skill_dir', 'run_dir', 'repo_dir', 'diff_path', 'instructions_path', 'context_path', 'level', 'level_intro', 'verify_policy', 'candidate_cap', 'findings_cap') $names
         foreach ($property in $launch.inputs.PSObject.Properties)
         {
             Assert-True ($property.Value -is [string]) "input $($property.Name) is not a string"
@@ -196,6 +206,44 @@ function Test-PrepareReviewExcludeFiltersTheDiff
     }
     finally
     {
+        Remove-ReviewFixture $fixture
+    }
+}
+
+function Test-PrepareReviewUsesConfiguredFilterTimeout
+{
+    Import-IpeForTest
+    $fixture = New-ReviewFixture
+    try
+    {
+        $timeoutCalls = [System.Collections.Generic.List[int]]::new()
+        $originalProcess = & (Get-Module ipe) { (Get-Command Invoke-IpeProcess -CommandType Function).ScriptBlock }
+        & (Get-Module ipe) {
+            param($original)
+            $script:ReviewOriginalProcess = $original
+            function script:Invoke-IpeProcess
+            {
+                param([string]$FilePath, [string[]]$ArgumentList, [string]$WorkingDirectory, [int]$TimeoutSeconds, [string]$LogPath, [hashtable]$Environment, [switch]$CaptureBytes)
+                if ($FilePath -eq 'uv')
+                {
+                    $global:ReviewFilterTimeoutCalls.Add($TimeoutSeconds)
+                    return [pscustomobject]@{ ExitCode = 0; TimedOut = $false; ElapsedSeconds = 0.1; StdOut = 'kept 1 of 2 files'; StdErr = ''; LogPath = $LogPath }
+                }
+
+                $bound = @{ FilePath = $FilePath; ArgumentList = $ArgumentList; WorkingDirectory = $WorkingDirectory; TimeoutSeconds = $TimeoutSeconds; LogPath = $LogPath; Environment = $Environment; CaptureBytes = $CaptureBytes }
+                return & $script:ReviewOriginalProcess @bound
+            }
+        } $originalProcess
+        $global:ReviewFilterTimeoutCalls = $timeoutCalls
+        $timeouts = '@{ BuildSeconds = 60; XunitSeconds = 60; TunitSeconds = 60; TunitInner = ''1m''; FormatSeconds = 60; GitSeconds = 60; SubstSeconds = 30; SqlStartSeconds = 30; SqlProbeSeconds = 5; CleanupSeconds = 300; FocusedSeconds = 60; MutationHangSeconds = 30; ReviewFilterSeconds = 17 }'
+        $configPath = New-TestConfig -Directory $fixture.Dir -Overrides @{ Review = "@{ Exclude = @('*package-lock.json'); Instructions = @() }"; Timeouts = $timeouts }
+        $result = Invoke-TestPrepareReview -Fixture $fixture -Arguments @{ Base = $fixture.Base; Head = $fixture.Head; Label = 'timeout'; Scope = 'ticket'; ConfigPath = $configPath }
+        Assert-Equal 0 $result.ExitCode
+        Assert-Equal @(17) @($timeoutCalls)
+    }
+    finally
+    {
+        Remove-Variable -Name ReviewFilterTimeoutCalls -Scope Global -ErrorAction SilentlyContinue
         Remove-ReviewFixture $fixture
     }
 }
@@ -257,8 +305,14 @@ function Test-PrepareReviewPreparesABoundedRepairInsideTheFileSet
         Assert-Equal (Join-Path $fixture.KiroHome 'workflows\code-review-repair.workflow.json') $launch.workflowPath
         Assert-Equal "code-review-repair-$($fixture.RepoName)-r1" $launch.runLabel
         Assert-Equal 'claude-test-model' $launch.modelId
-        Assert-Equal @('skill_dir', 'run_dir', 'repo_dir', 'assignment_path') @($launch.inputs.PSObject.Properties.Name)
+        Assert-Equal @('skill_dir', 'run_dir', 'repo_dir', 'assignment_path', 'context_path') @($launch.inputs.PSObject.Properties.Name)
         Assert-Equal (Join-Path $runDir 'assignment.md') $launch.inputs.assignment_path
+        Assert-Equal (Join-Path $runDir 'context.md') $launch.inputs.context_path
+        $context = [System.IO.File]::ReadAllText((Join-Path $runDir 'context.md'))
+        Assert-Contains $context "repair_patch_path: $(Join-Path $runDir 'repair.patch')"
+        Assert-Contains $context "patch_sha256: $hash"
+        Assert-Contains $context 'finding_ids: medium-1:C1, medium-1:C2'
+        Assert-NotContains $context 'Rules version:' 'the repair context copied orchestration rules'
         Assert-True (@($result.Report | Where-Object { $_ -like 'ledger note: review r1: bounded repair review of medium-1:C1, medium-1:C2*' }).Count -eq 1) "ledger note: $($result.Report -join ' | ')"
 
         # A dirty tracked file blocks the bounded review.
