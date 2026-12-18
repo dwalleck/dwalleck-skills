@@ -407,6 +407,17 @@ function Get-FreeTestDriveLetter
             }
         })
 
+    # Under the parallel self-test runner each worker is handed a 0-based index and the worker count via env vars.
+    # Keep only letters whose fixed residue class ((90 - code) % count) equals this worker's index, so two concurrent
+    # workers draw from pairwise-disjoint bands and can never pick (and subst) the same letter. Absent the env vars
+    # (sequential mode, single-file-in-process, any non-worker caller) count defaults to 1 and the filter is a no-op.
+    $index = if ($env:IPE_SELFTEST_DRIVE_INDEX) { [int]$env:IPE_SELFTEST_DRIVE_INDEX } else { 0 }
+    $count = if ($env:IPE_SELFTEST_DRIVE_COUNT) { [int]$env:IPE_SELFTEST_DRIVE_COUNT } else { 1 }
+    if ($count -gt 1)
+    {
+        $free = @($free | Where-Object { ((90 - [int][char]$_) % $count) -eq $index })
+    }
+
     if ($free.Count -eq 0)
     {
         throw 'no free drive letter for the test'

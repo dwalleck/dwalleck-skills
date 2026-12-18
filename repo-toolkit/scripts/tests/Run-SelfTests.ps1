@@ -3,7 +3,7 @@
 # Usage: pwsh -NoProfile -File Run-SelfTests.ps1 [-Name <wildcard>] [-Sequential]   (exit 0 = all selected tests passed)
 # By default, test files run in parallel (one pwsh process per file). Pass -Sequential to run all tests in a single
 # process, which is easier to debug. When -Name matches tests in only one file, that file runs in-process regardless.
-param([string]$Name = '*', [switch]$Sequential, [string]$_WorkerFile)
+param([string]$Name = '*', [switch]$Sequential, [string]$_WorkerFile, [int]$_WorkerIndex = 0, [int]$_WorkerCount = 1)
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -13,6 +13,10 @@ $ErrorActionPreference = 'Stop'
 # --- Worker mode: run tests from a single file and exit. ---
 if ($_WorkerFile)
 {
+    # Give this worker a disjoint band of drive letters (see Get-FreeTestDriveLetter) so parallel workers never
+    # choose the same subst letter.
+    $env:IPE_SELFTEST_DRIVE_INDEX = $_WorkerIndex
+    $env:IPE_SELFTEST_DRIVE_COUNT = $_WorkerCount
     foreach ($f in (Get-ChildItem -LiteralPath $PSScriptRoot -Filter '*.Tests.ps1'))
     {
         . $f.FullName
@@ -143,15 +147,18 @@ $total = [System.Diagnostics.Stopwatch]::StartNew()
 Write-Output ('parallel: {0} file(s), {1} test(s)' -f $filesWithTests.Count, $tests.Count)
 
 $workers = [System.Collections.Generic.List[object]]::new()
+$workerIndex = 0
 foreach ($file in $filesWithTests)
 {
     $label = [System.IO.Path]::GetFileNameWithoutExtension($file) -replace '\.Tests$', ''
     $outFile = Join-Path $tempDir "$label.out"
     $errFile = Join-Path $tempDir "$label.err"
-    $arguments = @('-NoProfile', '-File', $selfPath, '-Name', $Name, '-_WorkerFile', $file)
+    $arguments = @('-NoProfile', '-File', $selfPath, '-Name', $Name, '-_WorkerFile', $file,
+        '-_WorkerIndex', $workerIndex, '-_WorkerCount', $filesWithTests.Count)
     $proc = Start-Process -FilePath $pwsh -ArgumentList $arguments -PassThru -WindowStyle Hidden `
         -RedirectStandardOutput $outFile -RedirectStandardError $errFile
     $workers.Add([pscustomobject]@{ Label = $label; File = $file; Process = $proc; OutFile = $outFile; ErrFile = $errFile; Watch = [System.Diagnostics.Stopwatch]::StartNew() })
+    $workerIndex++
 }
 
 # Wait for all workers to finish.
