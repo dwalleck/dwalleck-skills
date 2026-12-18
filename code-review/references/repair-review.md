@@ -25,7 +25,7 @@ is unavailable, stop and report that the repair gate is unproven.
 On the workflow route, launch the `code-review-repair` recipe with the inputs `skill_dir`, `run_dir`, `repo_dir` and
 `assignment_path`. `assignment.md` lists the prior report, the pinned repair diff, rules, requirements, evidence, the
 exact IDs, base and head, and the patch hash. repo-toolkit's `Prepare-Review` writes the run folder and prints the
-call.
+call; for an escalated repair it prepares the full review and this run together and prints both calls.
 
 ## Reviewer assignment and result
 

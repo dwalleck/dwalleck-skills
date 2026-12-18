@@ -110,7 +110,8 @@ line came from a retro of an earlier run. The rules file is the single source of
 - A repair review's scope is the bounded reviewer's job. Never tell angle finders of a full review to re-verify repairs.
 - `Prepare-Review` (`ipe.ps1 help Prepare-Review`) carries this out: with `-PriorRunDir` it prepares the bounded review,
   it refuses a full review of a repair without `-Full -Escalation <condition>`, and it checks conditions (a) and (c).
-  Condition (b) is root's judgment and needs `-EscalationNote`.
+  Condition (b) is root's judgment and needs `-EscalationNote`. An escalated preparation writes the full review and the
+  bounded review together. A fix that merged the integration tip counts as (c), and its full review starts at that tip.
 - A review is converged only when every blocker has an independent resolution and no new blocker remains. Deferred
   findings retain their disposition and do not disappear from the ledger.
 

@@ -101,8 +101,8 @@ Root's own launch, not a subagent prompt. Prepare it with `Prepare-Review` (`ipe
 - Full review: `-Worktree -Base -Head -Label -Scope -Ticket -Spec -Rules -ImpactNote -Evidence`, all paths absolute.
   `-ImpactNote` is the change-impact note itself, not a whole handoff.
 - Repair review: add `-PriorRunDir -PriorReport -FindingIds`; it prepares the bounded `code-review-repair` run.
-- Escalated repair: add `-Full -Escalation <condition>` (rules file "Implementation and repairs"), launch the full review
-  it prepares, launch the bounded repair review too, and record the ledger note it prints.
+- Escalated repair: add `-Full -Escalation <condition>` (rules file "Implementation and repairs"). It prepares the full
+  review and the bounded repair review together; launch both calls it prints and record the ledger note it prints.
 
 `Prepare-Review` writes this `instructions.md` for a full review:
 

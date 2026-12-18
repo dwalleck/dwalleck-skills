@@ -230,7 +230,16 @@ function Test-StateCardWithThirtyLongDecisionsStaysUnderTheLimitAndKeepsTheShas
             }
 
             Assert-True ($length -le $max) "card with -MaxChars $max printed $length characters"
-            Assert-Equal "$([char]0x2026) card truncated; read the ledger" $lines[-1]
+            $marker = [array]::IndexOf([string[]]$lines, "$([char]0x2026) card truncated; read the ledger")
+            Assert-True ($marker -ge 0) "card with -MaxChars $max has no truncation marker"
+            if ($max -eq 1200)
+            {
+                # The handoff line and the re-read list are kept after the marker; ticket lines are cut first.
+                $reread = [array]::IndexOf([string[]]$lines, 'Re-read in full before acting:')
+                Assert-True ($reread -gt $marker) "card with -MaxChars 1200 lost the re-read list: $($lines -join ' | ')"
+                Assert-True ($lines[$marker + 1].StartsWith('handoff: ', [System.StringComparison]::Ordinal)) "the handoff line does not follow the marker: $($lines -join ' | ')"
+            }
+
             $text = $lines -join "`n"
             foreach ($sha in @($script:CardBaseSha, $script:CardTipSha, $script:CardHeadSha))
             {

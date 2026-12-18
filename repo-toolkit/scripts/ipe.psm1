@@ -7313,7 +7313,8 @@ function Get-IpeStateCardSection
 function New-IpeStateCard
 {
     # The state card lines for a registered run, at most MaxChars (Get-IpeCardLength). Over the limit it drops the
-    # decision summaries, then keeps only the last workflow per ticket, then cuts whole lines and ends with a marker.
+    # decision summaries, then keeps only the last workflow per ticket, then cuts whole ticket and decision lines,
+    # keeping a marker, the handoff line and the re-read list at the end.
     param([Parameter(Mandatory)][object]$Run, [Parameter(Mandatory)][string]$Session, [Parameter(Mandatory)][int]$MaxChars)
 
     $info = Read-IpeText -Path $Run.ledger
@@ -7394,7 +7395,7 @@ function New-IpeStateCard
         $version = [regex]::Match($rulesText, '(?m)^Rules version:[ \t]*(.+?)[ \t]*\r?$')
         $model = [regex]::Match($rulesText, '(?m)^Model:[ \t]*`?([^`\r\n]+?)`?[ \t]*\r?$')
         $versionText = if ($version.Success) { $version.Groups[1].Value } else { 'not found' }
-        $modelText = if ($model.Success) { $model.Groups[1].Value } else { 'not set' }
+        $modelText = if ($model.Success -and $model.Groups[1].Value -notmatch '^<.*>$') { $model.Groups[1].Value } else { 'not set' }
         $rulesLine = "rules: $($Run.rules) (Rules version: $versionText; Model: $modelText)"
     }
 
@@ -7461,6 +7462,7 @@ function New-IpeStateCard
             }
         }
 
+        $tailStart = $lines.Count
         $lines.Add($handoffLine)
         $lines.Add('Re-read in full before acting:')
         $lines.Add("- $($Run.rules)")
@@ -7476,6 +7478,26 @@ function New-IpeStateCard
         {
             return , [string[]]$lines.ToArray()
         }
+    }
+
+    # The handoff line and the re-read list are reserved, so the cut removes ticket and decision lines first.
+    $tail = [string[]](@($script:StateCardTruncated) + @($lines | Select-Object -Skip $tailStart))
+    $tailLength = Get-IpeCardLength -Lines $tail
+    if ($tailLength -le $MaxChars)
+    {
+        $kept = [System.Collections.Generic.List[string]]::new()
+        foreach ($line in @($lines | Select-Object -First $tailStart))
+        {
+            if ((Get-IpeCardLength -Lines ([string[]]@($kept.ToArray()) + $line)) + $tailLength -gt $MaxChars)
+            {
+                break
+            }
+
+            $kept.Add($line)
+        }
+
+        $kept.AddRange($tail)
+        return , [string[]]$kept.ToArray()
     }
 
     $kept = [System.Collections.Generic.List[string]]::new()
@@ -8355,7 +8377,8 @@ function Prepare-Review
     if (-not $modelId -and $Rules)
     {
         $modelMatch = [regex]::Match([System.IO.File]::ReadAllText($Rules), '(?m)^Model:[ \t]*`?([^`\r\n]+?)`?[ \t]*\r?$')
-        if ($modelMatch.Success)
+        # A '<model id>' left from the RULES-BASE template counts as no model.
+        if ($modelMatch.Success -and $modelMatch.Groups[1].Value.Trim() -notmatch '^<.*>$')
         {
             $modelId = $modelMatch.Groups[1].Value.Trim()
         }
@@ -8371,6 +8394,7 @@ function Prepare-Review
     $reviewedFiles = [string[]]@()
     $baseReasons = [System.Collections.Generic.List[string]]::new()
     $repairNames = [string[]]@()
+    $mergedTip = $null
     $escalationDetail = $null
     if ($isRepair)
     {
@@ -8401,12 +8425,32 @@ function Prepare-Review
 
         $reviewedFiles = [string[]]@($priorFiles | Sort-Object)
         $repairNames = [string[]]@((Invoke-Git -Worktree $Worktree -Arguments @('-c', 'core.quotepath=off', 'diff', '--name-only', '--no-renames', "$baseSha..$headSha")).Lines | Where-Object { $_ })
-        $outside = [string[]]@($repairNames | Where-Object { -not (Test-IpeReviewExcluded -Path $_ -Patterns $excludes) -and -not $priorFiles.Contains($_) })
         $ancestor = Invoke-Git -Worktree $Worktree -Arguments @('merge-base', '--is-ancestor', $baseSha, $headSha) -AllowExitCodes @(0, 1)
         if ($ancestor.ExitCode -eq 1)
         {
             $baseReasons.Add("base $baseSha is not an ancestor of head $headSha")
         }
+
+        # A fix that ends with Sync-Integration merges the integration tip: that is condition (c), and the files only
+        # the merge brought in are not the repair's.
+        $merges = Invoke-Git -Worktree $Worktree -Arguments @('rev-list', '--merges', '--first-parent', "$baseSha..$headSha")
+        foreach ($mergeSha in @($merges.Lines | ForEach-Object { $_.Trim() } | Where-Object { $_ }))
+        {
+            $tip = (Invoke-Git -Worktree $Worktree -Arguments @('rev-parse', "$mergeSha^2")).Lines[0].Trim()
+            $contained = Invoke-Git -Worktree $Worktree -Arguments @('merge-base', '--is-ancestor', $tip, $baseSha) -AllowExitCodes @(0, 1)
+            if ($contained.ExitCode -eq 0)
+            {
+                continue
+            }
+
+            $mergedTip = $tip
+            $ownNames = [System.Collections.Generic.HashSet[string]]::new([string[]]@((Invoke-Git -Worktree $Worktree -Arguments @('-c', 'core.quotepath=off', 'diff', '--name-only', '--no-renames', "$mergedTip..$headSha")).Lines | Where-Object { $_ }), [System.StringComparer]::Ordinal)
+            $repairNames = [string[]]@($repairNames | Where-Object { $ownNames.Contains($_) })
+            $baseReasons.Add("merge $mergeSha brings integration tip $mergedTip into the repair range")
+            break
+        }
+
+        $outside = [string[]]@($repairNames | Where-Object { -not (Test-IpeReviewExcluded -Path $_ -Patterns $excludes) -and -not $priorFiles.Contains($_) })
 
         $priorHead = [string](Get-IpeJsonValue $priorParams 'head_sha')
         if ($priorHead -and $priorHead -ne $baseSha)
@@ -8466,8 +8510,9 @@ function Prepare-Review
         }
     }
 
-    $bounded = $isRepair -and -not $Full
-    if ($bounded)
+    # An escalated repair gets the full review and the bounded review of its IDs, so -Full prepares both runs.
+    $passes = [string[]]@(if (-not $isRepair) { 'full' } elseif ($Full) { 'full'; 'bounded' } else { 'bounded' })
+    if ($passes -contains 'bounded')
     {
         if (-not $repoMatchesHead)
         {
@@ -8487,252 +8532,294 @@ function Prepare-Review
     }
 
     $stamp = [System.DateTime]::UtcNow.ToString('yyyyMMddTHHmmssZ', [System.Globalization.CultureInfo]::InvariantCulture)
-    $kind = if ($bounded) { 'repair' } else { 'branch' }
-    $runDir = Join-Path $StateRoot "$repo-$kind-$Label-$stamp"
-    if (Test-Path -LiteralPath $runDir)
-    {
-        throw (New-IpeErrorRecord -ErrorId 'Ipe.BadArguments' -Message "run folder $runDir already exists" -Category ResourceExists)
-    }
-
     $orNone = { param($Value) if ($Value) { $Value } else { 'None' } }
     $evidenceText = if ($Evidence.Count -gt 0) { $Evidence -join '; ' } else { 'None' }
     $scopeText = $Scope.Trim().TrimEnd('.')
-    [void][System.IO.Directory]::CreateDirectory($runDir)
+    # After an integration merge the full review diffs against the merged tip and the repair patch keeps only the
+    # repair's own files, so neither covers other tickets' merged changes.
+    $diffBase = if ($mergedTip) { $mergedTip } else { $baseSha }
+    $diff12 = $diffBase.Substring(0, 12)
+    $repairPaths = if ($mergedTip) { [string[]](@('--') + $repairNames) } else { [string[]]@() }
+    $runs = [System.Collections.Generic.List[object]]::new()
     try
     {
-        if ($bounded)
+        foreach ($pass in $passes)
         {
-            $patch = Join-Path $runDir 'repair.patch'
-            [void](Invoke-Git -Worktree $Worktree -Arguments @('diff', '--no-ext-diff', '--no-textconv', '--no-color', "--output=$patch", "$baseSha..$headSha"))
-            $total = Get-IpeDiffFileCount -PatchPath $patch
-            $kept = $total
-            $patchHash = (Get-FileHash -LiteralPath $patch -Algorithm SHA256).Hash.ToUpperInvariant()
-            $assignmentPath = Join-Path $runDir 'assignment.md'
-            $assignment = [System.Collections.Generic.List[string]]::new()
-            $assignment.Add("# Repair review assignment: $Label")
-            $assignment.Add('')
-            $assignment.Add("Follow $SkillDir\references\repair-review.md (`"Reviewer assignment and result`") for every ID below.")
-            $assignment.Add('')
-            $assignment.Add("- Prior report: $PriorReport")
-            $assignment.Add("- Prior review run: $PriorRunDir")
-            $assignment.Add("- Repair diff: $patch (git diff $baseSha..$headSha)")
-            $assignment.Add("- Patch SHA-256: $patchHash")
-            $assignment.Add("- Base: $baseSha")
-            $assignment.Add("- Repaired head: $headSha")
-            $assignment.Add("- Source tree: $Worktree")
-            $assignment.Add("- Rules: $(& $orNone $Rules)")
-            $assignment.Add("- Ticket: $(& $orNone $Ticket)")
-            $assignment.Add("- Spec: $(& $orNone $Spec)")
-            $assignment.Add("- Impact note: $(& $orNone $ImpactNote)")
-            $assignment.Add("- Evidence: $evidenceText")
-            $assignment.Add("- Scope: $scopeText.")
-            $assignment.Add('')
-            $assignment.Add('## Finding IDs')
-            $assignment.Add('')
-            foreach ($id in $FindingIds)
+            $bounded = $pass -eq 'bounded'
+            $kind = if ($bounded) { 'repair' } else { 'branch' }
+            $runDir = Join-Path $StateRoot "$repo-$kind-$Label-$stamp"
+            if (Test-Path -LiteralPath $runDir)
             {
-                $assignment.Add("- $id")
+                throw (New-IpeErrorRecord -ErrorId 'Ipe.BadArguments' -Message "run folder $runDir already exists" -Category ResourceExists)
             }
 
-            if ($extraInstructions.Count -gt 0)
+            [void][System.IO.Directory]::CreateDirectory($runDir)
+            $run = [pscustomobject]@{ RunDir = $runDir; Recipe = $null; LaunchPath = $null; LaunchText = $null; Kept = 0; Total = 0; LedgerNote = $null }
+            $runs.Add($run)
+            if ($bounded)
             {
+                $patch = Join-Path $runDir 'repair.patch'
+                [void](Invoke-Git -Worktree $Worktree -Arguments (@('diff', '--no-ext-diff', '--no-textconv', '--no-color', "--output=$patch", "$baseSha..$headSha") + $repairPaths))
+                $total = Get-IpeDiffFileCount -PatchPath $patch
+                $kept = $total
+                $patchHash = (Get-FileHash -LiteralPath $patch -Algorithm SHA256).Hash.ToUpperInvariant()
+                $patchSource = if ($mergedTip) { "git diff $baseSha..$headSha, limited to the $($repairNames.Count) files that also differ from merged integration tip $mergedTip" } else { "git diff $baseSha..$headSha" }
+                $assignmentPath = Join-Path $runDir 'assignment.md'
+                $assignment = [System.Collections.Generic.List[string]]::new()
+                $assignment.Add("# Repair review assignment: $Label")
                 $assignment.Add('')
-                $assignment.Add('## Also binding')
+                $assignment.Add("Follow $SkillDir\references\repair-review.md (`"Reviewer assignment and result`") for every ID below.")
                 $assignment.Add('')
-                foreach ($line in $extraInstructions)
+                $assignment.Add("- Prior report: $PriorReport")
+                $assignment.Add("- Prior review run: $PriorRunDir")
+                $assignment.Add("- Repair diff: $patch ($patchSource)")
+                $assignment.Add("- Patch SHA-256: $patchHash")
+                $assignment.Add("- Base: $baseSha")
+                $assignment.Add("- Repaired head: $headSha")
+                $assignment.Add("- Source tree: $Worktree")
+                $assignment.Add("- Rules: $(& $orNone $Rules)")
+                $assignment.Add("- Ticket: $(& $orNone $Ticket)")
+                $assignment.Add("- Spec: $(& $orNone $Spec)")
+                $assignment.Add("- Impact note: $(& $orNone $ImpactNote)")
+                $assignment.Add("- Evidence: $evidenceText")
+                $assignment.Add("- Scope: $scopeText.")
+                $assignment.Add('')
+                $assignment.Add('## Finding IDs')
+                $assignment.Add('')
+                foreach ($id in $FindingIds)
                 {
-                    $assignment.Add($line)
-                }
-            }
-
-            Write-IpeReviewFile -Path $assignmentPath -Text (($assignment -join "`n") + "`n")
-            $params = [ordered]@{
-                recipe = $script:ReviewRepairRecipe
-                level = 'repair'
-                target_kind = 'repair'
-                target_label = "$Label ($base12..$head12)"
-                repo_dir = $Worktree
-                repo_matches_head = $repoMatchesHead
-                base_sha = $baseSha
-                head_sha = $headSha
-                patch_path = $patch
-                patch_sha256 = $patchHash
-                finding_ids = [string[]]@($FindingIds)
-                prior_report = $PriorReport
-                prior_run_dir = $PriorRunDir
-                outside_files = $outside
-                reviewed_files = $reviewedFiles
-                notes = [string[]]@("Diff base: $baseSha.")
-                created_utc = $stamp
-            }
-            $recipeName = $script:ReviewRepairRecipe
-            $inputs = [ordered]@{
-                skill_dir = $SkillDir
-                run_dir = $runDir
-                repo_dir = $Worktree
-                assignment_path = $assignmentPath
-            }
-            $runLabel = "code-review-repair-$repo-$Label"
-            $ledgerNote = "review ${Label}: bounded repair review of $($FindingIds -join ', ') prepared at $runDir ($base12..$head12, patch SHA-256 $patchHash); no escalation condition applied."
-        }
-        else
-        {
-            $levelData = Get-IpeReviewLevel -SkillDir $SkillDir -Level $Level
-            $policy = if ($VerifyPolicy) { $VerifyPolicy } else { $levelData.VerifyPolicy }
-            [void][System.IO.Directory]::CreateDirectory((Join-Path $runDir 'candidates'))
-            $patch = Join-Path $runDir 'diff.patch'
-            $fullPath = $null
-            $notes = [System.Collections.Generic.List[string]]::new()
-            $diffArguments = @('diff', '--no-ext-diff', '--no-textconv', '--no-color')
-            if ($excludes.Count -gt 0)
-            {
-                $fullPath = Join-Path $runDir 'diff.full.patch'
-                [void](Invoke-Git -Worktree $Worktree -Arguments ($diffArguments + @("--output=$fullPath", "$baseSha...$headSha")))
-                $total = Get-IpeDiffFileCount -PatchPath $fullPath
-                if ($total -eq 0)
-                {
-                    throw (New-IpeErrorRecord -ErrorId 'Ipe.BadArguments' -Message "the diff $baseSha...$headSha is empty; there is nothing to review" -Category InvalidArgument)
+                    $assignment.Add("- $id")
                 }
 
-                $filterArguments = [System.Collections.Generic.List[string]]::new()
-                foreach ($argument in @('run', '--no-project', 'python', (Join-Path $SkillDir 'scripts\filter-diff.py'), $fullPath, $patch))
+                if ($extraInstructions.Count -gt 0)
                 {
-                    $filterArguments.Add($argument)
+                    $assignment.Add('')
+                    $assignment.Add('## Also binding')
+                    $assignment.Add('')
+                    foreach ($line in $extraInstructions)
+                    {
+                        $assignment.Add($line)
+                    }
                 }
 
-                foreach ($glob in $excludes)
-                {
-                    $filterArguments.Add('--exclude')
-                    $filterArguments.Add($glob)
+                Write-IpeReviewFile -Path $assignmentPath -Text (($assignment -join "`n") + "`n")
+                $params = [ordered]@{
+                    recipe = $script:ReviewRepairRecipe
+                    level = 'repair'
+                    target_kind = 'repair'
+                    target_label = "$Label ($base12..$head12)"
+                    repo_dir = $Worktree
+                    repo_matches_head = $repoMatchesHead
+                    base_sha = $baseSha
+                    head_sha = $headSha
+                    patch_path = $patch
+                    patch_sha256 = $patchHash
+                    finding_ids = [string[]]@($FindingIds)
+                    prior_report = $PriorReport
+                    prior_run_dir = $PriorRunDir
+                    outside_files = $outside
+                    reviewed_files = $reviewedFiles
+                    notes = [string[]]@("Diff base: $baseSha.")
+                    created_utc = $stamp
+                    escalation = if ($Escalation) { $Escalation } else { $null }
                 }
-
-                $filter = Invoke-IpeProcess -FilePath 'uv' -ArgumentList $filterArguments.ToArray() -WorkingDirectory $runDir -TimeoutSeconds $script:ReviewFilterSeconds
-                $filterMatch = [regex]::Match([string]$filter.StdOut, 'kept (\d+) of (\d+) files')
-                if ($filter.TimedOut -or $filter.ExitCode -ne 0 -or -not $filterMatch.Success)
-                {
-                    throw (New-IpeErrorRecord -ErrorId 'Ipe.ReviewFilterFailed' -Message "filter-diff.py failed (exit $($filter.ExitCode), timed out $($filter.TimedOut)): $($filter.StdErr.Trim()) $($filter.StdOut.Trim())" -Category InvalidResult)
+                $recipeName = $script:ReviewRepairRecipe
+                $inputs = [ordered]@{
+                    skill_dir = $SkillDir
+                    run_dir = $runDir
+                    repo_dir = $Worktree
+                    assignment_path = $assignmentPath
                 }
-
-                $kept = [int]$filterMatch.Groups[1].Value
-                $total = [int]$filterMatch.Groups[2].Value
-                if ($kept -eq 0)
-                {
-                    throw (New-IpeErrorRecord -ErrorId 'Ipe.BadArguments' -Message "the excludes ($($excludes -join ', ')) removed all $total changed files; there is nothing to review" -Category InvalidArgument)
+                $runLabel = "code-review-repair-$repo-$Label"
+                $ledgerNote = if ($Escalation) {
+                    "Bounded repair review of the same IDs prepared at $runDir ($base12..$head12, patch SHA-256 $patchHash)."
+                } else {
+                    "review ${Label}: bounded repair review of $($FindingIds -join ', ') prepared at $runDir ($base12..$head12, patch SHA-256 $patchHash); no escalation condition applied."
                 }
-
-                $notes.Add("As you asked, the $($excludes -join ', ') files were excluded: $kept of $total changed files were reviewed.")
             }
             else
             {
-                [void](Invoke-Git -Worktree $Worktree -Arguments ($diffArguments + @("--output=$patch", "$baseSha...$headSha")))
-                $total = Get-IpeDiffFileCount -PatchPath $patch
-                $kept = $total
-                if ($total -eq 0)
+                $levelData = Get-IpeReviewLevel -SkillDir $SkillDir -Level $Level
+                $policy = if ($VerifyPolicy) { $VerifyPolicy } else { $levelData.VerifyPolicy }
+                [void][System.IO.Directory]::CreateDirectory((Join-Path $runDir 'candidates'))
+                $patch = Join-Path $runDir 'diff.patch'
+                $fullPath = $null
+                $notes = [System.Collections.Generic.List[string]]::new()
+                $diffArguments = @('diff', '--no-ext-diff', '--no-textconv', '--no-color')
+                if ($excludes.Count -gt 0)
                 {
-                    throw (New-IpeErrorRecord -ErrorId 'Ipe.BadArguments' -Message "the diff $baseSha...$headSha is empty; there is nothing to review" -Category InvalidArgument)
+                    $fullPath = Join-Path $runDir 'diff.full.patch'
+                    [void](Invoke-Git -Worktree $Worktree -Arguments ($diffArguments + @("--output=$fullPath", "$diffBase...$headSha")))
+                    $total = Get-IpeDiffFileCount -PatchPath $fullPath
+                    if ($total -eq 0)
+                    {
+                        throw (New-IpeErrorRecord -ErrorId 'Ipe.BadArguments' -Message "the diff $diffBase...$headSha is empty; there is nothing to review" -Category InvalidArgument)
+                    }
+
+                    $filterArguments = [System.Collections.Generic.List[string]]::new()
+                    foreach ($argument in @('run', '--no-project', 'python', (Join-Path $SkillDir 'scripts\filter-diff.py'), $fullPath, $patch))
+                    {
+                        $filterArguments.Add($argument)
+                    }
+
+                    foreach ($glob in $excludes)
+                    {
+                        $filterArguments.Add('--exclude')
+                        $filterArguments.Add($glob)
+                    }
+
+                    $filter = Invoke-IpeProcess -FilePath 'uv' -ArgumentList $filterArguments.ToArray() -WorkingDirectory $runDir -TimeoutSeconds $script:ReviewFilterSeconds
+                    $filterMatch = [regex]::Match([string]$filter.StdOut, 'kept (\d+) of (\d+) files')
+                    if ($filter.TimedOut -or $filter.ExitCode -ne 0 -or -not $filterMatch.Success)
+                    {
+                        throw (New-IpeErrorRecord -ErrorId 'Ipe.ReviewFilterFailed' -Message "filter-diff.py failed (exit $($filter.ExitCode), timed out $($filter.TimedOut)): $($filter.StdErr.Trim()) $($filter.StdOut.Trim())" -Category InvalidResult)
+                    }
+
+                    $kept = [int]$filterMatch.Groups[1].Value
+                    $total = [int]$filterMatch.Groups[2].Value
+                    if ($kept -eq 0)
+                    {
+                        throw (New-IpeErrorRecord -ErrorId 'Ipe.BadArguments' -Message "the excludes ($($excludes -join ', ')) removed all $total changed files; there is nothing to review" -Category InvalidArgument)
+                    }
+
+                    $notes.Add("As you asked, the $($excludes -join ', ') files were excluded: $kept of $total changed files were reviewed.")
+                }
+                else
+                {
+                    [void](Invoke-Git -Worktree $Worktree -Arguments ($diffArguments + @("--output=$patch", "$diffBase...$headSha")))
+                    $total = Get-IpeDiffFileCount -PatchPath $patch
+                    $kept = $total
+                    if ($total -eq 0)
+                    {
+                        throw (New-IpeErrorRecord -ErrorId 'Ipe.BadArguments' -Message "the diff $diffBase...$headSha is empty; there is nothing to review" -Category InvalidArgument)
+                    }
+                }
+
+                $notes.Add("Diff base: $diffBase.")
+                if ($mergedTip)
+                {
+                    $notes.Add("The repair merged integration tip $mergedTip, so the diff starts there and leaves out the other tickets' merged changes.")
+                }
+
+                $fullScope = $scopeText
+                if ($Escalation)
+                {
+                    $fullScope = "$scopeText. Escalated repair review (${Escalation}): review the diff as a whole; the bounded repair review checks finding IDs $($FindingIds -join ', '); do not re-verify them"
+                }
+
+                $ticketText = if ($Ticket) { "Ticket $($Ticket.Trim().TrimEnd('.'))." } else { 'Ticket: None.' }
+                $instructions = [System.Collections.Generic.List[string]]::new()
+                $instructions.Add("$ticketText Spec: $(& $orNone $Spec). Rules: $(& $orNone $Rules).")
+                $instructions.Add("Integration base: $diffBase. Reviewed head: $headSha. Source tree: $Worktree.")
+                $instructions.Add("Scope: $fullScope.")
+                $instructions.Add("Impact note: $(& $orNone $ImpactNote). Evidence: $evidenceText.")
+                $instructions.Add('Challenge the impact note against affected callers and requirements; it is context, not a review limit.')
+                foreach ($line in $extraInstructions)
+                {
+                    $instructions.Add($line)
+                }
+
+                $instructionsPath = Join-Path $runDir 'instructions.md'
+                Write-IpeReviewFile -Path $instructionsPath -Text (($instructions -join "`n") + "`n")
+                $params = [ordered]@{
+                    recipe = $levelData.Recipe
+                    level = $Level
+                    pipeline = $levelData.Pipeline
+                    verify_policy = $policy
+                    candidate_cap = $levelData.CandidateCap
+                    findings_cap = $FindingsCap
+                    target_kind = 'branch'
+                    target_label = "$Label ($diff12...$head12)"
+                    pr = $null
+                    repo_dir = $Worktree
+                    repo_matches_head = $repoMatchesHead
+                    diff = [ordered]@{
+                        path = $patch
+                        full_path = $fullPath
+                        files_total = $total
+                        files_kept = $kept
+                        include = [string[]]@()
+                        exclude = $excludes
+                    }
+                    notes = [string[]]$notes.ToArray()
+                    comment_requested = $false
+                    created_utc = $stamp
+                    base_sha = $diffBase
+                    head_sha = $headSha
+                    escalation = if ($Escalation) { $Escalation } else { $null }
+                }
+                if ($Escalation)
+                {
+                    $params.finding_ids = [string[]]@($FindingIds)
+                    $params.prior_run_dir = $PriorRunDir
+                }
+
+                $recipeName = $levelData.Recipe
+                $inputs = [ordered]@{
+                    skill_dir = $SkillDir
+                    run_dir = $runDir
+                    repo_dir = $Worktree
+                    diff_path = $patch
+                    instructions_path = $instructionsPath
+                    level = $Level
+                    level_intro = $levelData.Intro
+                    verify_policy = $policy
+                    candidate_cap = [string]$levelData.CandidateCap
+                    findings_cap = $FindingsCap
+                }
+                $runLabel = "code-review-$Level-$repo-$Label"
+                $ledgerNote = if ($Escalation) {
+                    "review ${Label}: escalated full $Level review of repair IDs $($FindingIds -join ', ') prepared at $runDir ($diff12...$head12); escalation condition ${Escalation}: $escalationDetail."
+                } else {
+                    "review ${Label}: full $Level review prepared at $runDir ($diff12...$head12, $kept of $total files)."
                 }
             }
 
-            $notes.Add("Diff base: $baseSha.")
-            if ($Escalation)
+            Write-IpeReviewFile -Path (Join-Path $runDir 'params.json') -Text (($params | ConvertTo-Json -Depth 6) + "`n")
+            $launch = [ordered]@{
+                workflowPath = Join-Path $KiroHome 'workflows' "$recipeName.workflow.json"
+                runLabel = $runLabel
+            }
+            if ($modelId)
             {
-                $scopeText = "$scopeText. Escalated repair review (${Escalation}): review the diff as a whole; the bounded repair review checks finding IDs $($FindingIds -join ', '); do not re-verify them"
+                $launch.modelId = $modelId
             }
 
-            $ticketText = if ($Ticket) { "Ticket $($Ticket.Trim().TrimEnd('.'))." } else { 'Ticket: None.' }
-            $instructions = [System.Collections.Generic.List[string]]::new()
-            $instructions.Add("$ticketText Spec: $(& $orNone $Spec). Rules: $(& $orNone $Rules).")
-            $instructions.Add("Integration base: $baseSha. Reviewed head: $headSha. Source tree: $Worktree.")
-            $instructions.Add("Scope: $scopeText.")
-            $instructions.Add("Impact note: $(& $orNone $ImpactNote). Evidence: $evidenceText.")
-            $instructions.Add('Challenge the impact note against affected callers and requirements; it is context, not a review limit.')
-            foreach ($line in $extraInstructions)
-            {
-                $instructions.Add($line)
-            }
-
-            $instructionsPath = Join-Path $runDir 'instructions.md'
-            Write-IpeReviewFile -Path $instructionsPath -Text (($instructions -join "`n") + "`n")
-            $params = [ordered]@{
-                recipe = $levelData.Recipe
-                level = $Level
-                pipeline = $levelData.Pipeline
-                verify_policy = $policy
-                candidate_cap = $levelData.CandidateCap
-                findings_cap = $FindingsCap
-                target_kind = 'branch'
-                target_label = "$Label ($base12...$head12)"
-                pr = $null
-                repo_dir = $Worktree
-                repo_matches_head = $repoMatchesHead
-                diff = [ordered]@{
-                    path = $patch
-                    full_path = $fullPath
-                    files_total = $total
-                    files_kept = $kept
-                    include = [string[]]@()
-                    exclude = $excludes
-                }
-                notes = [string[]]$notes.ToArray()
-                comment_requested = $false
-                created_utc = $stamp
-                base_sha = $baseSha
-                head_sha = $headSha
-                escalation = if ($Escalation) { $Escalation } else { $null }
-            }
-            if ($Escalation)
-            {
-                $params.finding_ids = [string[]]@($FindingIds)
-                $params.prior_run_dir = $PriorRunDir
-            }
-
-            $recipeName = $levelData.Recipe
-            $inputs = [ordered]@{
-                skill_dir = $SkillDir
-                run_dir = $runDir
-                repo_dir = $Worktree
-                diff_path = $patch
-                instructions_path = $instructionsPath
-                level = $Level
-                level_intro = $levelData.Intro
-                verify_policy = $policy
-                candidate_cap = [string]$levelData.CandidateCap
-                findings_cap = $FindingsCap
-            }
-            $runLabel = "code-review-$Level-$repo-$Label"
-            $ledgerNote = if ($Escalation) {
-                "review ${Label}: escalated full $Level review of repair IDs $($FindingIds -join ', ') prepared at $runDir ($base12...$head12); escalation condition ${Escalation}: $escalationDetail."
-            } else {
-                "review ${Label}: full $Level review prepared at $runDir ($base12...$head12, $kept of $total files)."
-            }
+            $launch.inputs = $inputs
+            $launchText = $launch | ConvertTo-Json -Depth 4
+            $launchPath = Join-Path $runDir 'launch.json'
+            Write-IpeReviewFile -Path $launchPath -Text ($launchText + "`n")
+            $run.Recipe = $recipeName
+            $run.LaunchPath = $launchPath
+            $run.LaunchText = $launchText
+            $run.Kept = $kept
+            $run.Total = $total
+            $run.LedgerNote = $ledgerNote
         }
-
-        Write-IpeReviewFile -Path (Join-Path $runDir 'params.json') -Text (($params | ConvertTo-Json -Depth 6) + "`n")
-        $launch = [ordered]@{
-            workflowPath = Join-Path $KiroHome 'workflows' "$recipeName.workflow.json"
-            runLabel = $runLabel
-        }
-        if ($modelId)
-        {
-            $launch.modelId = $modelId
-        }
-
-        $launch.inputs = $inputs
-        $launchText = $launch | ConvertTo-Json -Depth 4
-        $launchPath = Join-Path $runDir 'launch.json'
-        Write-IpeReviewFile -Path $launchPath -Text ($launchText + "`n")
     }
     catch
     {
-        # The folder was created by this call, so a failed preparation leaves nothing behind.
-        Remove-Item -LiteralPath $runDir -Recurse -Force -ErrorAction SilentlyContinue
+        # The folders were created by this call, so a failed preparation leaves nothing behind.
+        foreach ($created in $runs)
+        {
+            Remove-Item -LiteralPath $created.RunDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+
         throw
     }
 
+    $main = $runs[0]
+    $boundedRun = if ($passes[-1] -eq 'bounded') { $runs[$runs.Count - 1] } else { $null }
+    $ledgerNote = ($runs | ForEach-Object { $_.LedgerNote }) -join ' '
     $copied = Install-IpeReviewAssets -SkillDir $SkillDir -KiroHome $KiroHome
     $report = [System.Collections.Generic.List[string]]::new()
-    $report.Add("run_dir=$runDir")
-    $report.Add("kept=$kept total=$total")
+    $report.Add("run_dir=$($main.RunDir)")
+    $report.Add("kept=$($main.Kept) total=$($main.Total)")
+    if ($runs.Count -gt 1)
+    {
+        $report.Add("repair_run_dir=$($boundedRun.RunDir)")
+    }
+
     $report.Add("copied=$(if ($copied.Count -gt 0) { $copied -join ', ' } else { '(none)' })")
     $report.Add("repo_matches_head=$($repoMatchesHead.ToString().ToLowerInvariant())")
     $report.Add("escalation=$(if ($Escalation) { "${Escalation}: $escalationDetail" } else { 'none' })")
@@ -8743,18 +8830,29 @@ function Prepare-Review
 
     $report.Add("ledger note: $ledgerNote")
     $report.Add('run_workflow call (pass unchanged):')
-    foreach ($line in (Split-IpeLines $launchText))
+    foreach ($line in (Split-IpeLines $main.LaunchText))
     {
         $report.Add($line)
     }
 
+    if ($runs.Count -gt 1)
+    {
+        $report.Add('run_workflow call for the bounded repair review (pass unchanged):')
+        foreach ($line in (Split-IpeLines $boundedRun.LaunchText))
+        {
+            $report.Add($line)
+        }
+    }
+
     return [pscustomobject]@{
         ExitCode = 0
-        RunDir = $runDir
-        Recipe = $recipeName
-        LaunchPath = $launchPath
-        Kept = $kept
-        Total = $total
+        RunDir = $main.RunDir
+        Recipe = $main.Recipe
+        LaunchPath = $main.LaunchPath
+        RepairRunDir = if ($boundedRun) { $boundedRun.RunDir } else { $null }
+        RepairLaunchPath = if ($boundedRun) { $boundedRun.LaunchPath } else { $null }
+        Kept = $main.Kept
+        Total = $main.Total
         Copied = $copied
         Escalation = if ($Escalation) { $Escalation } else { $null }
         LedgerNote = $ledgerNote

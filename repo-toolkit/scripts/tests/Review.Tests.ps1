@@ -285,6 +285,20 @@ function Test-PrepareReviewRefusesARepairOutsideTheFileSetWithoutFull
         $instructions = [System.IO.File]::ReadAllText((Join-Path $result.RunDir 'instructions.md'))
         Assert-Contains $instructions 'Scope: repair IDs. Escalated repair review (outside-files): review the diff as a whole; the bounded repair review checks finding IDs medium-1:C1; do not re-verify them.'
         Assert-Contains $result.Report 'escalation=outside-files: files outside the reviewed diff: src/c.txt'
+
+        # The escalated preparation also writes the bounded repair review of the IDs and prints its call.
+        $repairRun = $result.RepairRunDir
+        Assert-True ($repairRun -and $repairRun.StartsWith((Join-Path $fixture.StateRoot "$($fixture.RepoName)-repair-r1-"), [System.StringComparison]::Ordinal)) "repair run dir $repairRun"
+        $repairParams = Read-TestJson (Join-Path $repairRun 'params.json')
+        Assert-Equal 'code-review-repair' $repairParams.recipe
+        Assert-Equal 'outside-files' $repairParams.escalation
+        Assert-Equal @('src/c.txt') @($repairParams.outside_files)
+        Assert-Contains ([System.IO.File]::ReadAllText((Join-Path $repairRun 'repair.patch'))) 'src/c.txt'
+        Assert-Equal (Join-Path $fixture.KiroHome 'workflows\code-review-repair.workflow.json') (Read-TestJson $result.RepairLaunchPath).workflowPath
+        Assert-Contains $result.Report "repair_run_dir=$repairRun"
+        Assert-Contains $result.Report 'run_workflow call for the bounded repair review (pass unchanged):'
+        Assert-Contains $result.LedgerNote $result.RunDir
+        Assert-Contains $result.LedgerNote "Bounded repair review of the same IDs prepared at $repairRun"
     }
     finally
     {
@@ -315,6 +329,97 @@ function Test-PrepareReviewRefusesEscalationsWithoutTheirCondition
 
         $seam = Invoke-TestPrepareReview -Fixture $fixture -Arguments ($repair + @{ Escalation = 'new-seam'; EscalationNote = 'adds the public Get-Thing command' })
         Assert-Contains $seam.Report 'escalation=new-seam: adds the public Get-Thing command'
+    }
+    finally
+    {
+        Remove-ReviewFixture $fixture
+    }
+}
+
+function Test-PrepareReviewAcceptsABaseChangedEscalationAndPreparesBothRuns
+{
+    Import-IpeForTest
+    $fixture = New-ReviewFixture
+    try
+    {
+        $priorDir = New-TestPriorReview -Fixture $fixture
+        $repairHead = New-TestRepairCommit -Fixture $fixture -Path 'src\a.txt' -Text "one fixed`n"
+        # -Base is not the prior review's head, so the base moved beneath the review.
+        $repair = @{ Base = $fixture.Base; Head = $repairHead; Label = 'bc'; Scope = 'repair IDs'; PriorRunDir = $priorDir; PriorReport = $fixture.Report; FindingIds = @('medium-1:C1') }
+        Assert-Throws -ErrorId 'Ipe.BadArguments' -MessageLike "*prior review's head*-Full -Escalation base-changed*" -ScriptBlock {
+            Invoke-TestPrepareReview -Fixture $fixture -Arguments $repair
+        } | Out-Null
+
+        $result = Invoke-TestPrepareReview -Fixture $fixture -Arguments ($repair + @{ Full = $true; Escalation = 'base-changed' })
+        Assert-Equal 'code-review-8' $result.Recipe
+        Assert-Equal 'base-changed' (Read-TestJson (Join-Path $result.RunDir 'params.json')).escalation
+        Assert-Contains $result.Report "escalation=base-changed: the prior review's head $($fixture.Head) is not -Base $($fixture.Base)"
+        $repairParams = Read-TestJson (Join-Path $result.RepairRunDir 'params.json')
+        Assert-Equal 'code-review-repair' $repairParams.recipe
+        Assert-Equal 'base-changed' $repairParams.escalation
+        Assert-Equal @('medium-1:C1') @($repairParams.finding_ids)
+        Assert-Contains $result.Report 'run_workflow call for the bounded repair review (pass unchanged):'
+        Assert-Contains $result.LedgerNote 'escalation condition base-changed'
+    }
+    finally
+    {
+        Remove-ReviewFixture $fixture
+    }
+}
+
+function Test-PrepareReviewTreatsAnIntegrationMergeAsBaseChanged
+{
+    Import-IpeForTest
+    $fixture = New-ReviewFixture
+    try
+    {
+        $priorDir = New-TestPriorReview -Fixture $fixture
+        $repo = $fixture.Repo
+        Invoke-TestGit -Repo $repo -Arguments @('checkout', '-q', '-b', 'integration', $fixture.Base) | Out-Null
+        Write-TestBytes -Path (Join-Path $repo 'src\other.txt') -Text "another ticket`n"
+        New-TempCommit -Repo $repo -Message 'other ticket'
+        $tip = @(Invoke-TestGit -Repo $repo -Arguments @('rev-parse', 'HEAD'))[0]
+        Invoke-TestGit -Repo $repo -Arguments @('checkout', '-q', 'main') | Out-Null
+        [void](New-TestRepairCommit -Fixture $fixture -Path 'src\a.txt' -Text "one fixed`n")
+        Use-TestEnvironment -Variables (Get-TestGitIdentity) -ScriptBlock {
+            Invoke-TestGit -Repo $repo -Arguments @('-c', 'commit.gpgsign=false', 'merge', '-q', '--no-ff', '-m', 'sync integration', 'integration') | Out-Null
+        }
+        $mergeHead = @(Invoke-TestGit -Repo $repo -Arguments @('rev-parse', 'HEAD'))[0]
+        $repair = @{ Base = $fixture.Head; Head = $mergeHead; Label = 'sync'; Scope = 'repair IDs'; PriorRunDir = $priorDir; PriorReport = $fixture.Report; FindingIds = @('medium-1:C1') }
+
+        # The merged file is not the repair's, so this is condition (c), not outside-files.
+        Assert-Throws -ErrorId 'Ipe.BadArguments' -MessageLike "*integration tip $tip*-Full -Escalation base-changed*" -ScriptBlock {
+            Invoke-TestPrepareReview -Fixture $fixture -Arguments $repair
+        } | Out-Null
+
+        $result = Invoke-TestPrepareReview -Fixture $fixture -Arguments ($repair + @{ Full = $true; Escalation = 'base-changed' })
+        $params = Read-TestJson (Join-Path $result.RunDir 'params.json')
+        Assert-Equal $tip $params.base_sha
+        $diff = [System.IO.File]::ReadAllText((Join-Path $result.RunDir 'diff.patch'))
+        Assert-Contains $diff 'src/a.txt'
+        Assert-NotContains $diff 'src/other.txt'
+        Assert-Contains ([System.IO.File]::ReadAllText((Join-Path $result.RunDir 'instructions.md'))) "Integration base: $tip."
+        $patch = [System.IO.File]::ReadAllText((Join-Path $result.RepairRunDir 'repair.patch'))
+        Assert-Contains $patch 'src/a.txt'
+        Assert-NotContains $patch 'src/other.txt'
+        Assert-Equal 0 @((Read-TestJson (Join-Path $result.RepairRunDir 'params.json')).outside_files).Count
+    }
+    finally
+    {
+        Remove-ReviewFixture $fixture
+    }
+}
+
+function Test-PrepareReviewTreatsTheTemplateModelPlaceholderAsUnset
+{
+    Import-IpeForTest
+    $fixture = New-ReviewFixture
+    try
+    {
+        Write-TestBytes -Path $fixture.Rules -Text "# Rules`n`nRules version: 2.2`nModel: <model id>`n"
+        $result = Invoke-TestPrepareReview -Fixture $fixture -Arguments @{ Base = $fixture.Base; Head = $fixture.Head; Label = 'ph'; Scope = 'ticket'; Rules = $fixture.Rules }
+        Assert-True (@($result.Report | Where-Object { $_ -like 'note: no model*' }).Count -eq 1) "no model note: $($result.Report -join ' | ')"
+        Assert-True (-not ([System.IO.File]::ReadAllText($result.LaunchPath).Contains('modelId'))) 'the placeholder was passed as modelId'
     }
     finally
     {
