@@ -1200,6 +1200,32 @@ function Test-SyncIntegrationPreservesDeniedHandoffBytesAcrossMergeAndConflict
     }
 }
 
+function Test-SyncIntegrationReportsDeniedHandoffCollisionAndKeepsMergedVersionIndexed
+{
+    Import-IpeForTest
+    $fixture = $null
+    try
+    {
+        $fixture = New-SyncFixture
+        $handoff = Join-Path $fixture.Ticket 'HANDOFF.md'
+        Write-TestBytes -Path $handoff -Text "local handoff`n"
+        Write-TestBytes -Path (Join-Path $fixture.Repo 'HANDOFF.md') -Text "integration handoff`n"
+        New-TempCommit -Repo $fixture.Repo -Message 'chore(00): add handoff'
+
+        $result = Invoke-TestSync -Fixture $fixture
+        Assert-Equal 0 $result.ExitCode
+        Assert-Equal "local handoff`n" ([System.IO.File]::ReadAllText($handoff))
+        Assert-Equal "integration handoff`n" ([string](Invoke-Git -Worktree $fixture.Ticket -Arguments @('show', ':HANDOFF.md')).StdOut)
+        Assert-Equal @(' M HANDOFF.md') (Get-TestStatus $fixture.Ticket)
+        Assert-Contains ($result.Report -join "`n") 'denied handoff collision(s): HANDOFF.md'
+        Assert-Contains ($result.Report -join "`n") 'merged HEAD version remains indexed'
+    }
+    finally
+    {
+        Remove-SyncFixture $fixture
+    }
+}
+
 function Test-SyncIntegrationPreservesMixedStagedDeniedHandoffState
 {
     Import-IpeForTest

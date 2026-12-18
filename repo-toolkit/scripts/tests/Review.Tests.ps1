@@ -579,6 +579,28 @@ function Test-PrepareReviewResumeRebuildsContextForAnOlderLaunch
     }
 }
 
+function Test-PrepareReviewResumeRecomputesSourceTreePin
+{
+    Import-IpeForTest
+    $fixture = New-ReviewFixture
+    try
+    {
+        $prepared = Invoke-TestPrepareReview -Fixture $fixture -Arguments @{ Base = $fixture.Base; Head = $fixture.Head; Label = 'moved'; Scope = 'ticket' }
+        [void](New-TestRepairCommit -Fixture $fixture -Path 'src\b.txt' -Text "two newer`n")
+
+        $resumed = Prepare-Review -ResumeRunDir $prepared.RunDir -SkillDir $script:ReviewSkillDir -KiroHome $fixture.KiroHome
+        Assert-Equal 0 $resumed.ExitCode
+        $resumedParams = Read-TestJson (Join-Path $prepared.RunDir 'params.json')
+        Assert-Equal $false $resumedParams.repo_matches_head
+        Assert-Contains ([System.IO.File]::ReadAllText((Join-Path $prepared.RunDir 'context.md'))) 'repo_matches_head: false'
+        Assert-Contains ($resumed.Report -join "`n") 'repo_matches_head=false'
+    }
+    finally
+    {
+        Remove-ReviewFixture $fixture
+    }
+}
+
 function Test-PrepareReviewResumePersistsContextForAnOlderRepairLaunch
 {
     Import-IpeForTest

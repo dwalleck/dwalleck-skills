@@ -422,6 +422,35 @@ function Test-RunActivityIsReadOnlyAndReportsPinsErrorsAndVerifierStatus
     }
 }
 
+function Test-RunActivityReportsTerminalVerifiersSeparatelyAndKeepsLatestStatus
+{
+    Import-IpeForTest
+    $dir = New-TempDir
+    try
+    {
+        $ledger = Join-Path $dir 'ledger.md'
+        $transcript = Join-Path $dir 'transcript.log'
+        Write-TestBytes -Path $ledger -Text '# Ledger`n'
+        Write-TestBytes -Path $transcript -Text "open verifier sub-agent wf_3333333333333333 status running`ncompleted verifier sub-agent wf_3333333333333333`nopen verifier sub-agent wf_4444444444444444 status running`ncompleted verifier sub-agent wf_4444444444444444 status completed`nrunning verifier sub-agent wf_5555555555555555`n"
+
+        $result = Get-RunActivity -LedgerPath $ledger -TranscriptPath $transcript
+        $text = $result.Report -join "`n"
+        Assert-True $result.OpenVerifierSubagents.Contains('wf_5555555555555555') 'latest running verifier was not open'
+        Assert-True (-not $result.OpenVerifierSubagents.Contains('wf_3333333333333333')) 'completed verifier remained open'
+        Assert-True $result.TerminalVerifierSubagents.Contains('wf_3333333333333333') 'completed verifier was not terminal'
+        Assert-True $result.TerminalVerifierSubagents.Contains('wf_4444444444444444') 'explicit terminal verifier was not terminal'
+        Assert-Contains $text 'open_verifier_subagents:'
+        Assert-Contains $text 'wf_5555555555555555 status=running'
+        Assert-NotContains $text 'wf_3333333333333333 status=running'
+        Assert-Contains $text 'terminal_verifier_subagents:'
+        Assert-Contains $text 'wf_3333333333333333 status=completed'
+    }
+    finally
+    {
+        Remove-TempDir $dir
+    }
+}
+
 function Test-RunActivityLabelsMissingOptionalDataUnknown
 {
     Import-IpeForTest

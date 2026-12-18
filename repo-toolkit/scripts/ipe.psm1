@@ -6703,6 +6703,7 @@ function Hold-IpeDeniedSyncFiles
             Root = $null
             Files = [System.Collections.Generic.List[object]]::new()
             Report = [string[]]@()
+            CollisionPaths = [string[]]@()
         }
     }
 
@@ -6759,6 +6760,7 @@ function Hold-IpeDeniedSyncFiles
             IndexState = $indexState
             WorktreeState = $worktreeState
             HeadExists = $headExists
+            OriginalUntracked = (-not $unmerged -and $indexState -eq '?' -and $worktreeState -eq '?' -and -not $headExists)
             Unmerged = $unmerged
             UnmergedStages = [string[]]$unmergedEntries
         }
@@ -6831,6 +6833,7 @@ function Restore-IpeDeniedSyncFiles
 
     $restored = [System.Collections.Generic.List[string]]::new()
     $failed = [System.Collections.Generic.List[string]]::new()
+    $collisionPaths = [System.Collections.Generic.List[string]]::new()
     foreach ($file in @($Held.Files))
     {
         try
@@ -6841,6 +6844,26 @@ function Restore-IpeDeniedSyncFiles
             }
 
             $isUnmerged = $file.PSObject.Properties['Unmerged'] -and [bool]$file.Unmerged
+            $isOriginalUntracked = $file.PSObject.Properties['OriginalUntracked'] -and [bool]$file.OriginalUntracked
+            $collision = $false
+            if ($isOriginalUntracked)
+            {
+                $currentHead = Invoke-Git -Worktree $Tree -Arguments @('cat-file', '-e', "HEAD:$($file.RelativePath)") -AllowExitCodes @(0, 1, 128)
+                $collision = $currentHead.ExitCode -eq 0
+            }
+            if ($file.PSObject.Properties['Collision'])
+            {
+                $file.Collision = $collision
+            }
+            else
+            {
+                [void]$file.PSObject.Properties.Add([System.Management.Automation.PSNoteProperty]::new('Collision', $collision))
+            }
+            if ($collision)
+            {
+                $collisionPaths.Add($file.RelativePath)
+            }
+
             if (-not $isUnmerged)
             {
                 if ($file.IndexExists)
@@ -6866,6 +6889,8 @@ function Restore-IpeDeniedSyncFiles
                 }
                 else
                 {
+                    # When the integration tip added a previously untracked handoff, reset keeps the merged version
+                    # in the index and the restored handoff bytes become an unstaged modification.
                     [void](Invoke-Git -Worktree $Tree -Arguments @('reset', '--quiet', 'HEAD', '--', $file.RelativePath) -AllowExitCodes @(0, 1))
                 }
             }
@@ -6895,7 +6920,8 @@ function Restore-IpeDeniedSyncFiles
 
     foreach ($property in @(
             @{ Name = 'Restored'; Value = [string[]]$restored.ToArray() }
-            @{ Name = 'RestoreFailures'; Value = [string[]]$failed.ToArray() }))
+            @{ Name = 'RestoreFailures'; Value = [string[]]$failed.ToArray() }
+            @{ Name = 'CollisionPaths'; Value = [string[]]$collisionPaths.ToArray() }))
     {
         if ($null -eq $Held.PSObject.Properties[$property.Name])
         {
@@ -6982,6 +7008,7 @@ function Sync-Integration
         Root = $null
         Files = [System.Collections.Generic.List[object]]::new()
         Report = [string[]]@()
+        CollisionPaths = [string[]]@()
     }
     $failure = $null
     $result = $null
@@ -7087,6 +7114,14 @@ function Sync-Integration
             catch
             {
                 $restoreError = $_.Exception.Message
+            }
+
+            $collisionPaths = @(
+                if ($held.PSObject.Properties['CollisionPaths']) { @($held.CollisionPaths) }
+            )
+            if ($collisionPaths.Count -gt 0)
+            {
+                $report.Add("denied handoff collision(s): $($collisionPaths -join ', '); restored as unstaged worktree change(s), while the merged HEAD version remains indexed")
             }
 
             if ($restoreError)
@@ -8545,7 +8580,10 @@ function Get-RunActivity
     $throttleEvidence = [System.Collections.Generic.List[string]]::new()
     $errorEvidence = [System.Collections.Generic.List[string]]::new()
     $verifiers = [ordered]@{}
-    foreach ($source in $sources)
+    $terminalVerifiers = [ordered]@{}
+    $verifierStatusPattern = 'open|running|pending|paused|failed|unknown|completed|succeeded|success|done|finished|cancelled|canceled|skipped|error|timeout|timed-out'
+    $terminalVerifierStatuses = @('failed', 'completed', 'succeeded', 'success', 'done', 'finished', 'cancelled', 'canceled', 'skipped', 'error', 'timeout', 'timed-out')
+    foreach ($source in @($sources | Sort-Object LastWriteUtc))
     {
         foreach ($line in $source.Lines)
         {
@@ -8564,12 +8602,48 @@ function Get-RunActivity
                 $errorEvidence.Add("$($source.Name): $line")
             }
 
-            if ($line -match '(?i)(?<status>open|running|pending|paused|failed|unknown)?[^\r\n]*(?:verifier(?:[- ]sub.?agent)?|sub.?agent[^\r\n]*verifier)[^\r\n]*(?<id>wf_[0-9a-f]{16})')
+            $verifierMatch = [regex]::Match($line, "(?i)(?:verifier(?:[- ]sub.?agent)?|sub.?agent[^\r\n]*verifier)[^\r\n]*?(?<id>wf_[0-9a-f]{16})")
+            if (-not $verifierMatch.Success)
             {
-                $id = $Matches['id']
-                $statusMatch = [regex]::Match($line, '(?i)\b(?:status|state)\s*[:=]?\s*(open|running|pending|paused|failed|unknown)\b')
-                $status = if ($statusMatch.Success) { $statusMatch.Groups[1].Value.ToLowerInvariant() } elseif ($Matches['status']) { $Matches['status'].ToLowerInvariant() } else { 'unknown' }
+                continue
+            }
+
+            $id = $verifierMatch.Groups['id'].Value
+            $status = 'unknown'
+            $statusMatch = [regex]::Match($line, "(?i)\b(?:status|state)\s*[:=]?\s*($verifierStatusPattern)\b")
+            if ($statusMatch.Success)
+            {
+                $status = $statusMatch.Groups[1].Value.ToLowerInvariant()
+            }
+            else
+            {
+                $prefixMatch = [regex]::Match($line, "(?i)\b($verifierStatusPattern)\b(?=[^\r\n]*(?:verifier(?:[- ]sub.?agent)?|sub.?agent[^\r\n]*verifier))")
+                if ($prefixMatch.Success)
+                {
+                    $status = $prefixMatch.Groups[1].Value.ToLowerInvariant()
+                }
+                else
+                {
+                    $suffix = $line.Substring($verifierMatch.Index + $verifierMatch.Length)
+                    $suffixMatch = [regex]::Match($suffix, "(?i)\b($verifierStatusPattern)\b")
+                    if ($suffixMatch.Success)
+                    {
+                        $status = $suffixMatch.Groups[1].Value.ToLowerInvariant()
+                    }
+                }
+            }
+
+            # Later records replace earlier records for the same verifier. Terminal workers are reported separately,
+            # never as open work, while a later active record can make the ID open again.
+            if ($terminalVerifierStatuses -contains $status)
+            {
+                $terminalVerifiers[$id] = $status
+                [void]$verifiers.Remove($id)
+            }
+            else
+            {
                 $verifiers[$id] = $status
+                [void]$terminalVerifiers.Remove($id)
             }
         }
     }
@@ -8663,9 +8737,22 @@ function Get-RunActivity
             $report.Add("  $id status=$($verifiers[$id])")
         }
     }
+    elseif ($terminalVerifiers.Count -gt 0)
+    {
+        $report.Add('open_verifier_subagents=none (all observed verifier workers are terminal)')
+    }
     else
     {
         $report.Add('open_verifier_subagents=unknown (no verifier sub-agent status evidence)')
+    }
+
+    if ($terminalVerifiers.Count -gt 0)
+    {
+        $report.Add('terminal_verifier_subagents:')
+        foreach ($id in $terminalVerifiers.Keys)
+        {
+            $report.Add("  $id status=$($terminalVerifiers[$id])")
+        }
     }
 
     $recent = @($activityLines | Select-Object -Last $MaxLines)
@@ -8692,6 +8779,7 @@ function Get-RunActivity
         ThrottleCount = $throttleEvidence.Count
         ErrorCount = $errorEvidence.Count
         OpenVerifierSubagents = $verifiers
+        TerminalVerifierSubagents = $terminalVerifiers
         Report = $report.ToArray()
     }
 }
@@ -9692,7 +9780,15 @@ function Invoke-IpeReviewResume
         $contextPath = Join-Path $RunDir 'context.md'
     }
     Assert-IpeAbsolutePath -Path $contextPath -Name 'context_path'
-    $repoMatchesHead = Get-IpeJsonValue $params 'repo_matches_head'
+    try
+    {
+        $sourceTreeHead = Get-IpeHead -Worktree $sourceTree
+    }
+    catch
+    {
+        throw (New-IpeErrorRecord -ErrorId 'Ipe.ReviewRunInvalid' -Message "$paramsPath cannot read the current HEAD of source tree $sourceTree; prepare the review again" -Category InvalidData)
+    }
+    $repoMatchesHead = [string]::Equals($sourceTreeHead, $headSha, [System.StringComparison]::OrdinalIgnoreCase)
     $findingIds = [string[]]@(@(Get-IpeJsonValue $params 'finding_ids') | Where-Object { $_ })
     $scope = [string](Get-IpeJsonValue $params 'scope')
     if (-not $scope) { $scope = 'resume from saved review' }
@@ -9701,7 +9797,8 @@ function Invoke-IpeReviewResume
     foreach ($property in @(
             @{ Name = 'context_path'; Value = $contextPath }
             @{ Name = 'source_tree'; Value = $sourceTree }
-            @{ Name = 'patch_sha256'; Value = $patchSha256 }))
+            @{ Name = 'patch_sha256'; Value = $patchSha256 }
+            @{ Name = 'repo_matches_head'; Value = $repoMatchesHead }))
     {
         $existing = $params.PSObject.Properties[$property.Name]
         if ($null -eq $existing)
@@ -9781,6 +9878,7 @@ function Invoke-IpeReviewResume
     $report = [System.Collections.Generic.List[string]]::new()
     $report.Add("run_dir=$RunDir")
     $report.Add("context_path=$contextPath")
+    $report.Add("repo_matches_head=$($repoMatchesHead.ToString().ToLowerInvariant())")
     $report.Add("copied=$(if ($copied.Count -gt 0) { $copied -join ', ' } else { '(none)' })")
     if ($angles.Count -eq 0)
     {
