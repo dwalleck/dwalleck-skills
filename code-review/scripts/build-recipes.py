@@ -129,15 +129,15 @@ Verify policy: {{verify_policy}}. The reviewed checkout is {{repo_dir}}: read fi
    A missing or unparsable file means that finder failed: add its angle key to "missing_angles" and go on. Remember which angle each candidate came from.
 2. Dedup the pool by the rule in dedup.md. Give each remaining candidate an id C01, C02, … and list in "angles" every angle that raised it.
 3. Judge each candidate with exactly one vote: the verifier prompt from verify.md, then the {{verify_policy}} policy's rubric addition (only recall has one), then the candidate. Never judge several candidates in one judgment.
-   - Mode "sub-agents": if the invoke_sub_agent tool is available to you, dispatch verifier workers in sequential batches of exactly four candidates. The final batch may contain fewer than four. Start all candidates in one batch together, give each worker exactly one candidate, and wait for the batch before starting the next. Give each one the verifier prompt text, the rubric addition if any, the candidate's JSON, the diff path {{diff_path}}, the checkout {{repo_dir}}, and the instruction that it is read-only, writes no file, and replies in the VOTE/EVIDENCE form. If a worker cannot start, times out, or returns no clear vote, record that candidate as incomplete and judge that candidate yourself exactly once; never omit it or combine it with another candidate.
-   - Mode "one-at-a-time": if invoke_sub_agent is not available or a batch cannot be started, judge the candidates yourself, one at a time. For each, re-read its hunk and the code it points at as if you had seen no other candidate, and do not let one verdict inform another.
-   - Mode "mixed": some votes came from sub-agents and you judged the remaining or incomplete candidates yourself.
+   - Mode "sub-agents": if the invoke_sub_agent tool is available to you, dispatch verifier workers in sequential batches of exactly four candidates. The final batch may contain fewer than four. Start all candidates in one batch together, give each worker exactly one candidate, and wait for the batch before starting the next. Give each one the verifier prompt text, the rubric addition if any, the candidate's JSON, the diff path {{diff_path}}, the checkout {{repo_dir}}, and the instruction that it is read-only, writes no file, and replies in the VOTE/EVIDENCE form. If a worker cannot start, times out, or returns no clear vote, record that candidate as incomplete with `verifier_status: "incomplete"` and a concise `fallback_reason`, then judge that candidate yourself exactly once; never omit it or combine it with another candidate. A clear sub-agent vote has `verifier_status: "complete"` and `fallback_reason: null`.
+   - Mode "one-at-a-time": if invoke_sub_agent is not available or a batch cannot be started, judge the candidates yourself, one at a time. For each, re-read its hunk and the code it points at as if you had seen no other candidate, and do not let one verdict inform another. Use `verifier_status: "not-attempted"` and `fallback_reason: null` when no sub-agent was attempted.
+   - Mode "mixed": some votes came from sub-agents and you judged the remaining or incomplete candidates yourself. Preserve the incomplete sub-agent reason on each fallback candidate.
    A judgment with no clear vote follows the policy's no-clear-vote rule in verify.md. Preserve one verdict per candidate and record whether it came from a sub-agent or the verify step.
 4. Keep or drop each candidate by the {{verify_policy}} policy in verify.md (under max, apply its coordinator rule).
 5. Write {{run_dir}}/verified.json, overwriting it, as one JSON object:
    {"mode": "sub-agents" | "one-at-a-time" | "mixed" | "none", "policy": "{{verify_policy}}", "missing_angles": [], "pooled": 0, "deduplicated": 0, "by_sub_agents": 0, "by_verify_step": 0,
-    "kept": [{"id": "C01", "file": "", "line": 0, "summary": "", "failure_scenario": "", "category": "", "angles": [], "verdict": "CONFIRMED | PLAUSIBLE", "evidence": "", "judged_by": "sub-agent | verify-step"}],
-    "dropped": [{"id": "", "file": "", "line": 0, "summary": "", "category": "", "verdict": "", "evidence": ""}]}
+    "kept": [{"id": "C01", "file": "", "line": 0, "summary": "", "failure_scenario": "", "category": "", "angles": [], "verdict": "CONFIRMED | PLAUSIBLE", "evidence": "", "judged_by": "sub-agent | verify-step", "verifier_status": "complete | incomplete | not-attempted", "fallback_reason": null}],
+    "dropped": [{"id": "", "file": "", "line": 0, "summary": "", "category": "", "verdict": "", "evidence": "", "judged_by": "sub-agent | verify-step", "verifier_status": "complete | incomplete | not-attempted", "fallback_reason": null}]}
    Use mode "none" when no candidates were pooled.
 
 Write no other file and do not edit the reviewed repository. Finish with exactly one line: `verify: <kept> kept of <deduplicated> (<mode>)`. You do not need to call send_message when you succeed. Call send_message with severity "error" only if you could not read verify.md or the diff."""
@@ -171,14 +171,14 @@ Read in full:
 - {{skill_dir}}/references/output.md: the output format and ranking rules. Follow them exactly.
 - {{run_dir}}/params.json: pipeline, target_label, notes.
 - {{context_path}}: the bounded context and exact pins used by the review.
-- {{artifacts.verified}}: "kept" (the verified findings), "mode", "missing_angles", "by_sub_agents", "by_verify_step".
+- {{artifacts.verified}}: "kept" (the verified findings), "mode", "missing_angles", "by_sub_agents", "by_verify_step", and each candidate's verification provenance (`verifier_status`, `fallback_reason`).
 <SWEEP_READ>- {{diff_path}}: read it only as needed to judge severity.
 
 Level: {{level}}. Verify policy: {{verify_policy}}. Findings cap: {{findings_cap}}.
 Route: `workflow (<RECIPE>)`. Take the verification value from "mode" as output.md maps it.
 Notes: params.json "notes", plus one note per entry in "missing_angles" ("finder <key> failed; that angle was not reviewed").
 
-Write the review to {{run_dir}}/findings.md exactly in output.md's format. Write the same ranked, capped findings to {{run_dir}}/findings.json as a JSON array of objects with file, line, short_summary, summary, failure_scenario, category, verdict. Write no other file.
+Write the review to {{run_dir}}/findings.md exactly in output.md's format. Write the same ranked, capped findings to {{run_dir}}/findings.json as a JSON array of objects with file, line, short_summary, summary, failure_scenario, category, verdict, and fallback_reason. Copy each kept candidate's fallback_reason unchanged; use null when no incomplete sub-agent attempt occurred. When fallback_reason is non-null, preserve the reason in the corresponding markdown finding's evidence or notes. Write no other file.
 
 Then call send_message with severity "success" and the message `code review findings ready: {{run_dir}}/findings.md`, and end with that same line."""
 

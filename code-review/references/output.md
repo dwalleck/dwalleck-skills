@@ -4,7 +4,8 @@
 The markdown below is the report. On the in-context and sub-agent routes, and
 at minimal and low, it is the main agent's reply: no tool call, no file. On the
 workflow route, the workflow's report step writes it to `<run_dir>/findings.md`
-(and the same findings to `<run_dir>/findings.json`), and the main agent prints
+(and the same findings to `<run_dir>/findings.json`, including each candidate's
+`fallback_reason` when a verifier sub-agent attempt was incomplete), and the main agent prints
 that file verbatim.
 
 ### Cap and ranking

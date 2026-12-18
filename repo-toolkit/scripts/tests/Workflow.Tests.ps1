@@ -496,6 +496,27 @@ function New-TestGateRound
 
     $runDir = Join-Path (Split-Path -Parent $ReviewDir) "runs\$Name"
     $run = if ($null -ne $Checks) { Write-TestReviewRun -RunDir $runDir -Checks $Checks -Findings $Findings } else { Write-TestReviewRun -RunDir $runDir -Kept $Kept }
+    $fixtureVariable = Get-Variable -Name fixture -Scope 1 -ValueOnly -ErrorAction SilentlyContinue
+    if ($fixtureVariable -and $fixtureVariable.Source -and $fixtureVariable.Repo)
+    {
+        $patch = Join-Path $runDir 'review.patch'
+        $context = Join-Path $runDir 'context.md'
+        Write-TestBytes -Path $patch -Text "review $Name`n"
+        Write-TestBytes -Path $context -Text "base_sha: $($fixtureVariable.PreTip)`nhead_sha: $($fixtureVariable.SourceHead)`n"
+        $pins = [ordered]@{
+            target_kind = if ($null -ne $Checks) { 'repair' } else { 'branch' }
+            repo_dir = $fixtureVariable.Source
+            source_tree = $fixtureVariable.Source
+            base_sha = $fixtureVariable.PreTip
+            head_sha = $fixtureVariable.SourceHead
+            context_path = $context
+            patch_path = $patch
+            patch_sha256 = (Get-FileHash -LiteralPath $patch -Algorithm SHA256).Hash.ToUpperInvariant()
+            diff = [ordered]@{ path = $patch }
+        }
+        [System.IO.File]::WriteAllText((Join-Path $run 'params.json'), ($pins | ConvertTo-Json -Depth 5))
+    }
+
     return Export-ReviewFindings -RunDir $run -Out (Join-Path $ReviewDir "$Name.md")
 }
 
@@ -654,6 +675,34 @@ function Test-MergeTicketReviewGateProceedsWhenSatisfied
         Assert-Equal $fixture.PreTip (Get-TestRevision $fixture.Repo 'HEAD^1')
         Assert-Equal $fixture.SourceHead (Get-TestRevision $fixture.Repo 'HEAD^2')
         Assert-Equal 0 $state.Checks.Count ' (full check calls)'
+    }
+    finally
+    {
+        Remove-MergeFixture $fixture
+        Remove-TempDir $dir
+    }
+}
+
+function Test-MergeTicketReviewGateRejectsPinsForAnotherHead
+{
+    Import-IpeForTest
+    Install-MergeSeams
+    $fixture = $null
+    $dir = New-TempDir
+    try
+    {
+        $fixture = New-MergeFixture
+        $state = New-MergeState
+        [void](Write-ImplementerRecord -Fixture $fixture -Head $fixture.SourceHead)
+        $reviews = New-TestReviewDir -Root $dir
+        $export = New-TestGateRound -ReviewDir $reviews -Name '1' -Kept @(@{ id = 'K01'; category = 'reuse'; verdict = 'CONFIRMED' })
+        $gatePath = $export.GatePath
+        $gate = [System.IO.File]::ReadAllText($gatePath) | ConvertFrom-Json
+        $gate.review.head_sha = ('0' * 40)
+        [System.IO.File]::WriteAllText($gatePath, ($gate | ConvertTo-Json -Depth 6))
+
+        Assert-Throws { Invoke-TestMerge -Fixture $fixture -ReviewDir $reviews } -ErrorId 'Ipe.ReviewGateInvalid' -MessageLike '*review.head_sha does not match params.json*' | Out-Null
+        Assert-TestNothingMerged -Fixture $fixture -State $state
     }
     finally
     {
@@ -1144,6 +1193,30 @@ function Test-SyncIntegrationPreservesDeniedHandoffBytesAcrossMergeAndConflict
         Assert-Equal 0 $continued.ExitCode
         Assert-Equal "# conflict handoff`n" ([System.IO.File]::ReadAllText($handoff))
         Assert-Contains $continued.Report 'restored denied handoff file(s): HANDOFF.md'
+    }
+    finally
+    {
+        Remove-SyncFixture $fixture
+    }
+}
+
+function Test-SyncIntegrationPreservesMixedStagedDeniedHandoffState
+{
+    Import-IpeForTest
+    $fixture = $null
+    try
+    {
+        $fixture = New-SyncFixture -Move package
+        $handoff = Join-Path $fixture.Ticket 'HANDOFF.md'
+        Write-TestBytes -Path $handoff -Text "staged handoff`n"
+        Invoke-TestGit -Repo $fixture.Ticket -Arguments @('add', 'HANDOFF.md') | Out-Null
+        Write-TestBytes -Path $handoff -Text "worktree handoff`n"
+
+        $result = Invoke-TestSync -Fixture $fixture
+        Assert-Equal 0 $result.ExitCode
+        Assert-Equal "staged handoff`n" ([string](Invoke-Git -Worktree $fixture.Ticket -Arguments @('show', ':HANDOFF.md')).StdOut)
+        Assert-Equal "worktree handoff`n" ([System.IO.File]::ReadAllText($handoff))
+        Assert-Contains (Get-TestStatus $fixture.Ticket) 'AM HANDOFF.md'
     }
     finally
     {

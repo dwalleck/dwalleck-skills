@@ -164,6 +164,12 @@ function Test-PrepareReviewWritesAFullMediumReview
         }
 
         Assert-Equal 5 $result.Copied.Count
+        $verifier = Read-TestJson (Join-Path $fixture.KiroHome 'agents\code-review-verifier.json')
+        Assert-Contains $verifier.prompt 'verifier_status=incomplete'
+        Assert-Contains $verifier.prompt 'fallback_reason'
+        $recipe = Read-TestJson (Join-Path $fixture.KiroHome 'workflows\code-review-8.workflow.json')
+        Assert-Contains $recipe.steps[1].prompt 'sequential batches of exactly four'
+        Assert-Contains $recipe.steps[1].prompt 'fallback_reason'
         Assert-Contains $result.Report "run_dir=$runDir"
         Assert-Contains $result.Report 'kept=2 total=2'
         Assert-Contains $result.Report 'repo_matches_head=true'
@@ -347,6 +353,12 @@ function Test-PrepareReviewRefusesARepairOutsideTheFileSetWithoutFull
         Assert-Equal 'code-review-8' $result.Recipe
         $params = Read-TestJson (Join-Path $result.RunDir 'params.json')
         Assert-Equal 'outside-files' $params.escalation
+        Assert-Equal 'files outside the reviewed diff: src/c.txt' $params.escalation_note
+        $fullContext = [System.IO.File]::ReadAllText((Join-Path $result.RunDir 'context.md'))
+        Assert-Contains $fullContext 'escalation_condition: outside-files'
+        Assert-Contains $fullContext 'escalation_note: files outside the reviewed diff: src/c.txt'
+        $instructions = [System.IO.File]::ReadAllText((Join-Path $result.RunDir 'instructions.md'))
+        Assert-Contains $instructions 'Escalation condition: outside-files. Escalation note: files outside the reviewed diff: src/c.txt.'
         $instructions = [System.IO.File]::ReadAllText((Join-Path $result.RunDir 'instructions.md'))
         Assert-Contains $instructions 'Scope: repair IDs. Escalated repair review (outside-files): review the diff as a whole; the bounded repair review checks finding IDs medium-1:C1; do not re-verify them.'
         Assert-Contains $result.Report 'escalation=outside-files: files outside the reviewed diff: src/c.txt'
@@ -357,6 +369,13 @@ function Test-PrepareReviewRefusesARepairOutsideTheFileSetWithoutFull
         $repairParams = Read-TestJson (Join-Path $repairRun 'params.json')
         Assert-Equal 'code-review-repair' $repairParams.recipe
         Assert-Equal 'outside-files' $repairParams.escalation
+        Assert-Equal 'files outside the reviewed diff: src/c.txt' $repairParams.escalation_note
+        $repairContext = [System.IO.File]::ReadAllText((Join-Path $repairRun 'context.md'))
+        Assert-Contains $repairContext 'escalation_condition: outside-files'
+        Assert-Contains $repairContext 'escalation_note: files outside the reviewed diff: src/c.txt'
+        $assignment = [System.IO.File]::ReadAllText((Join-Path $repairRun 'assignment.md'))
+        Assert-Contains $assignment '- Escalation condition: outside-files'
+        Assert-Contains $assignment '- Escalation note: files outside the reviewed diff: src/c.txt'
         Assert-Equal @('src/c.txt') @($repairParams.outside_files)
         Assert-Contains ([System.IO.File]::ReadAllText((Join-Path $repairRun 'repair.patch'))) 'src/c.txt'
         Assert-Equal (Join-Path $fixture.KiroHome 'workflows\code-review-repair.workflow.json') (Read-TestJson $result.RepairLaunchPath).workflowPath
@@ -417,11 +436,16 @@ function Test-PrepareReviewAcceptsABaseChangedEscalationAndPreparesBothRuns
 
         $result = Invoke-TestPrepareReview -Fixture $fixture -Arguments ($repair + @{ Full = $true; Escalation = 'base-changed' })
         Assert-Equal 'code-review-8' $result.Recipe
-        Assert-Equal 'base-changed' (Read-TestJson (Join-Path $result.RunDir 'params.json')).escalation
+        $fullParams = Read-TestJson (Join-Path $result.RunDir 'params.json')
+        Assert-Equal 'base-changed' $fullParams.escalation
+        Assert-Contains ([string]$fullParams.escalation_note) "the prior review's head $($fixture.Head) is not -Base $($fixture.Base)"
+        Assert-Contains ([System.IO.File]::ReadAllText((Join-Path $result.RunDir 'context.md'))) 'escalation_condition: base-changed'
         Assert-Contains $result.Report "escalation=base-changed: the prior review's head $($fixture.Head) is not -Base $($fixture.Base)"
         $repairParams = Read-TestJson (Join-Path $result.RepairRunDir 'params.json')
         Assert-Equal 'code-review-repair' $repairParams.recipe
         Assert-Equal 'base-changed' $repairParams.escalation
+        Assert-Contains ([string]$repairParams.escalation_note) "the prior review's head $($fixture.Head) is not -Base $($fixture.Base)"
+        Assert-Contains ([System.IO.File]::ReadAllText((Join-Path $result.RepairRunDir 'context.md'))) 'escalation_condition: base-changed'
         Assert-Equal @('medium-1:C1') @($repairParams.finding_ids)
         Assert-Contains $result.Report 'run_workflow call for the bounded repair review (pass unchanged):'
         Assert-Contains $result.LedgerNote 'escalation condition base-changed'
@@ -515,6 +539,31 @@ function Test-PrepareReviewResumeListsKeptAndMissingAngles
         Assert-Contains ($result.Report -join "`n") ([System.IO.File]::ReadAllText($prepared.LaunchPath).TrimEnd().Replace("`r`n", "`n"))
         Assert-True (Test-Path -LiteralPath (Join-Path $runDir 'candidates\b-removed-behavior.json')) 'resume deleted an unparsable candidate file'
         Assert-Throws -ErrorId 'Ipe.ReviewRunInvalid' -ScriptBlock { Prepare-Review -ResumeRunDir $fixture.Dir -SkillDir $script:ReviewSkillDir -KiroHome $fixture.KiroHome } | Out-Null
+    }
+    finally
+    {
+        Remove-ReviewFixture $fixture
+    }
+}
+
+function Test-PrepareReviewResumeRebuildsContextForAnOlderLaunch
+{
+    Import-IpeForTest
+    $fixture = New-ReviewFixture
+    try
+    {
+        $prepared = Invoke-TestPrepareReview -Fixture $fixture -Arguments @{ Base = $fixture.Base; Head = $fixture.Head; Label = 'old'; Scope = 'ticket' }
+        $launch = Read-TestJson $prepared.LaunchPath
+        [void]$launch.inputs.PSObject.Properties.Remove('context_path')
+        Remove-Item -LiteralPath (Join-Path $prepared.RunDir 'context.md') -Force
+        [System.IO.File]::WriteAllText($prepared.LaunchPath, ($launch | ConvertTo-Json -Depth 6))
+
+        $resumed = Prepare-Review -ResumeRunDir $prepared.RunDir -SkillDir $script:ReviewSkillDir -KiroHome $fixture.KiroHome
+        Assert-Equal 0 $resumed.ExitCode
+        Assert-Equal (Join-Path $prepared.RunDir 'context.md') (Read-TestJson $prepared.LaunchPath).inputs.context_path
+        Assert-True (Test-Path -LiteralPath (Join-Path $prepared.RunDir 'context.md') -PathType Leaf) 'resume did not rebuild context.md'
+        Assert-NotContains ($resumed.Report -join "`n") 'older run has no bounded context'
+        Assert-Contains ($resumed.Report -join "`n") (Join-Path $prepared.RunDir 'context.md')
     }
     finally
     {

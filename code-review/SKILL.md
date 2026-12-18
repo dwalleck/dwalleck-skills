@@ -174,7 +174,8 @@ and finish only the remaining phases in context, as that file describes.
    exactly four (the final batch may be smaller). Each worker judges one
    candidate; wait for a batch before starting the next. If a worker fails or
    returns no clear vote, judge that candidate once in context and record the
-   incomplete result. Never omit a candidate. If no candidates remain, skip
+   incomplete result with `verifier_status` and `fallback_reason` in
+   `verified.json`. Carry each non-null fallback reason into the report. Never omit a candidate. If no candidates remain, skip
    this step.
 4. **Dispatch 3 — sweep (max only).** Read `references/gap-sweep.md` and run
    one fresh sweep sub-agent with the current list.

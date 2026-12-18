@@ -69,4 +69,4 @@ under precision. Then the coordinator applies this rule:
 Keep every candidate whose vote is not a clear REFUTED, including one whose
 verifier returned no clear vote (keep it as PLAUSIBLE).
 
-Record each kept candidate's vote as its `verdict`.
+Record each kept candidate's vote as its `verdict`. For every kept and dropped candidate, also record `judged_by`, `verifier_status`, and `fallback_reason`: use `verifier_status: incomplete` and the exact concise reason when a sub-agent was unavailable, timed out, or returned no clear vote and the verify step supplied the one fallback judgment; use `complete` with `fallback_reason: null` for a clear sub-agent vote; use `not-attempted` with `fallback_reason: null` when the verify step judged it without attempting a sub-agent. The report must copy each non-null fallback reason into its findings output.

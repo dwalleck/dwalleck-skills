@@ -437,6 +437,7 @@ function Test-RunActivityLabelsMissingOptionalDataUnknown
         Assert-Contains $text 'missing_activity_sources=transcript:'
         Assert-Contains $text 'run_registry=unknown'
         Assert-Contains $text 'open_verifier_subagents=unknown'
+        Assert-Contains $text 'last_transcript_activity_utc=unknown'
         Assert-Contains $text 'recent_activity=unknown'
     }
     finally

@@ -6188,7 +6188,19 @@ function Test-IpeReviewGate
 {
     # The review gate of Merge-Ticket -ReviewDir (scripts README "Review gate"). Reads the <n>[-<label>].gate.json files
     # Export-ReviewFindings wrote; returns the pass line, or throws Ipe.ReviewGateOpen / Ipe.ReviewGateInvalid.
-    param([Parameter(Mandatory)][string]$ReviewDir, [string]$FollowUpTicket)
+    param(
+        [Parameter(Mandatory)][string]$ReviewDir,
+        [string]$FollowUpTicket,
+        [string]$SourceTree,
+        [string]$ExpectedBase,
+        [string]$ExpectedHead
+    )
+
+    $validatePins = [bool]($SourceTree -or $ExpectedBase -or $ExpectedHead)
+    if ($validatePins -and (-not $SourceTree -or -not $ExpectedBase -or -not $ExpectedHead))
+    {
+        throw (New-IpeErrorRecord -ErrorId 'Ipe.ReviewGateInvalid' -Message 'review gate pin validation needs SourceTree, ExpectedBase and ExpectedHead' -Category InvalidArgument)
+    }
 
     $rounds = [System.Collections.Generic.List[object]]::new()
     foreach ($path in [System.IO.Directory]::GetFiles($ReviewDir, '*.gate.json'))
@@ -6207,6 +6219,88 @@ function Test-IpeReviewGate
             throw (New-IpeErrorRecord -ErrorId 'Ipe.ReviewGateInvalid' -Message "$path is not a version 1 review gate file with a 'findings' list; export the round again with Export-ReviewFindings" -Category InvalidData)
         }
 
+        if ($validatePins)
+        {
+            $review = Get-IpeJsonValue $record 'review'
+            $requiredPins = @('base_sha', 'head_sha', 'source_tree', 'context_path', 'patch_path', 'patch_sha256')
+            foreach ($pinName in $requiredPins)
+            {
+                if (-not (Get-IpeJsonValue $review $pinName))
+                {
+                    throw (New-IpeErrorRecord -ErrorId 'Ipe.ReviewGateInvalid' -Message "$path has no review.$pinName pin; export the round again with Export-ReviewFindings" -Category InvalidData)
+                }
+            }
+
+            $runDir = [string](Get-IpeJsonValue $record 'runDir')
+            if (-not $runDir -or -not (Test-Path -LiteralPath $runDir -PathType Container))
+            {
+                throw (New-IpeErrorRecord -ErrorId 'Ipe.ReviewGateInvalid' -Message "$path points to missing review run $runDir" -Category ObjectNotFound)
+            }
+
+            $paramsPath = Join-Path $runDir 'params.json'
+            if (-not (Test-Path -LiteralPath $paramsPath -PathType Leaf))
+            {
+                throw (New-IpeErrorRecord -ErrorId 'Ipe.ReviewGateInvalid' -Message "$path review run has no params.json: $paramsPath" -Category ObjectNotFound)
+            }
+
+            $params = Read-IpeJsonFile -Path $paramsPath -ErrorId 'Ipe.ReviewGateInvalid'
+            $paramSource = [string](Get-IpeJsonValue $params 'source_tree')
+            if (-not $paramSource) { $paramSource = [string](Get-IpeJsonValue $params 'repo_dir') }
+            $paramBase = [string](Get-IpeJsonValue $params 'base_sha')
+            $paramHead = [string](Get-IpeJsonValue $params 'head_sha')
+            $paramContext = [string](Get-IpeJsonValue $params 'context_path')
+            if (-not $paramSource -or -not $paramBase -or -not $paramHead -or -not $paramContext)
+            {
+                throw (New-IpeErrorRecord -ErrorId 'Ipe.ReviewGateInvalid' -Message "$paramsPath lacks the review source/base/head/context pins" -Category InvalidData)
+            }
+
+            $paramDiff = Get-IpeJsonValue $params 'diff'
+            $paramPatch = if ([string](Get-IpeJsonValue $params 'target_kind') -eq 'repair') { [string](Get-IpeJsonValue $params 'patch_path') } else { [string](Get-IpeJsonValue $paramDiff 'path') }
+            $paramHash = [string](Get-IpeJsonValue $params 'patch_sha256')
+            if (-not $paramHash -and $paramPatch -and (Test-Path -LiteralPath $paramPatch -PathType Leaf))
+            {
+                $paramHash = (Get-FileHash -LiteralPath $paramPatch -Algorithm SHA256).Hash.ToUpperInvariant()
+            }
+            if (-not $paramPatch -or -not $paramHash)
+            {
+                throw (New-IpeErrorRecord -ErrorId 'Ipe.ReviewGateInvalid' -Message "$paramsPath lacks the review patch/hash pins" -Category InvalidData)
+            }
+
+            $comparisons = @(
+                @{ Name = 'base_sha'; Gate = [string](Get-IpeJsonValue $review 'base_sha'); Params = [string](Get-IpeJsonValue $params 'base_sha') }
+                @{ Name = 'head_sha'; Gate = [string](Get-IpeJsonValue $review 'head_sha'); Params = [string](Get-IpeJsonValue $params 'head_sha') }
+                @{ Name = 'source_tree'; Gate = Get-IpeNormalPath ([string](Get-IpeJsonValue $review 'source_tree')); Params = Get-IpeNormalPath $paramSource }
+                @{ Name = 'context_path'; Gate = Get-IpeNormalPath ([string](Get-IpeJsonValue $review 'context_path')); Params = Get-IpeNormalPath ([string](Get-IpeJsonValue $params 'context_path')) }
+                @{ Name = 'patch_path'; Gate = Get-IpeNormalPath ([string](Get-IpeJsonValue $review 'patch_path')); Params = Get-IpeNormalPath $paramPatch }
+                @{ Name = 'patch_sha256'; Gate = ([string](Get-IpeJsonValue $review 'patch_sha256')).ToUpperInvariant(); Params = $paramHash.ToUpperInvariant() }
+            )
+            foreach ($comparison in $comparisons)
+            {
+                if ($comparison.Gate -ne $comparison.Params)
+                {
+                    throw (New-IpeErrorRecord -ErrorId 'Ipe.ReviewGateInvalid' -Message "$path review.$($comparison.Name) does not match params.json ($($comparison.Gate) versus $($comparison.Params))" -Category InvalidData)
+                }
+            }
+
+            $contextPath = [string](Get-IpeJsonValue $review 'context_path')
+            $patchPath = [string](Get-IpeJsonValue $review 'patch_path')
+            foreach ($pin in @(
+                    @{ Name = 'context_path'; Path = $contextPath }
+                    @{ Name = 'patch_path'; Path = $patchPath }))
+            {
+                if (-not (Test-Path -LiteralPath $pin.Path -PathType Leaf))
+                {
+                    throw (New-IpeErrorRecord -ErrorId 'Ipe.ReviewGateInvalid' -Message "$path review.$($pin.Name) is missing: $($pin.Path)" -Category ObjectNotFound)
+                }
+            }
+
+            $actualHash = (Get-FileHash -LiteralPath $patchPath -Algorithm SHA256).Hash.ToUpperInvariant()
+            if ($actualHash -ne ([string](Get-IpeJsonValue $review 'patch_sha256')).ToUpperInvariant())
+            {
+                throw (New-IpeErrorRecord -ErrorId 'Ipe.ReviewGateInvalid' -Message "$path review.patch_sha256 does not match $patchPath" -Category InvalidData)
+            }
+        }
+
         $rounds.Add([pscustomobject]@{ Round = $round; Name = $name; Record = $record })
     }
 
@@ -6216,6 +6310,44 @@ function Test-IpeReviewGate
     }
 
     $latest = ($rounds | Measure-Object -Property Round -Maximum).Maximum
+    if ($validatePins)
+    {
+        $latestRounds = @($rounds | Where-Object { $_.Round -eq $latest })
+        $fullAtExpectedBase = $false
+        foreach ($round in $latestRounds)
+        {
+            $review = Get-IpeJsonValue $round.Record 'review'
+            $reviewSource = [string](Get-IpeJsonValue $review 'source_tree')
+            $reviewBase = [string](Get-IpeJsonValue $review 'base_sha')
+            $reviewHead = [string](Get-IpeJsonValue $review 'head_sha')
+            if (-not (Test-IpeSamePath $reviewSource $SourceTree) -or $reviewHead -ne $ExpectedHead)
+            {
+                throw (New-IpeErrorRecord -ErrorId 'Ipe.ReviewGateInvalid' -Message "$($round.Name) review pins do not match the source being merged: expected source $SourceTree head $ExpectedHead" -Category InvalidData)
+            }
+
+            if ([string](Get-IpeJsonValue $round.Record 'kind') -eq 'review')
+            {
+                if ($reviewBase -ne $ExpectedBase)
+                {
+                    throw (New-IpeErrorRecord -ErrorId 'Ipe.ReviewGateInvalid' -Message "$($round.Name) review base pin $reviewBase does not match the source being merged at $ExpectedBase" -Category InvalidData)
+                }
+
+                $fullAtExpectedBase = $true
+            }
+        }
+
+        if (-not $fullAtExpectedBase)
+        {
+            foreach ($round in $latestRounds)
+            {
+                if ([string](Get-IpeJsonValue $round.Record 'kind') -eq 'repair' -and [string](Get-IpeJsonValue (Get-IpeJsonValue $round.Record 'review') 'base_sha') -ne $ExpectedBase)
+                {
+                    throw (New-IpeErrorRecord -ErrorId 'Ipe.ReviewGateInvalid' -Message "$($round.Name) bounded review base pin does not match the source being merged at $ExpectedBase; prepare the full review for the changed base" -Category InvalidData)
+                }
+            }
+        }
+    }
+
     # An item is a blocking or decide finding, or a check that is not RESOLVED. It stays open until a check for the same
     # ID in a later round number exists; that check then decides (RESOLVED closes it, any other verdict is itself an
     # item). So an ID a later round leaves out is carried forward, and a reused ID in a later round is a new item.
@@ -6381,9 +6513,11 @@ function Merge-Ticket
     }
 
     $branch = $branchResult.Lines[0].Trim()
-    $gateLine = if ($ReviewDir) { Test-IpeReviewGate -ReviewDir (Get-IpeNormalPath $ReviewDir) -FollowUpTicket $FollowUpTicket } else { $null }
     if ($FastForwardOnly)
     {
+        $sourceHead = Get-IpeHead -Worktree $sourceTree
+        $expectedBase = Get-IpeHead -Worktree $integrationTree
+        $gateLine = if ($ReviewDir) { Test-IpeReviewGate -ReviewDir (Get-IpeNormalPath $ReviewDir) -FollowUpTicket $FollowUpTicket -SourceTree $sourceTree -ExpectedBase $expectedBase -ExpectedHead $sourceHead } else { $null }
         $fastForwardArguments = @{ Integration = $integrationTree; Source = $sourceTree; Branch = $branch; Id = $Id; Config = $config; Drive = $Drive }
         if ($PSCmdlet.ParameterSetName -eq 'Feature')
         {
@@ -6406,6 +6540,8 @@ function Merge-Ticket
     $sourceHead = Get-IpeHead -Worktree $sourceTree
     $sourceShort = Get-IpeHead -Worktree $sourceTree -Short
     $mergeHead = Get-IpeMergeHead -Worktree $integrationTree
+    $expectedBase = Get-IpeHead -Worktree $integrationTree
+    $gateLine = if ($ReviewDir) { Test-IpeReviewGate -ReviewDir (Get-IpeNormalPath $ReviewDir) -FollowUpTicket $FollowUpTicket -SourceTree $sourceTree -ExpectedBase $expectedBase -ExpectedHead $sourceHead } else { $null }
     $gitSeconds = $config.Timeouts.GitSeconds
     $report = [System.Collections.Generic.List[string]]::new()
     if ($gateLine)
@@ -6555,11 +6691,22 @@ function Test-IpeDeniedFileName
 
 function Hold-IpeDeniedSyncFiles
 {
-    param([Parameter(Mandatory)][string]$Tree, [Parameter(Mandatory)][hashtable]$Config)
+    param(
+        [Parameter(Mandatory)][string]$Tree,
+        [Parameter(Mandatory)][hashtable]$Config,
+        [object]$State
+    )
+
+    if ($null -eq $State)
+    {
+        $State = [pscustomobject]@{
+            Root = $null
+            Files = [System.Collections.Generic.List[object]]::new()
+            Report = [string[]]@()
+        }
+    }
 
     $status = Invoke-Git -Worktree $Tree -Arguments @('status', '--porcelain=v1', '-z', '--untracked-files=all', '--no-renames')
-    $held = [System.Collections.Generic.List[object]]::new()
-    $root = $null
     foreach ($entry in (Split-IpeNul $status.StdOut))
     {
         if ($entry.Length -le 3)
@@ -6575,45 +6722,77 @@ function Hold-IpeDeniedSyncFiles
             continue
         }
 
-        if ($null -eq $root)
+        if ($null -eq $State.Root)
         {
-            $root = Join-Path ([System.IO.Path]::GetTempPath()) "ipe-sync-denied-$([guid]::NewGuid().ToString('N'))"
-            [void][System.IO.Directory]::CreateDirectory($root)
+            $State.Root = Join-Path ([System.IO.Path]::GetTempPath()) "ipe-sync-denied-$([guid]::NewGuid().ToString('N'))"
+            [void][System.IO.Directory]::CreateDirectory($State.Root)
         }
 
         $full = Join-IpeTreePath -Root $Tree -Relative $relative
-        $exists = [System.IO.File]::Exists($full)
-        $bytes = if ($exists) { [System.IO.File]::ReadAllBytes($full) } else { $null }
-        $holding = Join-IpeTreePath -Root $root -Relative $relative
-        if ($exists)
+        $worktreeExists = [System.IO.File]::Exists($full)
+        $worktreeBytes = if ($worktreeExists) { [byte[]][System.IO.File]::ReadAllBytes($full) } else { $null }
+        $indexExists = $false
+        $indexBytes = $null
+        if ($indexState -notin @(' ', '?', 'D'))
+        {
+            $indexResult = Invoke-Git -Worktree $Tree -Arguments @('show', ":$relative") -AllowExitCodes @(0, 1, 128) -Bytes
+            if ($indexResult.ExitCode -eq 0)
+            {
+                $indexExists = $true
+                $indexBytes = [byte[]]$indexResult.Bytes
+            }
+        }
+
+        $headResult = Invoke-Git -Worktree $Tree -Arguments @('cat-file', '-e', "HEAD:$relative") -AllowExitCodes @(0, 1, 128)
+        $headExists = $headResult.ExitCode -eq 0
+        $holding = Join-IpeTreePath -Root $State.Root -Relative $relative
+        $record = [pscustomobject]@{
+            RelativePath = $relative
+            FullPath = $full
+            HoldingPath = $holding
+            Exists = $worktreeExists
+            Bytes = $worktreeBytes
+            IndexExists = $indexExists
+            IndexBytes = $indexBytes
+            IndexState = $indexState
+            WorktreeState = $worktreeState
+            HeadExists = $headExists
+        }
+
+        # Publish the record before changing the tree. The caller owns this state and can restore it even when a later
+        # holding or reset operation throws part way through this function.
+        [void]$State.Files.Add($record)
+        if ($worktreeExists)
         {
             [void][System.IO.Directory]::CreateDirectory([System.IO.Path]::GetDirectoryName($holding))
-            [System.IO.File]::WriteAllBytes($holding, $bytes)
+            [System.IO.File]::WriteAllBytes($holding, $worktreeBytes)
+        }
+        if ($indexExists)
+        {
+            [System.IO.File]::WriteAllBytes("$holding.index", $indexBytes)
         }
 
         $tracked = $indexState -ne '?' -or $worktreeState -ne '?'
         if ($tracked)
         {
-            [void](Invoke-Git -Worktree $Tree -Arguments @('restore', '--source=HEAD', '--staged', '--worktree', '--', $relative))
+            [void](Invoke-Git -Worktree $Tree -Arguments @('reset', '--quiet', 'HEAD', '--', $relative) -AllowExitCodes @(0, 1))
+            if ($headExists)
+            {
+                [void](Invoke-Git -Worktree $Tree -Arguments @('restore', '--source=HEAD', '--worktree', '--', $relative))
+            }
+            elseif (Test-Path -LiteralPath $full)
+            {
+                Remove-Item -LiteralPath $full -Recurse -Force
+            }
         }
-        elseif ($exists)
+        elseif ($worktreeExists)
         {
-            Remove-Item -LiteralPath $full -Force
+            Remove-Item -LiteralPath $full -Recurse -Force
         }
-
-        $held.Add([pscustomobject]@{
-                RelativePath = $relative
-                FullPath = $full
-                HoldingPath = $holding
-                Exists = $exists
-                Bytes = $bytes
-                WasStaged = $indexState -ne ' ' -and $indexState -ne '?'
-                WasTracked = $tracked
-            })
     }
 
-    $preservedReport = if ($held.Count -gt 0) { [string[]]@("preserved denied handoff file(s): $(@($held | ForEach-Object { $_.RelativePath }) -join ', ')") } else { [string[]]@() }
-    return [pscustomobject]@{ Root = $root; Files = $held.ToArray(); Report = $preservedReport }
+    $State.Report = if ($State.Files.Count -gt 0) { [string[]]@("preserved denied handoff file(s): $(@($State.Files | ForEach-Object { $_.RelativePath }) -join ', ')") } else { [string[]]@() }
+    return $State
 }
 
 function Restore-IpeDeniedSyncFiles
@@ -6626,34 +6805,65 @@ function Restore-IpeDeniedSyncFiles
     }
 
     $restored = [System.Collections.Generic.List[string]]::new()
-    foreach ($file in @($Held.Files))
+    try
     {
-        if ($file.Exists)
+        foreach ($file in @($Held.Files))
         {
             if (Test-Path -LiteralPath $file.FullPath -PathType Container)
             {
                 Remove-Item -LiteralPath $file.FullPath -Recurse -Force
             }
 
-            [void][System.IO.Directory]::CreateDirectory([System.IO.Path]::GetDirectoryName($file.FullPath))
-            [System.IO.File]::WriteAllBytes($file.FullPath, [byte[]]$file.Bytes)
-        }
-        elseif (Test-Path -LiteralPath $file.FullPath)
-        {
-            Remove-Item -LiteralPath $file.FullPath -Recurse -Force
-        }
+            if ($file.IndexExists)
+            {
+                [void][System.IO.Directory]::CreateDirectory([System.IO.Path]::GetDirectoryName($file.FullPath))
+                [System.IO.File]::WriteAllBytes($file.FullPath, [byte[]]$file.IndexBytes)
+                [void](Invoke-Git -Worktree $Tree -Arguments @('add', '--', $file.RelativePath))
+            }
+            elseif ($file.IndexState -eq 'D')
+            {
+                if ($file.HeadExists)
+                {
+                    [void](Invoke-Git -Worktree $Tree -Arguments @('rm', '-f', '--', $file.RelativePath))
+                }
+                else
+                {
+                    [void](Invoke-Git -Worktree $Tree -Arguments @('reset', '--quiet', 'HEAD', '--', $file.RelativePath) -AllowExitCodes @(0, 1))
+                    if (Test-Path -LiteralPath $file.FullPath)
+                    {
+                        Remove-Item -LiteralPath $file.FullPath -Recurse -Force
+                    }
+                }
+            }
+            else
+            {
+                [void](Invoke-Git -Worktree $Tree -Arguments @('reset', '--quiet', 'HEAD', '--', $file.RelativePath) -AllowExitCodes @(0, 1))
+            }
 
-        if ($file.WasStaged)
-        {
-            [void](Invoke-Git -Worktree $Tree -Arguments @('add', '-A', '--', $file.RelativePath))
-        }
+            if ($file.Exists)
+            {
+                if (Test-Path -LiteralPath $file.FullPath -PathType Container)
+                {
+                    Remove-Item -LiteralPath $file.FullPath -Recurse -Force
+                }
 
-        $restored.Add($file.RelativePath)
+                [void][System.IO.Directory]::CreateDirectory([System.IO.Path]::GetDirectoryName($file.FullPath))
+                [System.IO.File]::WriteAllBytes($file.FullPath, [byte[]]$file.Bytes)
+            }
+            elseif (Test-Path -LiteralPath $file.FullPath)
+            {
+                Remove-Item -LiteralPath $file.FullPath -Recurse -Force
+            }
+
+            $restored.Add($file.RelativePath)
+        }
     }
-
-    if ($Held.Root -and (Test-Path -LiteralPath $Held.Root))
+    finally
     {
-        Remove-Item -LiteralPath $Held.Root -Recurse -Force -ErrorAction SilentlyContinue
+        if ($Held.Root -and (Test-Path -LiteralPath $Held.Root))
+        {
+            Remove-Item -LiteralPath $Held.Root -Recurse -Force -ErrorAction SilentlyContinue
+        }
     }
 
     return [string[]]$restored.ToArray()
@@ -6710,13 +6920,20 @@ function Sync-Integration
     }
 
     $report = [System.Collections.Generic.List[string]]::new()
-    $held = $null
+    $held = [pscustomobject]@{
+        Root = $null
+        Files = [System.Collections.Generic.List[object]]::new()
+        Report = [string[]]@()
+    }
     $failure = $null
     $result = $null
     try
     {
-        $held = Hold-IpeDeniedSyncFiles -Tree $ticketTree -Config $config
-        $report.AddRange([string[]]@($held.Report))
+        $held = Hold-IpeDeniedSyncFiles -Tree $ticketTree -Config $config -State $held
+        if ($held.Files.Count -gt 0)
+        {
+            $report.AddRange([string[]]$held.Report)
+        }
 
         if ($Continue)
         {
@@ -8265,6 +8482,7 @@ function Get-RunActivity
     }
 
     $last = $sources | Sort-Object LastWriteUtc -Descending | Select-Object -First 1
+    $lastTranscript = $sources | Where-Object { $_.Name -eq 'transcript' } | Sort-Object LastWriteUtc -Descending | Select-Object -First 1
     $activityLines = [System.Collections.Generic.List[object]]::new()
     $throttleEvidence = [System.Collections.Generic.List[string]]::new()
     $errorEvidence = [System.Collections.Generic.List[string]]::new()
@@ -8318,12 +8536,19 @@ function Get-RunActivity
     if ($last)
     {
         $report.Add("last_activity_utc=$($last.LastWriteUtc.ToString('o')) source=$($last.Path)")
-        $report.Add("last_transcript_activity_utc=$($last.LastWriteUtc.ToString('o'))")
     }
     else
     {
         $report.Add('last_activity_utc=unknown (no readable activity source)')
-        $report.Add('last_transcript_activity_utc=unknown')
+    }
+
+    if ($lastTranscript)
+    {
+        $report.Add("last_transcript_activity_utc=$($lastTranscript.LastWriteUtc.ToString('o')) source=$($lastTranscript.Path)")
+    }
+    else
+    {
+        $report.Add('last_transcript_activity_utc=unknown (no readable transcript source)')
     }
 
     if ($ActivityPath -or $TranscriptPath)
@@ -8405,6 +8630,7 @@ function Get-RunActivity
         ActivityPath = if ($ActivityPath) { Get-IpeNormalPath $ActivityPath } else { $null }
         TranscriptPath = if ($TranscriptPath) { Get-IpeNormalPath $TranscriptPath } else { $null }
         LastActivityUtc = if ($last) { $last.LastWriteUtc } else { $null }
+        LastTranscriptActivityUtc = if ($lastTranscript) { $lastTranscript.LastWriteUtc } else { $null }
         ThrottleCount = $throttleEvidence.Count
         ErrorCount = $errorEvidence.Count
         OpenVerifierSubagents = $verifiers
@@ -8690,6 +8916,44 @@ function Export-ReviewFindings
 
     $paramsPath = Join-Path $RunDir 'params.json'
     $params = if (Test-Path -LiteralPath $paramsPath -PathType Leaf) { Read-IpeJsonFile -Path $paramsPath -ErrorId 'Ipe.ReviewRunInvalid' } else { $null }
+    $reviewPins = $null
+    $reviewBase = [string](Get-IpeJsonValue $params 'base_sha')
+    $reviewHead = [string](Get-IpeJsonValue $params 'head_sha')
+    $reviewSourceTree = [string](Get-IpeJsonValue $params 'source_tree')
+    if (-not $reviewSourceTree) { $reviewSourceTree = [string](Get-IpeJsonValue $params 'repo_dir') }
+    $reviewContextPath = [string](Get-IpeJsonValue $params 'context_path')
+    $reviewDiff = Get-IpeJsonValue $params 'diff'
+    $reviewPatchPath = if ($kind -eq 'repair') { [string](Get-IpeJsonValue $params 'patch_path') } else { [string](Get-IpeJsonValue $reviewDiff 'path') }
+    $reviewPatchHash = [string](Get-IpeJsonValue $params 'patch_sha256')
+    if (-not $reviewPatchHash -and $reviewPatchPath -and (Test-Path -LiteralPath $reviewPatchPath -PathType Leaf))
+    {
+        $reviewPatchHash = (Get-FileHash -LiteralPath $reviewPatchPath -Algorithm SHA256).Hash.ToUpperInvariant()
+    }
+
+    $pinDataComplete = $reviewBase -and $reviewHead -and $reviewSourceTree -and $reviewContextPath -and $reviewPatchPath -and $reviewPatchHash
+    if ($pinDataComplete)
+    {
+        foreach ($pin in @(
+                @{ Name = 'source_tree'; Value = $reviewSourceTree; Type = 'Container' }
+                @{ Name = 'context_path'; Value = $reviewContextPath; Type = 'Leaf' }
+                @{ Name = 'patch_path'; Value = $reviewPatchPath; Type = 'Leaf' }))
+        {
+            try { Assert-IpeAbsolutePath -Path $pin.Value -Name $pin.Name } catch { throw (New-IpeErrorRecord -ErrorId 'Ipe.ReviewRunInvalid' -Message "$paramsPath has a non-absolute $($pin.Name) pin: $($pin.Value)" -Category InvalidData) }
+            if (-not (Test-Path -LiteralPath $pin.Value -PathType $pin.Type))
+            {
+                throw (New-IpeErrorRecord -ErrorId 'Ipe.ReviewRunInvalid' -Message "$paramsPath points to missing $($pin.Name) $($pin.Value); prepare the review again" -Category ObjectNotFound)
+            }
+        }
+
+        $reviewPins = [ordered]@{
+            base_sha = $reviewBase
+            head_sha = $reviewHead
+            source_tree = Get-IpeNormalPath $reviewSourceTree
+            context_path = Get-IpeNormalPath $reviewContextPath
+            patch_path = Get-IpeNormalPath $reviewPatchPath
+            patch_sha256 = $reviewPatchHash.ToUpperInvariant()
+        }
+    }
     $findingsPath = Join-Path $RunDir 'findings.json'
     $scenarios = @()
     if (Test-Path -LiteralPath $findingsPath -PathType Leaf)
@@ -8791,6 +9055,7 @@ function Export-ReviewFindings
         $category = [string](Get-IpeJsonValue $finding 'category')
         $verdict = [string](Get-IpeJsonValue $finding 'verdict')
         $summary = [string](Get-IpeJsonValue $finding 'summary')
+        $fallbackReason = [string](Get-IpeJsonValue $finding 'fallback_reason')
         $label = if ($entry.Dropped) { ' (dropped)' } else { '' }
         $location = if ($null -ne $line -and "$line" -ne '') { "${file}:$line" } else { $file }
         $lines.Add('')
@@ -8802,7 +9067,7 @@ function Export-ReviewFindings
         {
             $gate = Get-IpeFindingGate -Category $category -Verdict $verdict
             $lines.Add((Get-IpeGateLine -Gate $gate.Gate -Handling $gate.Handling))
-            $gateEntries.Add([ordered]@{ id = $id; location = $location; category = $category; verdict = $verdict; gate = $gate.Gate; handling = $gate.Handling; summary = $summary })
+            $gateEntries.Add([ordered]@{ id = $id; location = $location; category = $category; verdict = $verdict; gate = $gate.Gate; handling = $gate.Handling; summary = $summary; fallback_reason = if ($fallbackReason) { [string]$fallbackReason } else { $null } })
             if ($gate.Gate -eq 'deferred')
             {
                 $deferredRows.Add([pscustomobject]@{ Section = $gate.Handling; Ticket = $Ticket; Round = [System.IO.Path]::GetFileNameWithoutExtension($Out); Finding = $id; Location = $location; Category = $category; Summary = $summary })
@@ -8823,6 +9088,11 @@ function Export-ReviewFindings
                 $lines.Add("$($part[0]): $($part[1].Replace("`r`n", "`n").Trim())")
             }
         }
+        if ($fallbackReason)
+        {
+            $lines.Add('')
+            $lines.Add("Verification fallback: $fallbackReason")
+        }
     }
 
     $gateCount = { param($Name) @($gateEntries | Where-Object { $_.gate -eq $Name }).Count }
@@ -8839,6 +9109,7 @@ function Export-ReviewFindings
         kind = $kind
         runDir = $RunDir
         report = $Out
+        review = $reviewPins
         ticket = if ($Ticket) { $Ticket } else { $null }
         findings = @($gateEntries.ToArray())
         checks = @($checkEntries.ToArray())
@@ -9186,13 +9457,67 @@ function Invoke-IpeReviewResume
         throw (New-IpeErrorRecord -ErrorId 'Ipe.ReviewRunInvalid' -Message "no launch.json in $RunDir; prepare the review again with Prepare-Review" -Category ObjectNotFound)
     }
 
-    $launchText = [System.IO.File]::ReadAllText($launchPath)
     $launch = Read-IpeJsonFile -Path $launchPath -ErrorId 'Ipe.ReviewRunInvalid'
-    $contextPath = [string](Get-IpeJsonValue (Get-IpeJsonValue $launch 'inputs') 'context_path')
-    if ($contextPath -and -not (Test-Path -LiteralPath $contextPath -PathType Leaf))
+    $inputs = Get-IpeJsonValue $launch 'inputs'
+    if ($null -eq $inputs)
     {
-        throw (New-IpeErrorRecord -ErrorId 'Ipe.ReviewRunInvalid' -Message "$launchPath points to missing context_path $contextPath" -Category ObjectNotFound)
+        throw (New-IpeErrorRecord -ErrorId 'Ipe.ReviewRunInvalid' -Message "$launchPath has no inputs; prepare the review again with Prepare-Review" -Category InvalidData)
     }
+
+    $contextPath = [string](Get-IpeJsonValue $inputs 'context_path')
+    if ($contextPath)
+    {
+        Assert-IpeAbsolutePath -Path $contextPath -Name 'context_path'
+        if (-not (Test-Path -LiteralPath $contextPath -PathType Leaf))
+        {
+            throw (New-IpeErrorRecord -ErrorId 'Ipe.ReviewRunInvalid' -Message "$launchPath points to missing context_path $contextPath" -Category ObjectNotFound)
+        }
+    }
+    else
+    {
+        $paramsPath = Join-Path $RunDir 'params.json'
+        if (-not (Test-Path -LiteralPath $paramsPath -PathType Leaf))
+        {
+            throw (New-IpeErrorRecord -ErrorId 'Ipe.ReviewRunInvalid' -Message "$launchPath has no context_path and $paramsPath is missing; prepare the review again with Prepare-Review" -Category InvalidData)
+        }
+
+        $params = Read-IpeJsonFile -Path $paramsPath -ErrorId 'Ipe.ReviewRunInvalid'
+        $repoDir = [string](Get-IpeJsonValue $params 'repo_dir')
+        $sourceTree = [string](Get-IpeJsonValue $params 'source_tree')
+        if (-not $sourceTree) { $sourceTree = $repoDir }
+        $baseSha = [string](Get-IpeJsonValue $params 'base_sha')
+        $headSha = [string](Get-IpeJsonValue $params 'head_sha')
+        if (-not $repoDir -or -not $sourceTree -or -not $baseSha -or -not $headSha)
+        {
+            throw (New-IpeErrorRecord -ErrorId 'Ipe.ReviewRunInvalid' -Message "$launchPath has no context_path and params.json lacks repo_dir/source_tree, base_sha or head_sha; prepare the review again with Prepare-Review" -Category InvalidData)
+        }
+
+        $diff = Get-IpeJsonValue $params 'diff'
+        $diffPath = [string](Get-IpeJsonValue $diff 'path')
+        $repairPatchPath = [string](Get-IpeJsonValue $params 'patch_path')
+        $patchSha256 = [string](Get-IpeJsonValue $params 'patch_sha256')
+        $contextPath = Join-Path $RunDir 'context.md'
+        $repoMatchesHead = Get-IpeJsonValue $params 'repo_matches_head'
+        $findingIds = [string[]]@(@(Get-IpeJsonValue $params 'finding_ids') | Where-Object { $_ })
+        $scope = [string](Get-IpeJsonValue $params 'scope')
+        if (-not $scope) { $scope = 'resume from saved review' }
+        [void](Write-IpeReviewContext -Path $contextPath -RepoDir $repoDir -SourceTree $sourceTree -BaseSha $baseSha -HeadSha $headSha -DiffPath $diffPath -RepairPatchPath $repairPatchPath -PatchSha256 $patchSha256 -FindingIds $findingIds -Ticket ([string](Get-IpeJsonValue $params 'ticket')) -Spec ([string](Get-IpeJsonValue $params 'spec')) -Rules ([string](Get-IpeJsonValue $params 'rules')) -ImpactNote ([string](Get-IpeJsonValue $params 'impact_note')) -Evidence ([string[]]@(@(Get-IpeJsonValue $params 'evidence') | Where-Object { $_ })) -Scope $scope -Escalation ([string](Get-IpeJsonValue $params 'escalation')) -EscalationNote ([string](Get-IpeJsonValue $params 'escalation_note')) -RepoMatchesHead $repoMatchesHead)
+        $contextProperty = $inputs.PSObject.Properties['context_path']
+        if ($null -eq $contextProperty)
+        {
+            [void]$inputs.PSObject.Properties.Add([System.Management.Automation.PSNoteProperty]::new('context_path', $contextPath))
+        }
+        else
+        {
+            $inputs.context_path = $contextPath
+        }
+
+        $launch.inputs = $inputs
+        $launchText = ($launch | ConvertTo-Json -Depth 8) + "`n"
+        [System.IO.File]::WriteAllText($launchPath, $launchText, [System.Text.UTF8Encoding]::new($false))
+    }
+
+    $launchText = [System.IO.File]::ReadAllText($launchPath)
     $workflowPath = [string](Get-IpeJsonValue $launch 'workflowPath')
     if (-not $workflowPath)
     {
@@ -9636,6 +9961,8 @@ function Prepare-Review
                 $assignment.Add("- Impact note: $(& $orNone $ImpactNote)")
                 $assignment.Add("- Evidence: $evidenceText")
                 $assignment.Add("- Scope: $scopeText.")
+                $assignment.Add("- Escalation condition: $(& $orNone $Escalation)")
+                $assignment.Add("- Escalation note: $(& $orNone $escalationDetail)")
                 $assignment.Add('')
                 $assignment.Add('## Finding IDs')
                 $assignment.Add('')
@@ -9661,7 +9988,7 @@ function Prepare-Review
                 }
 
                 Write-IpeReviewFile -Path $assignmentPath -Text (($assignment -join "`n") + "`n")
-                [void](Write-IpeReviewContext -Path $contextPath -RepoDir $Worktree -SourceTree $Worktree -BaseSha $baseSha -HeadSha $headSha -DiffPath $null -RepairPatchPath $patch -PatchSha256 $patchHash -FindingIds $FindingIds -Ticket $Ticket -Spec $Spec -Rules $Rules -ImpactNote $ImpactNote -Evidence $Evidence -Scope $scopeText -Escalation $Escalation -EscalationNote $EscalationNote -RepoMatchesHead $repoMatchesHead)
+                [void](Write-IpeReviewContext -Path $contextPath -RepoDir $Worktree -SourceTree $Worktree -BaseSha $baseSha -HeadSha $headSha -DiffPath $null -RepairPatchPath $patch -PatchSha256 $patchHash -FindingIds $FindingIds -Ticket $Ticket -Spec $Spec -Rules $Rules -ImpactNote $ImpactNote -Evidence $Evidence -Scope $scopeText -Escalation $Escalation -EscalationNote $escalationDetail -RepoMatchesHead $repoMatchesHead)
                 $params = [ordered]@{
                     recipe = $script:ReviewRepairRecipe
                     level = 'repair'
@@ -9687,7 +10014,7 @@ function Prepare-Review
                     impact_note = $ImpactNote
                     evidence = [string[]]@($Evidence)
                     scope = $scopeText
-                    escalation_note = $EscalationNote
+                    escalation_note = $escalationDetail
                     created_utc = $stamp
                     escalation = if ($Escalation) { $Escalation } else { $null }
                 }
@@ -9782,6 +10109,10 @@ function Prepare-Review
                 $instructions.Add("Integration base: $diffBase. Reviewed head: $headSha. Source tree: $Worktree.")
                 $instructions.Add("Scope: $fullScope.")
                 $instructions.Add("Impact note: $(& $orNone $ImpactNote). Evidence: $evidenceText.")
+                if ($Escalation)
+                {
+                    $instructions.Add("Escalation condition: $Escalation. Escalation note: $(& $orNone $escalationDetail).")
+                }
                 $instructions.Add('Challenge the impact note against affected callers and requirements; it is context, not a review limit.')
                 foreach ($line in $extraInstructions)
                 {
@@ -9826,6 +10157,7 @@ function Prepare-Review
                     base_sha = $diffBase
                     head_sha = $headSha
                     escalation = if ($Escalation) { $Escalation } else { $null }
+                    escalation_note = if ($Escalation) { $escalationDetail } else { $null }
                 }
                 if ($Escalation)
                 {

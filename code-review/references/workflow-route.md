@@ -176,7 +176,7 @@ only under the run folder glob, run only read-only `git -C` commands and
 run_workflow(
   workflowPath = "<kiro_home>/workflows/<recipe>.workflow.json",
   runLabel     = "code-review-<level>-<repo>-<target>",
-  inputs       = { …the ten inputs below, all strings… })
+  inputs       = { …the eleven inputs below, all strings… })
 ```
 
 | Input | Value |
@@ -246,7 +246,7 @@ completed without a usable `findings.md` (W5):
       context. The run line then says `route: workflow (<recipe>), then
       in-context for <phases>` (see `references/output.md`).
    3. Rerun only the missing finders: a failed run cannot be resumed, so
-      relaunch the same recipe with the same ten inputs and the same
+      relaunch the same recipe with the same eleven inputs and the same
       `run_dir`. Finders with a valid `candidates/<angle-key>.json` finish at
       once; the rest run, then verify and report run as usual. repo-toolkit's
       `Prepare-Review -ResumeRunDir <run_dir>` prints that call.
