@@ -69,6 +69,8 @@ function Install-RunnerSeams
 
 function Install-ProcessSeam
 {
+    # $global:IpeProcessTest.ExitCode/TimedOut select the returned outcome; absent, the process succeeds (ExitCode 0,
+    # TimedOut $false), matching every caller that does not set them.
     & (Get-Module ipe) {
         function script:Invoke-IpeProcess
         {
@@ -91,7 +93,9 @@ function Install-ProcessSeam
                 [System.IO.File]::WriteAllText($LogPath, $text)
             }
 
-            return [pscustomobject]@{ ExitCode = 0; TimedOut = $false; ElapsedSeconds = 0.1; LogPath = $LogPath; StdOut = ''; StdErr = '' }
+            $timedOut = if ($global:IpeProcessTest.ContainsKey('TimedOut')) { [bool]$global:IpeProcessTest.TimedOut } else { $false }
+            $exitCode = if ($global:IpeProcessTest.ContainsKey('ExitCode')) { [int]$global:IpeProcessTest.ExitCode } elseif ($timedOut) { -1 } else { 0 }
+            return [pscustomobject]@{ ExitCode = $exitCode; TimedOut = $timedOut; ElapsedSeconds = 0.1; LogPath = $LogPath; StdOut = ''; StdErr = '' }
         }
     }
 }
@@ -1307,6 +1311,61 @@ function Test-PlaywrightUsesThePowerShellContractAndConfiguredProcessSeam
         Assert-Equal (Join-Path $root '.ipe-logs\pw-playwright.log') $global:IpeProcessTest.Calls[0].LogPath
         Assert-Contains ($result.Report -join "`n") "playwright $scriptPath filter 'smoke'"
         Assert-Contains $result.Report "log: $(Join-Path $root '.ipe-logs\pw-playwright.log')"
+    }
+    finally
+    {
+        Remove-Variable -Name IpeProcessTest -Scope Global -ErrorAction SilentlyContinue
+        Remove-TempDir $root
+        Remove-TempDir $configDir
+    }
+}
+
+function Test-PlaywrightReportsFailureAndExitCodeOneOnANonZeroExit
+{
+    Import-IpeForTest
+    Install-ProcessSeam
+    $root = New-TempDir
+    $configDir = New-TempDir
+    try
+    {
+        $scriptPath = Join-Path $root 'Run-WebE2E.ps1'
+        Write-TestBytes -Path $scriptPath -Text "param([string]`$Filter)`n"
+        $config = New-TestConfig -Directory $configDir -Overrides @{ UseSubst = '$false' }
+        $global:IpeProcessTest = @{ Calls = [System.Collections.Generic.List[object]]::new(); ExitCode = 3 }
+        $result = Invoke-Playwright -Worktree $root -Script $scriptPath -Filter 'smoke' -WorkingDirectory $root -TimeoutSeconds 17 -Tag 'pw' -ConfigPath $config
+        Assert-Equal 1 $result.ExitCode
+        Assert-Equal 3 $result.Process.ExitCode
+        Assert-Equal $false $result.Process.TimedOut
+        Assert-Contains ($result.Report -join "`n") "playwright $scriptPath filter 'smoke' in ${root}: FAIL (exit 3)"
+        Assert-Contains $result.Report "log: $(Join-Path $root '.ipe-logs\pw-playwright.log')"
+        Assert-Contains $result.Report 'playwright: FAIL (exit 3)'
+    }
+    finally
+    {
+        Remove-Variable -Name IpeProcessTest -Scope Global -ErrorAction SilentlyContinue
+        Remove-TempDir $root
+        Remove-TempDir $configDir
+    }
+}
+
+function Test-PlaywrightReportsFailureAndExitCodeOneOnATimeout
+{
+    Import-IpeForTest
+    Install-ProcessSeam
+    $root = New-TempDir
+    $configDir = New-TempDir
+    try
+    {
+        $scriptPath = Join-Path $root 'Run-WebE2E.ps1'
+        Write-TestBytes -Path $scriptPath -Text "param([string]`$Filter)`n"
+        $config = New-TestConfig -Directory $configDir -Overrides @{ UseSubst = '$false' }
+        $global:IpeProcessTest = @{ Calls = [System.Collections.Generic.List[object]]::new(); TimedOut = $true }
+        $result = Invoke-Playwright -Worktree $root -Script $scriptPath -Filter 'smoke' -WorkingDirectory $root -TimeoutSeconds 17 -Tag 'pw' -ConfigPath $config
+        Assert-Equal 1 $result.ExitCode
+        Assert-Equal $true $result.Process.TimedOut
+        Assert-Contains ($result.Report -join "`n") "playwright $scriptPath filter 'smoke' in ${root}: FAIL (timed out after 17 s)"
+        Assert-Contains $result.Report "log: $(Join-Path $root '.ipe-logs\pw-playwright.log')"
+        Assert-Contains $result.Report 'playwright: FAIL (timed out after 17 s)'
     }
     finally
     {

@@ -1061,6 +1061,59 @@ function Test-ClaimTicketSubstitutesOnlyDocumentedPlaceholdersAndUsesCallerTimeo
     }
 }
 
+function Test-ClaimTicketReportsFailureAndExitCodeOneOnANonZeroExit
+{
+    Import-IpeForTest
+    Install-ProcessSeam
+    $root = New-TempDir
+    $configDir = New-TempDir
+    try
+    {
+        $config = New-TestConfig -Directory $configDir -Overrides @{ UseSubst = '$false' }
+        $global:IpeProcessTest = @{ Calls = [System.Collections.Generic.List[object]]::new(); ExitCode = 2 }
+        $result = Claim-Ticket -Ticket 'PAY-123' -Worktree $root -WorkingDirectory $root -Command @('claim.exe', '--ticket', '{ticket}') -TimeoutSeconds 23 -ConfigPath $config
+        Assert-Equal 1 $result.ExitCode
+        Assert-Equal 2 $result.Process.ExitCode
+        Assert-Equal $false $result.Process.TimedOut
+        Assert-Equal (Join-Path $root '.ipe-logs\claim-PAY-123.log') $result.LogPath
+        Assert-Contains ($result.Report -join "`n") 'claim PAY-123: FAIL (exit 2)'
+        Assert-Contains $result.Report "log: $(Join-Path $root '.ipe-logs\claim-PAY-123.log')"
+        Assert-Contains $result.Report 'claim: FAIL (exit 2)'
+    }
+    finally
+    {
+        Remove-Variable -Name IpeProcessTest -Scope Global -ErrorAction SilentlyContinue
+        Remove-TempDir $root
+        Remove-TempDir $configDir
+    }
+}
+
+function Test-ClaimTicketReportsFailureAndExitCodeOneOnATimeout
+{
+    Import-IpeForTest
+    Install-ProcessSeam
+    $root = New-TempDir
+    $configDir = New-TempDir
+    try
+    {
+        $config = New-TestConfig -Directory $configDir -Overrides @{ UseSubst = '$false' }
+        $global:IpeProcessTest = @{ Calls = [System.Collections.Generic.List[object]]::new(); TimedOut = $true }
+        $result = Claim-Ticket -Ticket 'PAY-123' -Worktree $root -WorkingDirectory $root -Command @('claim.exe', '--ticket', '{ticket}') -TimeoutSeconds 23 -ConfigPath $config
+        Assert-Equal 1 $result.ExitCode
+        Assert-Equal $true $result.Process.TimedOut
+        Assert-Equal (Join-Path $root '.ipe-logs\claim-PAY-123.log') $result.LogPath
+        Assert-Contains ($result.Report -join "`n") 'claim PAY-123: FAIL (timed out after 23 s)'
+        Assert-Contains $result.Report "log: $(Join-Path $root '.ipe-logs\claim-PAY-123.log')"
+        Assert-Contains $result.Report 'claim: FAIL (timed out after 23 s)'
+    }
+    finally
+    {
+        Remove-Variable -Name IpeProcessTest -Scope Global -ErrorAction SilentlyContinue
+        Remove-TempDir $root
+        Remove-TempDir $configDir
+    }
+}
+
 function New-SyncFixture
 {
     # The main tree (branch main) is the integration tree: web/package.json, src/a.txt and a .gitignore for the install
