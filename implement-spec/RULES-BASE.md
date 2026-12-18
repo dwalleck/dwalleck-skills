@@ -1,6 +1,6 @@
 # Baseline rules
 
-Rules version: 2.3
+Rules version: 2.4
 Model: <model id>
 
 Start every run's rules file from these, then add the run's concrete commands, build slots, hosts and paths. Each
@@ -61,8 +61,9 @@ line came from a retro of an earlier run. The rules file is the single source of
   the run's known-intermittent list (`Invoke-Focused`, or `Repeat-Tests` to rerun it several times). Rerun the full
   check only when the focused rerun fails too.
 - One full check per verified state; a second only after a failure.
-- While an independent review of your code is pending, run focused tests only; the full check follows that review's
-  repairs.
+- `READY FOR REVIEW` is the focused-check gate: the ticket HEAD is committed, focused tests and checks pass, and the current handoff records the exact base, candidate HEAD and source-tree pins. Do not run `Sync-Integration` or `Invoke-FullCheck` before independent review.
+- After the final ticket-review or repair round, inside the reserved verification window, the implementer synchronizes the current integration tip and runs `Invoke-FullCheck` exactly once on that final candidate. `READY TO MERGE` requires its passing record and immutable evidence tied to the exact candidate pins.
+- If synchronization or conflict resolution changes ticket-owned source or tests after the last review, the old review and focused proof are invalid. Run the appropriate review or repair and focused verification before the final full check; do not claim that the old review covered the changed candidate.
 - Run no full check while your own end-to-end run or a load test is running.
 - Run a batch of focused runs (several test classes, isolated reruns, a red→green pair, a mutation sweep) inside one
   hold of the build lock.
@@ -89,17 +90,25 @@ line came from a retro of an earlier run. The rules file is the single source of
 
 - Root reserves a verification window for one exact candidate revision. Do not start overlapping full checks or mutate the
   candidate while the window is open. A reservation records owner, checkout, revision, purpose and expiry in the ledger.
+- The post-review verification window is the only place the implementer performs the final `Sync-Integration` and
+  `Invoke-FullCheck` pair. Confirm the candidate HEAD, tree hash, clean state, review base/head and evidence paths before
+  the full check; archive its passing record and immutable evidence for that exact revision before reporting `READY TO MERGE`.
 - Required evidence proves the acceptance criterion on the pinned tree. Investigative probes can expose uncertainty but do
   not satisfy acceptance. Archive logs and reports with `Save-VerificationEvidence`; the archive is an immutable snapshot,
   while the command result and verdict remain separate evidence.
-- Before a full check, confirm the candidate HEAD, tree hash, clean state, review base/head and evidence paths. After a
-  pause or crash, reconcile those facts against Git and runtime state before reusing a result. Never treat a stale
-  reservation or unpinned log as proof.
+- Before the final full check, confirm the candidate HEAD, tree hash, clean state, review base/head and evidence paths. If a
+  pause or crash occurs, reconcile those facts against Git and runtime state before reusing a result.
+- If synchronization or conflict resolution changes ticket-owned source or tests after the last review, reconcile the pins,
+  invalidate the old review and focused evidence, and complete the appropriate review or repair plus focused verification
+  before the final full check. Never treat a stale reservation or unpinned log as proof.
 
 ## Implementation and repairs
 
 - Implement one behavior at a time through the existing TDD and public seams. Trace affected callers and existing tests
   before changing behavior. Keep focused evidence tied to the candidate HEAD.
+- A ticket implementer reports `READY FOR REVIEW` only after the committed ticket HEAD passes focused checks and the
+  handoff records exact base, head and source-tree pins plus the current handoff. This report is not a full-check gate;
+  `Sync-Integration` and `Invoke-FullCheck` wait until the final review or repair round is complete.
 - A repair batch names the finding IDs, prior report, exact base/head, patch hash, focused checks, and any negative control.
   The IDs are only the round's blocking and decide IDs (see "Reviews"), plus IDs root promoted and every blocking or
   decide ID still open from an earlier round; deferred and follow-up findings never go to a repair review. An ID a
@@ -205,16 +214,20 @@ line came from a retro of an earlier run. The rules file is the single source of
 - Merge with `git merge --no-ff --no-commit` and resolve each conflict by hand; commit only after the check passes,
   and `git merge --abort` on failure, so a failed check never leaves a commit on the integration branch. `-X theirs`
   and `-X ours` silently drop your own edits.
-- When the merged tree equals the source branch's HEAD tree and the source's handoff records a passing full check on
-  that HEAD, record "verified by the implementer at <sha>" and skip the full check. Otherwise run it once.
+- When the merged tree equals the source branch's HEAD tree and the source's final post-review full-check record covers
+  that exact HEAD, `Merge-Ticket` reuses the record and runs no redundant full check. Otherwise it runs the normal check
+  once. The record's reusable dirty-path rule ignores only configured `Commit.DenyNames` matches; ordinary untracked
+  paths and denied names or segments not configured remain invalidating.
 - A merger reruns only the checked-in mutations whose files the merge changed relative to the source HEAD; on a
   tree-equal merge that is none. Each must still go red, except a record declared `control`, which must survive.
 - A merger always passes `-ReviewDir <run dir>\reviews\<NN>`, plus `-FollowUpTicket <ref>` when the ticket has
   test-coverage findings. Set `Review.RequireGate = $true` in the repo-toolkit config, so Merge-Ticket refuses to run
   without `-ReviewDir`. The review gate is a hard stop: `Ipe.ReviewGateOpen` (exit 1) merges nothing, and the merger
   reports the open IDs to root instead of fixing them.
-- An implementer brings the integration tip into its branch with `Sync-Integration`, which reruns the seed `Install`
-  when the merge changes a `package.json` or `package-lock.json`. A conflict exits 3 with the merge in progress:
-  resolve, stage, then run `Sync-Integration -Continue`.
+- After the final ticket review or repair round, and only inside the reserved verification window, an implementer brings the
+  current integration tip into its branch with `Sync-Integration`, which reruns the seed `Install` when the merge changes a
+  `package.json` or `package-lock.json`, then runs `Invoke-FullCheck` exactly once on that candidate. A conflict exits 3
+  with the merge in progress: resolve, stage, then run `Sync-Integration -Continue`. If the resolution changes
+  ticket-owned source or tests, stop for the appropriate review or repair and focused verification before the full check.
 - Run long jobs (checks, builds, end-to-end runs) in the foreground from a script, with per-command timeouts. Use
   background jobs or a Monitor only where the run's rules file says the harness supports them.

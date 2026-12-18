@@ -10,8 +10,10 @@ Launch each prompt as its own `run_workflow` call with `modelId` set to the rule
 differs between single-step launches and steps inside a multi-step recipe.
 
 Before implementation, point the worker at the rules file's **Pins and impact** section and require a change-impact note
-covering affected callers, interfaces, tests, and compatibility risks. Before merge, point it at **Verification window
-and evidence** and require the full-check record plus immutable evidence for the reviewed revision.
+covering affected callers, interfaces, tests, and compatibility risks. Before independent review, require focused evidence tied
+to the committed candidate pins. After the final review or repair round, point the worker at **Verification window and
+evidence** and require the post-review `Sync-Integration`, one `Invoke-FullCheck`, its passing record and immutable
+evidence for the final candidate.
 
 Fill `<stack skills>` from the installed skills for the project's language and test framework: the test-quality
 skill (anti-patterns, smells), the test-running skill, and the diagnostics and performance skills. Agents load only
@@ -35,7 +37,15 @@ worth reading>. You are the sole writer in this worktree. Before editing, write 
 User decisions that bind this ticket: <pointers>. If the ticket or a decision reads differently from what the code
 shows you, stop and report it as a user decision needed.
 
-Done means: the ticket's checkboxes are met with evidence tied to the candidate HEAD, focused tests/checks pass, and your handoff is current with the change-impact note, verification paths, and Friction list. Report READY FOR REVIEW with the exact base/head/tree pins. Do not run `Sync-Integration` or `Invoke-FullCheck` before independent review. After the final review/repair round, inside root's reserved verification window, synchronize the integration tip into your branch and run `Invoke-FullCheck` exactly once on that final candidate. Report READY TO MERGE only then, with the passing full-check record and immutable evidence for that exact revision. Repairs name finding IDs, use the bounded [repair-review protocol](../code-review/references/repair-review.md), and include focused evidence for the new HEAD.
+Done means: the ticket's checkboxes are met with evidence tied to the committed candidate HEAD, focused tests and checks
+pass, and your handoff is current with the change-impact note, verification paths, and Friction list. Report READY FOR
+REVIEW with the exact integration base, candidate HEAD and source-tree pins. This gate does not run `Sync-Integration`
+or `Invoke-FullCheck`. After the final review or repair round, inside root's reserved verification window, synchronize the
+current integration tip and run `Invoke-FullCheck` exactly once on that final candidate. If synchronization or conflict
+resolution changes ticket-owned source or tests, the old review and focused evidence no longer cover the candidate; complete
+the appropriate review or repair and focused checks before the final full check. Report READY TO MERGE only then, with the
+passing full-check record and immutable evidence for that exact revision. Repairs name finding IDs, use the bounded
+[repair-review protocol](../code-review/references/repair-review.md), and include focused evidence for the new HEAD.
 ```
 
 For a split ticket's code track, add: "You are the code track; the host tracks are <agent names and hosts>. Send each
@@ -79,10 +89,12 @@ Do:
    <base>..<source> read-only for <the ticket's specific risks>, stray files and unapproved
    bindings; run <test-quality skill> on the diff's tests. Every assertion the diff removes needs a finding or ticket
    behind it (<assertion-diff tool, if the rules file names one> lists them); report each one that has none.
-2. Merge with `Merge-Ticket ... -ReviewDir <run dir>\reviews\<NN> [-FollowUpTicket <ref>]`, as the rules file's
-   "Merges and waiting" section says. `Ipe.ReviewGateOpen` means the review gate is open: report each ID it names and
-   stop. It runs or skips the full check and the affected mutations, and it commits or aborts. On a conflict (exit 3),
-   resolve each file by hand, stage it, and run `Merge-Ticket -Continue`. On a failure, report it.
+2. Verify that the source handoff identifies the passing post-review full-check record and immutable evidence for the
+   exact source HEAD. Merge with `Merge-Ticket ... -ReviewDir <run dir>\reviews\<NN> [-FollowUpTicket <ref>]`, as the
+   rules file's "Merges and waiting" section says. `Ipe.ReviewGateOpen` means the review gate is open: report each ID it
+   names and stop. When the merged tree equals the source tree, `Merge-Ticket` reuses that final record and does not run a
+   redundant full check; otherwise it runs the normal check and affected mutations. On a conflict (exit 3), resolve each
+   file by hand, stage it, and run `Merge-Ticket -Continue`. On a failure, report it.
 3. <Resolve the ticket with `Resolve-Ticket` | record the merge>, covering the merge, checks, mutations, evidence and
    decisions. Leave the tree clean.
 
@@ -110,7 +122,8 @@ Root's own launch, not a subagent prompt. Prepare it with `Prepare-Review` (`ipe
 Ticket <tracker ID>: <read-only tracker lookup including pinned location and ID>. Spec: <spec path>. Rules: <rules file>.
 Integration base: <full sha>. Reviewed head: <full sha>. Source tree: <absolute path>.
 Scope: <ticket criteria | named interactions | complete spec | repair IDs>.
-Impact note: <path>. Evidence: <focused and full-check paths tied to the pins>.
+Impact note: <path>. Evidence: <focused evidence paths tied to the reviewed pins>; the post-review full-check record and
+immutable evidence are added only for the final candidate in the reserved verification window.
 Challenge the impact note against affected callers and requirements; it is context, not a review limit.
 ```
 

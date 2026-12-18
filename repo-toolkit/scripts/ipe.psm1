@@ -5360,7 +5360,7 @@ function Invoke-IpeMergeVerification
             {
                 $result = [string](Get-IpeJsonValue $record 'result')
                 $head = [string](Get-IpeJsonValue $record 'head')
-                $dirtyCount = @(@(Get-IpeJsonValue $record 'dirtyPaths') | Where-Object { $_ }).Count
+                $dirtyCount = @(Get-IpeReusableDirtyPaths -Paths @(@(Get-IpeJsonValue $record 'dirtyPaths') | Where-Object { $_ }) -Config $Config).Count
                 $verified = $result -eq 'pass' -and $head -eq $SourceHead -and $dirtyCount -eq 0
                 if (-not $verified)
                 {
@@ -5488,6 +5488,7 @@ function Get-IpeLineEndingDigest
     param([Parameter(Mandatory)][AllowEmptyCollection()][string[]]$Report)
     return , [string[]]@($Report | Where-Object { -not ($_.StartsWith('ok  ') -or $_.StartsWith('new ')) })
 }
+
 function Get-IpeReusableDirtyPaths
 {
     # Full-check records may include intentionally untracked files whose names are excluded from commits.
@@ -9830,7 +9831,6 @@ Export-ModuleMember -Function @(
     'Repeat-Tests'
     'Invoke-FullCheck'
     'Invoke-Mutations'
-    'Get-IpeReusableDirtyPaths'
     'Commit-Change'
     'Merge-Ticket'
     'Sync-Integration'

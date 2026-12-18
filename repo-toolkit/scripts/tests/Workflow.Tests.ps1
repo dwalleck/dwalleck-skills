@@ -5,18 +5,28 @@
 function Test-ReusableDirtyPathsIgnoresConfiguredDeniedNamesOnly
 {
     Import-IpeForTest
-    $config = @{ Commit = @{ DenyNames = @('HANDOFF*.md') } }
-    $remaining = @(Get-IpeReusableDirtyPaths -Paths @('HANDOFF-01.md', 'src/ordinary.txt', 'notes/other.md') -Config $config)
+    $remaining = @(Invoke-IpePrivate -ScriptBlock {
+            param($case)
+            Get-IpeReusableDirtyPaths -Paths $case.Paths -Config @{ Commit = @{ DenyNames = $case.Patterns } }
+        } -ArgumentList @(@{
+            Paths = @('HANDOFF-01.md', 'docs/handoff-02.MD', 'src/ordinary.txt', 'notes/CODE-REVIEW-01.md')
+            Patterns = @('HANDOFF*.md')
+        }))
     Assert-Equal 2 $remaining.Count
     Assert-Contains $remaining 'src/ordinary.txt'
-    Assert-Contains $remaining 'notes/other.md'
+    Assert-Contains $remaining 'notes/CODE-REVIEW-01.md'
 }
 
 function Test-ReusableDirtyPathsKeepsOrdinaryUntrackedFiles
 {
     Import-IpeForTest
-    $config = @{ Commit = @{ DenyNames = @('HANDOFF*.md') } }
-    $remaining = @(Get-IpeReusableDirtyPaths -Paths @('tmp/untracked.txt') -Config $config)
+    $remaining = @(Invoke-IpePrivate -ScriptBlock {
+            param($case)
+            Get-IpeReusableDirtyPaths -Paths $case.Paths -Config @{ Commit = @{ DenyNames = $case.Patterns } }
+        } -ArgumentList @(@{
+            Paths = @('tmp/untracked.txt')
+            Patterns = @('HANDOFF*.md')
+        }))
     Assert-Equal 1 $remaining.Count
     Assert-Equal 'tmp/untracked.txt' $remaining[0]
 }
@@ -335,10 +345,15 @@ function Remove-MergeFixture
 
 function Write-ImplementerRecord
 {
-    param([Parameter(Mandatory)][hashtable]$Fixture, [Parameter(Mandatory)][string]$Head, [string]$Result = 'pass')
+    param(
+        [Parameter(Mandatory)][hashtable]$Fixture,
+        [Parameter(Mandatory)][string]$Head,
+        [string]$Result = 'pass',
+        [string[]]$DirtyPaths = @()
+    )
 
     $record = [ordered]@{
-        result = $Result; head = $Head; tree = $Fixture.Source; dirtyPaths = [string[]]@()
+        result = $Result; head = $Head; tree = $Fixture.Source; dirtyPaths = $DirtyPaths
         summaryPath = (Join-Path $Fixture.Source '.ipe-logs\full-check-summary.txt'); finished = '2026-01-01T00:00:00.0000000+00:00'
     }
     Write-TestBytes -Path (Join-Path $Fixture.Source '.ipe-logs\last-full-check.json') -Text ($record | ConvertTo-Json -Depth 3)
@@ -400,6 +415,53 @@ function Test-MergeTicketTreeEqualWithImplementerRecordCommitsWithoutTheCheck
     finally
     {
         Remove-MergeFixture $fixture
+    }
+}
+
+function Test-MergeTicketTreeEqualWithConfiguredDeniedHandoffReusesTheCheck
+{
+    Import-IpeForTest
+    Install-MergeSeams
+    $fixture = $null
+    try
+    {
+        $fixture = New-MergeFixture -ConfigOverrides @{ Commit = "@{ Types = @('feat', 'fix', 'chore'); DenyNames = @('HANDOFF*.md'); DenySegments = @('.vs') }" }
+        $state = New-MergeState
+        [void](Write-ImplementerRecord -Fixture $fixture -Head $fixture.SourceHead -DirtyPaths @('docs/handoff-01.MD'))
+        $result = Invoke-TestMerge -Fixture $fixture
+        Assert-Equal 0 $result.ExitCode
+        Assert-Equal 0 $state.Checks.Count ' (full check calls)'
+        Assert-Equal 0 $state.Mutations.Count ' (mutation runs)'
+        Assert-Contains $result.Report 'line endings: pass'
+    }
+    finally
+    {
+        Remove-MergeFixture $fixture
+    }
+}
+
+function Test-MergeTicketTreeEqualWithUnconfiguredDirtyPathsRunsTheCheck
+{
+    Import-IpeForTest
+    Install-MergeSeams
+    $configOverrides = @{ Commit = "@{ Types = @('feat', 'fix', 'chore'); DenyNames = @('HANDOFF*.md'); DenySegments = @('.vs') }" }
+    foreach ($dirtyPath in @('tmp/untracked.txt', 'docs/CODE-REVIEW-01.md'))
+    {
+        $fixture = $null
+        try
+        {
+            $fixture = New-MergeFixture -ConfigOverrides $configOverrides
+            $state = New-MergeState
+            [void](Write-ImplementerRecord -Fixture $fixture -Head $fixture.SourceHead -DirtyPaths @($dirtyPath))
+            $result = Invoke-TestMerge -Fixture $fixture
+            Assert-Equal 0 $result.ExitCode
+            Assert-Equal 1 $state.Checks.Count " ($dirtyPath full check calls)"
+            Assert-Contains $result.Report 'fake full check: exit 0'
+        }
+        finally
+        {
+            Remove-MergeFixture $fixture
+        }
     }
 }
 
@@ -1488,6 +1550,29 @@ function Test-MergeTicketFastForwardRebasesChecksAndFastForwards
         Assert-True (@($result.Report | Where-Object { $_ -like 'merge: pass (full check of * passed (tag ff-01); mutations m-other as expected)' }).Count -eq 1) 'the pass line is missing'
         Assert-Equal @() (Get-TestStatus $fixture.Repo)
         Assert-Equal @('?? .ipe-logs/last-full-check.json') (Get-TestStatus $fixture.Source)
+    }
+    finally
+    {
+        Remove-MergeFixture $fixture
+    }
+}
+
+function Test-MergeTicketFastForwardWithConfiguredDeniedHandoffReusesTheCheck
+{
+    Import-IpeForTest
+    Install-MergeSeams
+    $fixture = $null
+    try
+    {
+        $fixture = New-MergeFixture -ConfigOverrides @{ Commit = "@{ Types = @('feat', 'fix', 'chore'); DenyNames = @('HANDOFF*.md'); DenySegments = @('.vs') }" }
+        $state = New-MergeState
+        [void](Write-ImplementerRecord -Fixture $fixture -Head $fixture.SourceHead -DirtyPaths @('handoff-ff-01.md'))
+        $result = Invoke-TestFastForward -Fixture $fixture
+        Assert-Equal 0 $result.ExitCode
+        Assert-Equal 0 $state.Checks.Count ' (full check calls)'
+        Assert-Equal 0 $state.Mutations.Count ' (mutation runs)'
+        Assert-Equal $fixture.SourceHead $result.Commit
+        Assert-Contains $result.Report 'line endings: pass'
     }
     finally
     {
