@@ -601,6 +601,37 @@ function Test-MergeTicketReviewGateCarriesOpenIdsForwardAndCanBeRequired
     }
 }
 
+function Test-MergeTicketReviewGateMatchesQualifiedCheckIdsAndPairsReusedIds
+{
+    Import-IpeForTest
+    Install-MergeSeams
+    $fixture = $null
+    $dir = New-TempDir
+    try
+    {
+        $fixture = New-MergeFixture
+        $state = New-MergeState
+        [void](Write-ImplementerRecord -Fixture $fixture -Head $fixture.SourceHead)
+        $reviews = New-TestReviewDir -Root $dir
+        [void](New-TestGateRound -ReviewDir $reviews -Name '1' -Kept @(@{ id = 'C01'; category = 'correctness'; verdict = 'CONFIRMED' }))
+        # A full run in round 2 reuses C01 for a new finding while round 1's C01 is still open.
+        [void](New-TestGateRound -ReviewDir $reviews -Name '2-full' -Kept @(@{ id = 'C01'; category = 'correctness'; verdict = 'CONFIRMED' }))
+        [void](New-TestGateRound -ReviewDir $reviews -Name '3-repair' -Checks @([ordered]@{ id = 'medium-1:C01'; verdict = 'RESOLVED'; evidence = 'fixed' }))
+        # The qualified check closes round 2's C01 only; round 1's C01 is still open.
+        Assert-Throws { Invoke-TestMerge -Fixture $fixture -ReviewDir $reviews } -ErrorId 'Ipe.ReviewGateOpen' -MessageLike '*1 open item(s) after round 3: C01 (blocking, 1.gate.json)*' | Out-Null
+        Assert-TestNothingMerged -Fixture $fixture -State $state
+
+        [void](New-TestGateRound -ReviewDir $reviews -Name '4' -Checks @([ordered]@{ id = 'max-1:C01'; verdict = 'RESOLVED'; evidence = 'fixed' }))
+        $result = Invoke-TestMerge -Fixture $fixture -ReviewDir $reviews
+        Assert-Equal 0 $result.ExitCode
+    }
+    finally
+    {
+        Remove-MergeFixture $fixture
+        Remove-TempDir $dir
+    }
+}
+
 function Test-MergeTicketRecordForAnotherHeadRunsTheCheck
 {
     Import-IpeForTest

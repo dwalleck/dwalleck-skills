@@ -169,6 +169,9 @@ line came from a retro of an earlier run. The rules file is the single source of
   blocking in the "Review fix" prompt and passes it in the next repair round's `-FindingIds`. An implementer never
   demotes a finding. Merge-Ticket sees the promotion of a deferred or follow-up finding only through that later round's
   check, so root runs the round before it launches a merger; no tool enforces a promotion that no later round checks.
+- Pass repair IDs as the finding IDs of the gate files (`C01`) or with the repair prefix (`medium-1:C01`); Merge-Ticket
+  compares the part after the last `:`. A check closes the item of the most recent earlier round with that ID, so root
+  checks a reused ID once per round that holds it.
 - A blocking or decide ID closes only through a later round whose check for it is RESOLVED; an ID that no later round
   checks stays open, and a later full run that reuses an ID raises a new finding, not a resolution.
   `Merge-Ticket -ReviewDir <run dir>\reviews\<NN> [-FollowUpTicket <ref>]` reads the round files and refuses the merge

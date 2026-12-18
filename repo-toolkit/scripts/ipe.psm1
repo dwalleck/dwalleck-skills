@@ -6071,7 +6071,7 @@ function Test-IpeReviewGate
 
             if ($gate -in @('blocking', 'decide'))
             {
-                $items.Add([pscustomobject]@{ Round = $round.Round; Id = $id; Text = "$id ($gate, $($round.Name))" })
+                $items.Add([pscustomobject]@{ Round = $round.Round; Id = ($id -replace '^.*:', ''); Text = "$id ($gate, $($round.Name))" })
             }
             elseif ($round.Round -eq $latest -and $gate -eq 'deferred')
             {
@@ -6083,10 +6083,26 @@ function Test-IpeReviewGate
         {
             $checkId = [string](Get-IpeJsonValue $check 'id')
             $verdict = [string](Get-IpeJsonValue $check 'verdict')
-            $laterChecks.Add([pscustomobject]@{ Round = $round.Round; Id = $checkId })
+            $laterChecks.Add([pscustomobject]@{ Round = $round.Round; Id = ($checkId -replace '^.*:', '') })
             if ($verdict -ne 'RESOLVED')
             {
-                $items.Add([pscustomobject]@{ Round = $round.Round; Id = $checkId; Text = "$checkId (check $(if ($verdict) { $verdict } else { 'without a verdict' }), $($round.Name))" })
+                $items.Add([pscustomobject]@{ Round = $round.Round; Id = ($checkId -replace '^.*:', ''); Text = "$checkId (check $(if ($verdict) { $verdict } else { 'without a verdict' }), $($round.Name))" })
+            }
+        }
+    }
+
+    # A check pairs with the still-open items of the most recent earlier round that holds its ID, so one check never closes a
+    # reused ID's older item too. IDs compare by the part after the last ':' (repair IDs such as medium-1:C1 name C1).
+    $closed = [System.Collections.Generic.HashSet[object]]::new()
+    foreach ($check in $laterChecks)
+    {
+        $earlier = @($items | Where-Object { $_.Round -lt $check.Round -and $_.Id -eq $check.Id -and -not $closed.Contains($_) })
+        if ($earlier.Count -gt 0)
+        {
+            $newest = ($earlier | Measure-Object -Property Round -Maximum).Maximum
+            foreach ($item in ($earlier | Where-Object { $_.Round -eq $newest }))
+            {
+                [void]$closed.Add($item)
             }
         }
     }
@@ -6094,7 +6110,7 @@ function Test-IpeReviewGate
     $open = [System.Collections.Generic.List[string]]::new()
     foreach ($item in $items)
     {
-        if (@($laterChecks | Where-Object { $_.Round -gt $item.Round -and $_.Id -eq $item.Id }).Count -eq 0)
+        if (-not $closed.Contains($item))
         {
             $open.Add($item.Text)
         }

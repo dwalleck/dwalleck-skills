@@ -427,7 +427,7 @@ when one round has two runs (an escalated repair prepares a full and a bounded r
   "report": "<the -Out path>",
   "ticket": "<-Ticket value or null>",
   "findings": [
-    { "id": "K01", "location": "src/a.cs:41", "category": "correctness", "verdict": "CONFIRMED",
+    { "id": "C1", "location": "src/a.cs:41", "category": "correctness", "verdict": "CONFIRMED",
       "gate": "blocking", "handling": null, "summary": "..." }
   ],
   "checks": [ { "id": "medium-1:C1", "verdict": "RESOLVED" } ]
@@ -449,7 +449,7 @@ are never rows.
 **Merge-Ticket -ReviewDir.** It reads every file in the folder matching `^(\d+)(-[A-Za-z0-9._-]+)?\.gate\.json$`; other
 files are ignored. A round is the file's number, and every file with that number belongs to it; the latest round is
 the largest. An item is a finding with gate `blocking` or `decide`, or a check whose verdict is not `RESOLVED`, in
-any round. An item stays open until a check for the same ID exists in a later round number; that latest check then
+any round. IDs compare by the part after the last `:`, so a check `medium-1:C1` names finding `C1`. An item stays open until a check for the same ID exists in a later round number; a check closes only the items of the most recent earlier round that holds that ID, and
 decides (`RESOLVED` closes it, any other verdict is itself an open item). So a blocking or decide ID closes only
 through a later round whose check for it is `RESOLVED`: an ID a repair round's `-FindingIds` leaves out stays open,
 and an ID a later full run reuses for a new finding is not closed by an earlier check. A promoted ID that was
