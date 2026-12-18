@@ -188,6 +188,46 @@ function New-TempDir
     return $path
 }
 
+$script:RepoTemplates = @{}
+
+function Copy-Directory
+{
+    param([Parameter(Mandatory)][string]$Source, [Parameter(Mandatory)][string]$Destination)
+    foreach ($dir in [System.IO.Directory]::GetDirectories($Source, '*', 'AllDirectories'))
+    {
+        [void][System.IO.Directory]::CreateDirectory($dir.Replace($Source, $Destination))
+    }
+    foreach ($file in [System.IO.Directory]::GetFiles($Source, '*', 'AllDirectories'))
+    {
+        [System.IO.File]::Copy($file, $file.Replace($Source, $Destination), $true)
+    }
+}
+
+function Copy-CachedRepo
+{
+    # Returns a fresh copy of a template repo. The template is created once by the Create scriptblock
+    # and reused for subsequent calls with the same Key. Zero process spawns after the first call.
+    param([Parameter(Mandatory)][string]$Key, [Parameter(Mandatory)][scriptblock]$Create)
+
+    if (-not $script:RepoTemplates.ContainsKey($Key))
+    {
+        $script:RepoTemplates[$Key] = & $Create
+    }
+
+    $dest = New-TempDir
+    Copy-Directory $script:RepoTemplates[$Key] $dest
+    return $dest
+}
+
+function Remove-AllTemplates
+{
+    foreach ($path in $script:RepoTemplates.Values)
+    {
+        Remove-TempDir $path
+    }
+    $script:RepoTemplates.Clear()
+}
+
 function Remove-TempDir
 {
     param([string]$Path)
@@ -300,9 +340,11 @@ function Invoke-TestGit
 function New-TempRepo
 {
     # Creates a throwaway repo under TEMP with branch main. Callers commit inside Use-TestEnvironment (Get-TestGitIdentity).
-    $path = New-TempDir
-    Invoke-TestGit -Repo $path -Arguments @('init', '-q', '-b', 'main') | Out-Null
-    return $path
+    return Copy-CachedRepo -Key 'bare' -Create {
+        $p = New-TempDir
+        Invoke-TestGit -Repo $p -Arguments @('init', '-q', '-b', 'main') | Out-Null
+        return $p
+    }
 }
 
 function New-TempCommit

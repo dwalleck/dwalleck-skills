@@ -255,21 +255,24 @@ function New-MergeFixture
     # web/package.json. ConfigOverrides replace top-level config keys (data-file literals).
     param([switch]$IntegrationMoves, [switch]$Conflict, [switch]$WithWeb, [switch]$WebPackageChange, [hashtable]$ConfigOverrides = @{})
 
-    $fixture = @{ Repo = (New-TempRepo); ConfigDir = (New-TempDir); SourceParent = (New-TempDir); Letter = @(Get-FreeTestDriveLetter)[0] }
+    $templateKey = if ($WithWeb -or $WebPackageChange) { 'merge-web' } else { 'merge' }
+    $repo = Copy-CachedRepo -Key $templateKey -Create {
+        $r = New-TempRepo
+        Write-TestBytes -Path (Join-Path $r 'src\Calc.cs') -Text "class Calc`r`n{`r`n    int Add(int a, int b) => a + b;`r`n}`r`n"
+        Write-TestBytes -Path (Join-Path $r 'src\Other.cs') -Text "class Other`r`n{`r`n    int Twice(int a) => a * 2;`r`n}`r`n"
+        Write-WorkflowRecord -Repo $r -Id 'm-calc' -File 'src/Calc.cs' -Find 'a + b'
+        Write-WorkflowRecord -Repo $r -Id 'm-other' -File 'src/Other.cs' -Find 'a * 2'
+        if ($templateKey -eq 'merge-web')
+        {
+            Write-TestBytes -Path (Join-Path $r 'web\package.json') -Text "{}`n"
+            Write-TestBytes -Path (Join-Path $r '.gitignore') -Text "web/installed.txt`n"
+        }
+        New-TempCommit -Repo $r -Message 'base'
+        return $r
+    }
+    $fixture = @{ Repo = $repo; ConfigDir = (New-TempDir); SourceParent = (New-TempDir); Letter = @(Get-FreeTestDriveLetter)[0] }
     $fixture.Source = Join-Path $fixture.SourceParent 'wt'
     $fixture.Config = New-WorkflowConfig -Directory $fixture.ConfigDir -Letter $fixture.Letter -ConfigOverrides $ConfigOverrides
-    $repo = $fixture.Repo
-    Write-TestBytes -Path (Join-Path $repo 'src\Calc.cs') -Text "class Calc`r`n{`r`n    int Add(int a, int b) => a + b;`r`n}`r`n"
-    Write-TestBytes -Path (Join-Path $repo 'src\Other.cs') -Text "class Other`r`n{`r`n    int Twice(int a) => a * 2;`r`n}`r`n"
-    Write-WorkflowRecord -Repo $repo -Id 'm-calc' -File 'src/Calc.cs' -Find 'a + b'
-    Write-WorkflowRecord -Repo $repo -Id 'm-other' -File 'src/Other.cs' -Find 'a * 2'
-    if ($WithWeb -or $WebPackageChange)
-    {
-        Write-TestBytes -Path (Join-Path $repo 'web\package.json') -Text "{}`n"
-        Write-TestBytes -Path (Join-Path $repo '.gitignore') -Text "web/installed.txt`n"
-    }
-
-    New-TempCommit -Repo $repo -Message 'base'
     Invoke-TestGit -Repo $repo -Arguments @('worktree', 'add', '-q', '-b', 'ticket/01', $fixture.Source, 'main') | Out-Null
     Write-TestBytes -Path (Join-Path $fixture.Source 'src\Calc.cs') -Text "class Calc`r`n{`r`n    int Add(int a, int b) => a + b; // checked`r`n    int Sub(int a, int b) => a - b;`r`n}`r`n"
     if ($WebPackageChange)

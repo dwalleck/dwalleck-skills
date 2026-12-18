@@ -8,12 +8,14 @@ function Get-AutoCrlfEnvironment
 
 function New-LineEndingRepo
 {
-    $repo = New-TempRepo
-    Write-TestBytes -Path (Join-Path $repo 'src\Changed.cs') -Text "class A`r`n{`r`n}`r`n"
-    Write-TestBytes -Path (Join-Path $repo 'src\Same.cs') -Text "class B`r`n{`r`n}`r`n"
-    Write-TestBytes -Path (Join-Path $repo 'src\Bom.cs') -Text "class C`r`n{`r`n}`r`n" -Bom
-    New-TempCommit -Repo $repo -Message 'base'
-    return $repo
+    return Copy-CachedRepo -Key 'line-ending' -Create {
+        $r = New-TempRepo
+        Write-TestBytes -Path (Join-Path $r 'src\Changed.cs') -Text "class A`r`n{`r`n}`r`n"
+        Write-TestBytes -Path (Join-Path $r 'src\Same.cs') -Text "class B`r`n{`r`n}`r`n"
+        Write-TestBytes -Path (Join-Path $r 'src\Bom.cs') -Text "class C`r`n{`r`n}`r`n" -Bom
+        New-TempCommit -Repo $r -Message 'base'
+        return $r
+    }
 }
 
 function Test-LineEndingsChecksTheChangedAndTheUntrackedFile

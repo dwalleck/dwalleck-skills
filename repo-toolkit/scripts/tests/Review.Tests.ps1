@@ -3,21 +3,29 @@
 Set-StrictMode -Version Latest
 
 $script:ReviewSkillDir = Join-Path (Split-Path -Parent (Split-Path -Parent $script:ScriptsRoot)) 'code-review'
+$script:ReviewTemplateData = $null
 
 function New-ReviewFixture
 {
     # A repo with a base commit (src/a.txt, src/b.txt) and a head commit that changes src/a.txt and adds
     # package-lock.json, plus a rules file with a Model line, an impact note and an evidence file.
+    if (-not $script:ReviewTemplateData)
+    {
+        $r = New-TempRepo
+        Write-TestBytes -Path (Join-Path $r 'src\a.txt') -Text "one`n"
+        Write-TestBytes -Path (Join-Path $r 'src\b.txt') -Text "two`n"
+        New-TempCommit -Repo $r -Message 'base'
+        $b = @(Invoke-TestGit -Repo $r -Arguments @('rev-parse', 'HEAD'))[0]
+        Write-TestBytes -Path (Join-Path $r 'src\a.txt') -Text "one changed`n"
+        Write-TestBytes -Path (Join-Path $r 'package-lock.json') -Text "{}`n"
+        New-TempCommit -Repo $r -Message 'ticket'
+        $h = @(Invoke-TestGit -Repo $r -Arguments @('rev-parse', 'HEAD'))[0]
+        $script:ReviewTemplateData = @{ Path = $r; Base = $b; Head = $h }
+    }
+
+    $repo = New-TempDir
+    Copy-Directory $script:ReviewTemplateData.Path $repo
     $dir = New-TempDir
-    $repo = New-TempRepo
-    Write-TestBytes -Path (Join-Path $repo 'src\a.txt') -Text "one`n"
-    Write-TestBytes -Path (Join-Path $repo 'src\b.txt') -Text "two`n"
-    New-TempCommit -Repo $repo -Message 'base'
-    $base = @(Invoke-TestGit -Repo $repo -Arguments @('rev-parse', 'HEAD'))[0]
-    Write-TestBytes -Path (Join-Path $repo 'src\a.txt') -Text "one changed`n"
-    Write-TestBytes -Path (Join-Path $repo 'package-lock.json') -Text "{}`n"
-    New-TempCommit -Repo $repo -Message 'ticket'
-    $head = @(Invoke-TestGit -Repo $repo -Arguments @('rev-parse', 'HEAD'))[0]
     $rules = Join-Path $dir 'rules.md'
     Write-TestBytes -Path $rules -Text "# Rules`n`nRules version: 2.2`nModel: ``claude-test-model```n"
     $impact = Join-Path $dir 'impact.md'
@@ -30,8 +38,8 @@ function New-ReviewFixture
         Dir = $dir
         Repo = $repo
         RepoName = [System.IO.Path]::GetFileName($repo)
-        Base = $base
-        Head = $head
+        Base = $script:ReviewTemplateData.Base
+        Head = $script:ReviewTemplateData.Head
         Rules = $rules
         Impact = $impact
         Evidence = $evidence

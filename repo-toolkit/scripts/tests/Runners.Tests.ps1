@@ -117,17 +117,16 @@ function New-RunnerTree
     param([switch]$FullCheck, [hashtable]$ConfigOverrides = @{})
 
     $letter = @(Get-FreeTestDriveLetter)[0]
-    $repo = New-TempRepo
+    $repo = Copy-CachedRepo -Key 'runner' -Create {
+        $r = New-TempRepo
+        Write-TestBytes -Path (Join-Path $r 'src\Calc.cs') -Text "class Calc`r`n{`r`n    int Add(int a, int b) => a + b;`r`n}`r`n"
+        $w = "param([string]`$BuildLog, [string]`$Baseline, [string]`$RepoRoot)`n'fake warnings: compared'`nexit ([int](Get-Content -LiteralPath (Join-Path `$PSScriptRoot 'exit.txt')))"
+        Write-TestBytes -Path (Join-Path $r 'eng\check-warnings.ps1') -Text $w
+        Write-TestBytes -Path (Join-Path $r 'eng\exit.txt') -Text '0'
+        New-TempCommit -Repo $r -Message 'base'
+        return $r
+    }
     $configDir = New-TempDir
-    Write-TestBytes -Path (Join-Path $repo 'src\Calc.cs') -Text "class Calc`r`n{`r`n    int Add(int a, int b) => a + b;`r`n}`r`n"
-    $warnings = @'
-param([string]$BuildLog, [string]$Baseline, [string]$RepoRoot)
-'fake warnings: compared'
-exit ([int](Get-Content -LiteralPath (Join-Path $PSScriptRoot 'exit.txt')))
-'@
-    Write-TestBytes -Path (Join-Path $repo 'eng\check-warnings.ps1') -Text $warnings
-    Write-TestBytes -Path (Join-Path $repo 'eng\exit.txt') -Text '0'
-    New-TempCommit -Repo $repo -Message 'base'
     $overrides = @{ DrivePool = "@('$letter')" }
     $sqlOverrides = @{}
     $listener = $null

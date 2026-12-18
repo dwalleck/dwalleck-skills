@@ -39,7 +39,7 @@ Start-Sleep -Seconds 120
     {
         $result = Invoke-IpePrivate -ScriptBlock {
             param($pwsh, $script, $cwd)
-            Invoke-IpeProcess -FilePath $pwsh -ArgumentList @('-NoProfile', '-File', $script) -WorkingDirectory $cwd -TimeoutSeconds 12
+            Invoke-IpeProcess -FilePath $pwsh -ArgumentList @('-NoProfile', '-File', $script) -WorkingDirectory $cwd -TimeoutSeconds 4
         } -ArgumentList @($script:PwshPath, $childScript, $dir)
 
         Assert-Equal $true $result.TimedOut
@@ -48,7 +48,7 @@ Start-Sleep -Seconds 120
         $pids = @(Get-Content -LiteralPath $pidFile | Where-Object { $_ } | ForEach-Object { [int]$_ })
         Assert-Equal 2 $pids.Count
         $deadline = [System.Diagnostics.Stopwatch]::StartNew()
-        while ($deadline.Elapsed.TotalSeconds -lt 15 -and @($pids | Where-Object { Get-Process -Id $_ -ErrorAction SilentlyContinue }).Count -gt 0)
+        while ($deadline.Elapsed.TotalSeconds -lt 10 -and @($pids | Where-Object { Get-Process -Id $_ -ErrorAction SilentlyContinue }).Count -gt 0)
         {
             Start-Sleep -Milliseconds 250
         }
