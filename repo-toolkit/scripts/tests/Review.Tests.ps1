@@ -250,6 +250,9 @@ function Test-PrepareReviewPreparesABoundedRepairInsideTheFileSet
         Assert-Contains $assignment "- Prior review run: $priorDir"
         Assert-Contains $assignment "- Rules: $($fixture.Rules)"
         Assert-Contains $assignment "- medium-1:C2"
+        Assert-Contains $assignment "`n## Gate`n"
+        Assert-Contains $assignment "a slug from $script:ReviewSkillDir\references\output.md"
+        Assert-True ($assignment.IndexOf('## Finding IDs') -lt $assignment.IndexOf('## Gate')) 'the Gate section follows the finding IDs'
         $launch = Read-TestJson (Join-Path $runDir 'launch.json')
         Assert-Equal (Join-Path $fixture.KiroHome 'workflows\code-review-repair.workflow.json') $launch.workflowPath
         Assert-Equal "code-review-repair-$($fixture.RepoName)-r1" $launch.runLabel

@@ -6014,6 +6014,96 @@ function Invoke-IpeFastForwardVerification
     }
 }
 
+function Test-IpeReviewGate
+{
+    # The review gate of Merge-Ticket -ReviewDir (scripts README "Review gate"). Reads the <n>[-<label>].gate.json files
+    # Export-ReviewFindings wrote; returns the pass line, or throws Ipe.ReviewGateOpen / Ipe.ReviewGateInvalid.
+    param([Parameter(Mandatory)][string]$ReviewDir, [string]$FollowUpTicket)
+
+    $rounds = [System.Collections.Generic.List[object]]::new()
+    foreach ($path in [System.IO.Directory]::GetFiles($ReviewDir, '*.gate.json'))
+    {
+        $name = [System.IO.Path]::GetFileName($path)
+        $match = [regex]::Match($name, '^(\d+)(-[A-Za-z0-9._-]+)?\.gate\.json$')
+        $round = [long]0
+        if (-not $match.Success -or -not [long]::TryParse($match.Groups[1].Value, [ref]$round))
+        {
+            continue
+        }
+
+        $record = Read-IpeJsonFile -Path $path -ErrorId 'Ipe.ReviewGateInvalid'
+        if ((Get-IpeJsonValue $record 'version') -ne 1 -or $null -eq $record.PSObject.Properties['findings'])
+        {
+            throw (New-IpeErrorRecord -ErrorId 'Ipe.ReviewGateInvalid' -Message "$path is not a version 1 review gate file with a 'findings' list; export the round again with Export-ReviewFindings" -Category InvalidData)
+        }
+
+        $rounds.Add([pscustomobject]@{ Round = $round; Name = $name; Record = $record })
+    }
+
+    if ($rounds.Count -eq 0)
+    {
+        throw (New-IpeErrorRecord -ErrorId 'Ipe.ReviewGateInvalid' -Message "no review gate file (<n>[-<label>].gate.json) in $ReviewDir; export each review round with Export-ReviewFindings -Out $ReviewDir\<n>.md" -Category ObjectNotFound)
+    }
+
+    $latest = ($rounds | Measure-Object -Property Round -Maximum).Maximum
+    $open = [System.Collections.Generic.List[string]]::new()
+    $followUp = [System.Collections.Generic.List[string]]::new()
+    $deferred = 0
+    foreach ($round in $rounds)
+    {
+        $isLatest = $round.Round -eq $latest
+        foreach ($finding in @(Get-IpeJsonValue $round.Record 'findings' | Where-Object { $null -ne $_ }))
+        {
+            $id = [string](Get-IpeJsonValue $finding 'id')
+            $gate = [string](Get-IpeJsonValue $finding 'gate')
+            if ($gate -eq 'follow-up' -and -not $followUp.Contains($id))
+            {
+                $followUp.Add($id)
+            }
+
+            if ($isLatest -and $gate -in @('blocking', 'decide'))
+            {
+                $open.Add("$id ($gate, $($round.Name))")
+            }
+            elseif ($isLatest -and $gate -eq 'deferred')
+            {
+                $deferred++
+            }
+        }
+
+        if ($isLatest)
+        {
+            foreach ($check in @(Get-IpeJsonValue $round.Record 'checks' | Where-Object { $null -ne $_ }))
+            {
+                $verdict = [string](Get-IpeJsonValue $check 'verdict')
+                if ($verdict -ne 'RESOLVED')
+                {
+                    $open.Add("$([string](Get-IpeJsonValue $check 'id')) (check $(if ($verdict) { $verdict } else { 'without a verdict' }), $($round.Name))")
+                }
+            }
+        }
+    }
+
+    $problems = [System.Collections.Generic.List[string]]::new()
+    if ($open.Count -gt 0)
+    {
+        $problems.Add("round $latest has $($open.Count) open item(s): $($open -join ', ')")
+    }
+
+    if ($followUp.Count -gt 0 -and -not $FollowUpTicket)
+    {
+        $problems.Add("test-coverage finding(s) $($followUp -join ', ') have no follow-up ticket; file one and pass it as -FollowUpTicket")
+    }
+
+    if ($problems.Count -gt 0)
+    {
+        throw (New-IpeErrorRecord -ErrorId 'Ipe.ReviewGateOpen' -Message "review gate in ${ReviewDir}: $($problems -join '; '). Nothing merged" -Category InvalidOperation)
+    }
+
+    $followUpText = if ($FollowUpTicket) { $FollowUpTicket } else { 'none needed' }
+    return "review gate: pass (round $latest, $deferred deferred, follow-up $followUpText)"
+}
+
 function Merge-Ticket
 {
     [CmdletBinding(DefaultParameterSetName = 'Feature')]
@@ -6025,6 +6115,8 @@ function Merge-Ticket
         [Parameter(Mandatory, ParameterSetName = 'SpecDir')][string]$SpecDir,
         [switch]$Continue,
         [switch]$FastForwardOnly,
+        [string]$ReviewDir,
+        [string]$FollowUpTicket,
         [string]$Drive,
         [string]$ConfigPath
     )
@@ -6032,6 +6124,30 @@ function Merge-Ticket
     Assert-IpeAbsolutePath -Path $Integration -Name 'Integration'
     Assert-IpeAbsolutePath -Path $Source -Name 'Source'
     Assert-IpeName -Value $Id -Name 'Id'
+    if ($ReviewDir)
+    {
+        Assert-IpeAbsolutePath -Path $ReviewDir -Name 'ReviewDir'
+        if (-not (Test-Path -LiteralPath $ReviewDir -PathType Container))
+        {
+            throw (New-IpeErrorRecord -ErrorId 'Ipe.BadArguments' -Message "-ReviewDir $ReviewDir is not a directory" -Category InvalidArgument)
+        }
+    }
+
+    if ($FollowUpTicket)
+    {
+        if (-not $ReviewDir)
+        {
+            throw (New-IpeErrorRecord -ErrorId 'Ipe.BadArguments' -Message '-FollowUpTicket needs -ReviewDir: the follow-up ticket answers the review gate' -Category InvalidArgument)
+        }
+
+        if ($FollowUpTicket -match '[\r\n]')
+        {
+            throw (New-IpeErrorRecord -ErrorId 'Ipe.BadArguments' -Message '-FollowUpTicket must be a single line naming the tracker ticket' -Category InvalidArgument)
+        }
+
+        $FollowUpTicket = $FollowUpTicket.Trim()
+    }
+
     if ($FastForwardOnly -and $Continue)
     {
         throw (New-IpeErrorRecord -ErrorId 'Ipe.BadArguments' -Message '-FastForwardOnly takes no -Continue: a rebase conflict is aborted, so there is nothing to continue' -Category InvalidArgument)
@@ -6063,6 +6179,7 @@ function Merge-Ticket
     }
 
     $branch = $branchResult.Lines[0].Trim()
+    $gateLine = if ($ReviewDir) { Test-IpeReviewGate -ReviewDir (Get-IpeNormalPath $ReviewDir) -FollowUpTicket $FollowUpTicket } else { $null }
     if ($FastForwardOnly)
     {
         $fastForwardArguments = @{ Integration = $integrationTree; Source = $sourceTree; Branch = $branch; Id = $Id; Config = $config; Drive = $Drive }
@@ -6075,7 +6192,13 @@ function Merge-Ticket
             $fastForwardArguments.SpecDir = $specDirectory
         }
 
-        return Invoke-IpeFastForwardMerge @fastForwardArguments
+        $fastForward = Invoke-IpeFastForwardMerge @fastForwardArguments
+        if ($gateLine)
+        {
+            $fastForward.Report = [string[]](@($gateLine) + @($fastForward.Report))
+        }
+
+        return $fastForward
     }
 
     $sourceHead = Get-IpeHead -Worktree $sourceTree
@@ -6083,6 +6206,11 @@ function Merge-Ticket
     $mergeHead = Get-IpeMergeHead -Worktree $integrationTree
     $gitSeconds = $config.Timeouts.GitSeconds
     $report = [System.Collections.Generic.List[string]]::new()
+    if ($gateLine)
+    {
+        $report.Add($gateLine)
+    }
+
     if ($Continue)
     {
         if (-not $mergeHead)
@@ -7763,6 +7891,133 @@ function Write-CompactionNote
     return [pscustomobject]@{ ExitCode = 0; Session = $found.Session; Note = $note; Report = [string[]]@($script:CompactionInstruction) }
 }
 
+$script:ReviewCleanupCategories = @('reuse', 'simplification', 'efficiency', 'altitude')
+$script:DeferredSections = [ordered]@{
+    cleanup = @('Cleanup', 'Fixed in one batch at the cross-ticket review (implement-spec step 7) or the final review (step 8).')
+    unverified = @('Unverified', 'Correctness findings no verifier checked (`unverified (sweep)`): recorded, not blocking.')
+    conventions = @('Conventions', 'For /retro, which turns repeated ones into analyzer or .editorconfig rules. Never fixed in the run.')
+}
+
+function Get-IpeFindingGate
+{
+    # The merge gate of one review finding, from its category slug and verdict alone (scripts README "Review gate").
+    param([AllowNull()][AllowEmptyString()][string]$Category, [AllowNull()][AllowEmptyString()][string]$Verdict)
+
+    $slug = ([string]$Category).Trim().ToLowerInvariant()
+    $judged = ([string]$Verdict).Trim()
+    if ($judged.EndsWith(' (self-check)', [System.StringComparison]::OrdinalIgnoreCase))
+    {
+        $judged = $judged.Substring(0, $judged.Length - ' (self-check)'.Length).Trim()
+    }
+
+    $gate = if ($slug -eq 'test-coverage') { @('follow-up', 'test-coverage') }
+    elseif ($slug -eq 'conventions') { @('deferred', 'conventions') }
+    elseif ($script:ReviewCleanupCategories -contains $slug) { @('deferred', 'cleanup') }
+    elseif ($judged -eq 'CONFIRMED') { @('blocking', $null) }
+    elseif ($judged -eq 'unverified (sweep)') { @('deferred', 'unverified') }
+    else { @('decide', $null) }
+    return [pscustomobject]@{ Gate = $gate[0]; Handling = $gate[1] }
+}
+
+function Get-IpeGateLine
+{
+    param([Parameter(Mandatory)][string]$Gate, [AllowNull()][string]$Handling)
+
+    switch ("$Gate/$Handling")
+    {
+        'blocking/' { return '- Gate: blocking (fix before merge)' }
+        'decide/' { return "- Gate: decide (fix within the ticket's acceptance criteria, or record a disposition for the repair reviewer)" }
+        'deferred/cleanup' { return '- Gate: deferred, cleanup (recorded in deferred-findings.md; fixed at the cross-ticket or final review)' }
+        'deferred/unverified' { return '- Gate: deferred, unverified (recorded in deferred-findings.md; not blocking)' }
+        'deferred/conventions' { return '- Gate: deferred, conventions (recorded in deferred-findings.md for /retro; never fixed in the run)' }
+        'follow-up/test-coverage' { return '- Gate: follow-up, test-coverage (not blocking; root files one follow-up ticket for this ticket before merge)' }
+    }
+
+    throw (New-IpeErrorRecord -ErrorId 'Ipe.ReviewRunInvalid' -Message "no gate line for gate '$Gate' handling '$Handling'")
+}
+
+function Add-IpeDeferredFindings
+{
+    # Rebuilds the run-level deferred-findings.md with the rows already in it plus new (Ticket, Finding) rows per
+    # section. Returns the number of rows added.
+    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Rows)
+
+    $sections = [ordered]@{}
+    foreach ($key in $script:DeferredSections.Keys)
+    {
+        $sections[$key] = [System.Collections.Generic.List[string[]]]::new()
+    }
+
+    if (Test-Path -LiteralPath $Path -PathType Leaf)
+    {
+        $current = $null
+        foreach ($line in [System.IO.File]::ReadAllText($Path).Replace("`r`n", "`n").Split("`n"))
+        {
+            if ($line -match '^## (.+)$')
+            {
+                $heading = $Matches[1].Trim()
+                $current = $null
+                foreach ($key in $script:DeferredSections.Keys)
+                {
+                    if ($script:DeferredSections[$key][0] -eq $heading)
+                    {
+                        $current = $key
+                    }
+                }
+
+                continue
+            }
+
+            if ($current -and $line.TrimStart().StartsWith('|'))
+            {
+                $cells = Split-IpeTableCells -Line $line
+                if ($cells.Count -ge 5 -and $cells[0] -ne 'Ticket' -and $cells[0] -notmatch '^-+$')
+                {
+                    $sections[$current].Add([string[]]$cells[0..4])
+                }
+            }
+        }
+    }
+
+    $added = 0
+    foreach ($row in $Rows)
+    {
+        $cells = [string[]]@(foreach ($value in @($row.Ticket, $row.Finding, $row.Location, $row.Category, $row.Summary))
+            {
+                ConvertTo-IpeTableValue -Value ([regex]::Replace([string]$value, '\s*\r?\n\s*', ' '))
+            })
+        $existing = $sections[$row.Section]
+        if (@($existing | Where-Object { $_[0] -eq $cells[0] -and $_[1] -eq $cells[1] }).Count -eq 0)
+        {
+            $existing.Add($cells)
+            $added++
+        }
+    }
+
+    $lines = [System.Collections.Generic.List[string]]::new()
+    $lines.Add('# Deferred review findings')
+    $lines.Add('')
+    $lines.Add('Written by Export-ReviewFindings. Never fixed in the ticket that found them.')
+    foreach ($key in $script:DeferredSections.Keys)
+    {
+        $lines.Add('')
+        $lines.Add("## $($script:DeferredSections[$key][0])")
+        $lines.Add('')
+        $lines.Add($script:DeferredSections[$key][1])
+        $lines.Add('')
+        $lines.Add('| Ticket | Finding | Location | Category | Summary |')
+        $lines.Add('| --- | --- | --- | --- | --- |')
+        foreach ($cells in $sections[$key])
+        {
+            $lines.Add("| $($cells -join ' | ') |")
+        }
+    }
+
+    [void][System.IO.Directory]::CreateDirectory([System.IO.Path]::GetDirectoryName((Get-IpeNormalPath $Path)))
+    [System.IO.File]::WriteAllText($Path, ($lines -join "`n") + "`n", [System.Text.UTF8Encoding]::new($false))
+    return $added
+}
+
 function Export-ReviewFindings
 {
     [CmdletBinding()]
@@ -7770,25 +8025,62 @@ function Export-ReviewFindings
         [Parameter(Mandatory)][string]$RunDir,
         [Parameter(Mandatory)][string]$Out,
         [switch]$IncludeDropped,
+        [string]$Ticket,
+        [string]$DeferredFile,
         [string]$ConfigPath
     )
 
     Assert-IpeAbsolutePath -Path $RunDir -Name 'RunDir'
     Assert-IpeAbsolutePath -Path $Out -Name 'Out'
+    if ([bool]$Ticket -ne [bool]$DeferredFile)
+    {
+        throw (New-IpeErrorRecord -ErrorId 'Ipe.BadArguments' -Message '-Ticket and -DeferredFile go together: pass both to append deferred findings, or neither' -Category InvalidArgument)
+    }
+
+    if ($Ticket)
+    {
+        Assert-IpeName -Value $Ticket -Name 'Ticket'
+        Assert-IpeAbsolutePath -Path $DeferredFile -Name 'DeferredFile'
+    }
+
     $verifiedPath = Join-Path $RunDir 'verified.json'
-    if (-not (Test-Path -LiteralPath $verifiedPath -PathType Leaf))
+    $repairPath = Join-Path $RunDir 'repair-result.json'
+    $checks = @()
+    $regression = $null
+    if (Test-Path -LiteralPath $verifiedPath -PathType Leaf)
     {
-        throw (New-IpeErrorRecord -ErrorId 'Ipe.ReviewRunInvalid' -Message "no verified.json in $RunDir" -Category ObjectNotFound)
+        $kind = 'review'
+        $verified = Read-IpeJsonFile -Path $verifiedPath -ErrorId 'Ipe.ReviewRunInvalid'
+        if ($null -eq $verified.PSObject.Properties['kept'])
+        {
+            throw (New-IpeErrorRecord -ErrorId 'Ipe.ReviewRunInvalid' -Message "$verifiedPath has no 'kept' list" -Category InvalidData)
+        }
+
+        $kept = @(Get-IpeJsonValue $verified 'kept' | Where-Object { $null -ne $_ })
+        $dropped = @(Get-IpeJsonValue $verified 'dropped' | Where-Object { $null -ne $_ })
+    }
+    elseif (Test-Path -LiteralPath $repairPath -PathType Leaf)
+    {
+        $kind = 'repair'
+        $verified = Read-IpeJsonFile -Path $repairPath -ErrorId 'Ipe.ReviewRunInvalid'
+        foreach ($name in @('checks', 'findings'))
+        {
+            if ($null -eq $verified.PSObject.Properties[$name])
+            {
+                throw (New-IpeErrorRecord -ErrorId 'Ipe.ReviewRunInvalid' -Message "$repairPath has no '$name' list" -Category InvalidData)
+            }
+        }
+
+        $checks = @(Get-IpeJsonValue $verified 'checks' | Where-Object { $null -ne $_ })
+        $regression = [string](Get-IpeJsonValue $verified 'regressionEvidence')
+        $kept = @(Get-IpeJsonValue $verified 'findings' | Where-Object { $null -ne $_ })
+        $dropped = @()
+    }
+    else
+    {
+        throw (New-IpeErrorRecord -ErrorId 'Ipe.ReviewRunInvalid' -Message "no verified.json or repair-result.json in $RunDir" -Category ObjectNotFound)
     }
 
-    $verified = Read-IpeJsonFile -Path $verifiedPath -ErrorId 'Ipe.ReviewRunInvalid'
-    if ($null -eq $verified.PSObject.Properties['kept'])
-    {
-        throw (New-IpeErrorRecord -ErrorId 'Ipe.ReviewRunInvalid' -Message "$verifiedPath has no 'kept' list" -Category InvalidData)
-    }
-
-    $kept = @(Get-IpeJsonValue $verified 'kept' | Where-Object { $null -ne $_ })
-    $dropped = @(Get-IpeJsonValue $verified 'dropped' | Where-Object { $null -ne $_ })
     $paramsPath = Join-Path $RunDir 'params.json'
     $params = if (Test-Path -LiteralPath $paramsPath -PathType Leaf) { Read-IpeJsonFile -Path $paramsPath -ErrorId 'Ipe.ReviewRunInvalid' } else { $null }
     $findingsPath = Join-Path $RunDir 'findings.json'
@@ -7801,28 +8093,61 @@ function Export-ReviewFindings
     $target = [string](Get-IpeJsonValue $params 'target_label')
     $cap = [string](Get-IpeJsonValue $params 'findings_cap')
     $counts = [System.Collections.Generic.List[string]]::new()
-    foreach ($name in @('pooled', 'deduplicated'))
+    if ($kind -eq 'repair')
     {
-        $value = Get-IpeJsonValue $verified $name
-        if ($null -ne $value)
+        $counts.Add("checks $($checks.Count)")
+        $counts.Add("new findings $($kept.Count)")
+    }
+    else
+    {
+        foreach ($name in @('pooled', 'deduplicated'))
         {
-            $counts.Add("$name $value")
+            $value = Get-IpeJsonValue $verified $name
+            if ($null -ne $value)
+            {
+                $counts.Add("$name $value")
+            }
         }
+
+        $counts.Add("kept $($kept.Count)")
+        $counts.Add("dropped $($dropped.Count)")
     }
 
-    $counts.Add("kept $($kept.Count)")
-    $counts.Add("dropped $($dropped.Count)")
     $listed = if ($IncludeDropped) { $kept.Count + $dropped.Count } else { $kept.Count }
     $capText = if ($cap) { "; the review's findings cap ($cap) is not applied" } else { '' }
     $droppedText = if ($IncludeDropped) { " and all $($dropped.Count) dropped" } else { '' }
+    $keptText = if ($kind -eq 'repair') { "all $($kept.Count) new" } else { "all $($kept.Count) kept" }
+    $gatePath = [System.IO.Path]::ChangeExtension($Out, '.gate.json')
     $lines = [System.Collections.Generic.List[string]]::new()
     $lines.Add('# Review findings')
     $lines.Add('')
     $lines.Add("- Target: $(if ($target) { $target } else { 'unknown (no params.json target_label)' })")
     $lines.Add("- Run: $RunDir")
     $lines.Add("- Counts: $($counts -join ', ')")
-    $lines.Add("- Listed: $listed (all $($kept.Count) kept$droppedText$capText)")
+    $lines.Add("- Listed: $listed ($keptText$droppedText$capText)")
+    $gateHeaderIndex = $lines.Count
+    $lines.Add('')
+    $checkEntries = [System.Collections.Generic.List[object]]::new()
+    if ($kind -eq 'repair')
+    {
+        $lines.Add('')
+        $lines.Add('## Checks')
+        $lines.Add('')
+        foreach ($check in $checks)
+        {
+            $checkId = [string](Get-IpeJsonValue $check 'id')
+            $checkVerdict = [string](Get-IpeJsonValue $check 'verdict')
+            $checkEntries.Add([ordered]@{ id = $checkId; verdict = $checkVerdict })
+            $lines.Add("- ${checkId}: ${checkVerdict}: $(([string](Get-IpeJsonValue $check 'evidence')).Replace("`r`n", "`n").Trim())")
+        }
+
+        $lines.Add('')
+        $lines.Add("Regression evidence: $(if ($regression) { $regression.Replace("`r`n", "`n").Trim() } else { 'none given' })")
+    }
+
     $number = 0
+    $gateEntries = [System.Collections.Generic.List[object]]::new()
+    $deferredRows = [System.Collections.Generic.List[object]]::new()
     $entries = @($kept | ForEach-Object { [pscustomobject]@{ Finding = $_; Dropped = $false } })
     if ($IncludeDropped)
     {
@@ -7850,20 +8175,40 @@ function Export-ReviewFindings
             }
         }
 
+        $id = [string](Get-IpeJsonValue $finding 'id')
+        if (-not $id -and $kind -eq 'repair')
+        {
+            $id = "R$number"
+        }
+
+        $category = [string](Get-IpeJsonValue $finding 'category')
+        $verdict = [string](Get-IpeJsonValue $finding 'verdict')
+        $summary = [string](Get-IpeJsonValue $finding 'summary')
         $label = if ($entry.Dropped) { ' (dropped)' } else { '' }
         $location = if ($null -ne $line -and "$line" -ne '') { "${file}:$line" } else { $file }
         $lines.Add('')
-        $lines.Add("## $number. $([string](Get-IpeJsonValue $finding 'id'))${label}: $location")
+        $lines.Add("## $number. ${id}${label}: $location")
         $lines.Add('')
-        $lines.Add("- Category: $([string](Get-IpeJsonValue $finding 'category'))")
-        $lines.Add("- Verdict: $([string](Get-IpeJsonValue $finding 'verdict'))")
+        $lines.Add("- Category: $category")
+        $lines.Add("- Verdict: $verdict")
+        if (-not $entry.Dropped)
+        {
+            $gate = Get-IpeFindingGate -Category $category -Verdict $verdict
+            $lines.Add((Get-IpeGateLine -Gate $gate.Gate -Handling $gate.Handling))
+            $gateEntries.Add([ordered]@{ id = $id; location = $location; category = $category; verdict = $verdict; gate = $gate.Gate; handling = $gate.Handling; summary = $summary })
+            if ($gate.Gate -eq 'deferred')
+            {
+                $deferredRows.Add([pscustomobject]@{ Section = $gate.Handling; Ticket = $Ticket; Finding = $id; Location = $location; Category = $category; Summary = $summary })
+            }
+        }
+
         $angles = @(Get-IpeJsonValue $finding 'angles' | Where-Object { $_ })
         if ($angles.Count -gt 0)
         {
             $lines.Add("- Angles: $($angles -join ', ')")
         }
 
-        foreach ($part in @(@('Summary', [string](Get-IpeJsonValue $finding 'summary')), @('Failure scenario', $scenario), @('Evidence', [string](Get-IpeJsonValue $finding 'evidence'))))
+        foreach ($part in @(@('Summary', $summary), @('Failure scenario', $scenario), @('Evidence', [string](Get-IpeJsonValue $finding 'evidence'))))
         {
             if ($part[1])
             {
@@ -7873,17 +8218,54 @@ function Export-ReviewFindings
         }
     }
 
+    $gateCount = { param($Name) @($gateEntries | Where-Object { $_.gate -eq $Name }).Count }
+    $blocking = & $gateCount 'blocking'
+    $decide = & $gateCount 'decide'
+    $followUp = & $gateCount 'follow-up'
+    $deferred = & $gateCount 'deferred'
+    $lines[$gateHeaderIndex] = "- Gate: $blocking blocking, $decide decide, $followUp follow-up, $deferred deferred (gate file $gatePath)"
     $outDirectory = [System.IO.Path]::GetDirectoryName((Get-IpeNormalPath $Out))
     [void][System.IO.Directory]::CreateDirectory($outDirectory)
     [System.IO.File]::WriteAllText($Out, ($lines -join "`n") + "`n", [System.Text.UTF8Encoding]::new($false))
-    $notListed = if ($IncludeDropped) { '' } else { ", $($dropped.Count) dropped not listed" }
+    $gateRecord = [ordered]@{
+        version = 1
+        kind = $kind
+        runDir = $RunDir
+        report = $Out
+        ticket = if ($Ticket) { $Ticket } else { $null }
+        findings = @($gateEntries.ToArray())
+        checks = @($checkEntries.ToArray())
+    }
+    [System.IO.File]::WriteAllText($gatePath, ($gateRecord | ConvertTo-Json -Depth 5).Replace("`r`n", "`n") + "`n", [System.Text.UTF8Encoding]::new($false))
+    $appended = 0
+    if ($Ticket)
+    {
+        $appended = Add-IpeDeferredFindings -Path $DeferredFile -Rows $deferredRows.ToArray()
+    }
+
+    $notListed = if ($IncludeDropped -or $kind -eq 'repair') { '' } else { ", $($dropped.Count) dropped not listed" }
+    $keptWord = if ($kind -eq 'repair') { "$($checks.Count) check(s), $($kept.Count) new" } else { "$($kept.Count) kept" }
+    $report = [System.Collections.Generic.List[string]]::new()
+    $report.Add("review findings: $keptWord$notListed; wrote $listed finding section(s) to $Out")
+    $report.Add("gate: $blocking blocking, $decide decide, $followUp follow-up, $deferred deferred; wrote $gatePath")
+    if ($Ticket)
+    {
+        $report.Add("deferred findings: $appended new row(s) for $Ticket in $DeferredFile")
+    }
+
     return [pscustomobject]@{
         ExitCode = 0
         Count = $listed
         Kept = $kept.Count
         Dropped = $dropped.Count
         OutPath = $Out
-        Report = [string[]]@("review findings: $($kept.Count) kept$notListed; wrote $listed finding section(s) to $Out")
+        GatePath = $gatePath
+        Blocking = $blocking
+        Decide = $decide
+        FollowUp = $followUp
+        Deferred = $deferred
+        Appended = $appended
+        Report = $report.ToArray()
     }
 }
 
@@ -8591,6 +8973,11 @@ function Prepare-Review
                     $assignment.Add("- $id")
                 }
 
+                $assignment.Add('')
+                $assignment.Add('## Gate')
+                $assignment.Add('')
+                $assignment.Add("- An ID is RESOLVED when the repair removes its failure, or, for an ID the implementer left unfixed, when the disposition in the evidence (the handoff's Dispositions section) holds against the code; a disposition that does not hold is OPEN.")
+                $assignment.Add("- Give every new finding id (unique, for example R1), file, line, summary, failure_scenario, evidence, category (a slug from $SkillDir\references\output.md) and verdict (CONFIRMED or PLAUSIBLE). Export-ReviewFindings gates new findings by category and verdict, as it gates a full review's.")
                 if ($extraInstructions.Count -gt 0)
                 {
                     $assignment.Add('')
