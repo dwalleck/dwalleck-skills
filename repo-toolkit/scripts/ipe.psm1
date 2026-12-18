@@ -54,7 +54,7 @@ $script:ToolchainSchema = [ordered]@{
 $script:CommitSchema = [ordered]@{ Types = 'string[]+'; DenyNames = 'string[]'; DenySegments = 'string[]' }
 $script:ExtraCheckSchema = [ordered]@{ Name = 'string'; Script = 'string'; TimeoutSeconds = 'int?' }
 $script:CheckpointSchema = [ordered]@{ TagPrefix = 'string'; Checks = 'table[]+' }
-$script:ReviewSchema = [ordered]@{ Exclude = 'string[]?'; Instructions = 'string[]?' }
+$script:ReviewSchema = [ordered]@{ Exclude = 'string[]?'; Instructions = 'string[]?'; RequireGate = 'bool?' }
 $script:WorktreeSeedSchema = [ordered]@{ Copy = 'string[]?'; SkipWorktree = 'string[]?'; Install = 'table[]+?' }
 $script:WorktreeSeedInstallSchema = [ordered]@{ Command = 'string[]+'; WorkingDirectory = 'string'; Triggers = 'string[]+?'; SkipWhenMissing = 'bool?' }
 $script:DefaultExtraCheckSeconds = 300
@@ -692,7 +692,7 @@ function Import-IpeConfig
         $checkpoint = @{ TagPrefix = $data.Checkpoint.TagPrefix; Checks = $checkpointChecks.ToArray() }
     }
 
-    $review = @{ Exclude = [string[]]@(); Instructions = [string[]]@() }
+    $review = @{ Exclude = [string[]]@(); Instructions = [string[]]@(); RequireGate = $false }
     if ($data.ContainsKey('Review'))
     {
         Assert-IpeConfigSection -Table $data.Review -Schema $script:ReviewSchema -Prefix 'Review.' -ConfigPath $label
@@ -702,6 +702,11 @@ function Import-IpeConfig
             {
                 $review[$reviewKey] = [string[]]@($data.Review[$reviewKey])
             }
+        }
+
+        if ($data.Review.ContainsKey('RequireGate'))
+        {
+            $review.RequireGate = $data.Review.RequireGate
         }
     }
 
@@ -6046,12 +6051,15 @@ function Test-IpeReviewGate
     }
 
     $latest = ($rounds | Measure-Object -Property Round -Maximum).Maximum
-    $open = [System.Collections.Generic.List[string]]::new()
+    # An item is a blocking or decide finding, or a check that is not RESOLVED. It stays open until a check for the same
+    # ID in a later round number exists; that check then decides (RESOLVED closes it, any other verdict is itself an
+    # item). So an ID a later round leaves out is carried forward, and a reused ID in a later round is a new item.
+    $items = [System.Collections.Generic.List[object]]::new()
+    $laterChecks = [System.Collections.Generic.List[object]]::new()
     $followUp = [System.Collections.Generic.List[string]]::new()
     $deferred = 0
-    foreach ($round in $rounds)
+    foreach ($round in ($rounds | Sort-Object -Property Round, Name))
     {
-        $isLatest = $round.Round -eq $latest
         foreach ($finding in @(Get-IpeJsonValue $round.Record 'findings' | Where-Object { $null -ne $_ }))
         {
             $id = [string](Get-IpeJsonValue $finding 'id')
@@ -6061,33 +6069,41 @@ function Test-IpeReviewGate
                 $followUp.Add($id)
             }
 
-            if ($isLatest -and $gate -in @('blocking', 'decide'))
+            if ($gate -in @('blocking', 'decide'))
             {
-                $open.Add("$id ($gate, $($round.Name))")
+                $items.Add([pscustomobject]@{ Round = $round.Round; Id = $id; Text = "$id ($gate, $($round.Name))" })
             }
-            elseif ($isLatest -and $gate -eq 'deferred')
+            elseif ($round.Round -eq $latest -and $gate -eq 'deferred')
             {
                 $deferred++
             }
         }
 
-        if ($isLatest)
+        foreach ($check in @(Get-IpeJsonValue $round.Record 'checks' | Where-Object { $null -ne $_ }))
         {
-            foreach ($check in @(Get-IpeJsonValue $round.Record 'checks' | Where-Object { $null -ne $_ }))
+            $checkId = [string](Get-IpeJsonValue $check 'id')
+            $verdict = [string](Get-IpeJsonValue $check 'verdict')
+            $laterChecks.Add([pscustomobject]@{ Round = $round.Round; Id = $checkId })
+            if ($verdict -ne 'RESOLVED')
             {
-                $verdict = [string](Get-IpeJsonValue $check 'verdict')
-                if ($verdict -ne 'RESOLVED')
-                {
-                    $open.Add("$([string](Get-IpeJsonValue $check 'id')) (check $(if ($verdict) { $verdict } else { 'without a verdict' }), $($round.Name))")
-                }
+                $items.Add([pscustomobject]@{ Round = $round.Round; Id = $checkId; Text = "$checkId (check $(if ($verdict) { $verdict } else { 'without a verdict' }), $($round.Name))" })
             }
+        }
+    }
+
+    $open = [System.Collections.Generic.List[string]]::new()
+    foreach ($item in $items)
+    {
+        if (@($laterChecks | Where-Object { $_.Round -gt $item.Round -and $_.Id -eq $item.Id }).Count -eq 0)
+        {
+            $open.Add($item.Text)
         }
     }
 
     $problems = [System.Collections.Generic.List[string]]::new()
     if ($open.Count -gt 0)
     {
-        $problems.Add("round $latest has $($open.Count) open item(s): $($open -join ', ')")
+        $problems.Add("$($open.Count) open item(s) after round ${latest}: $($open -join ', ')")
     }
 
     if ($followUp.Count -gt 0 -and -not $FollowUpTicket)
@@ -6161,6 +6177,11 @@ function Merge-Ticket
     }
 
     $config = Resolve-IpeConfig -Worktree $integrationTree -ConfigPath $ConfigPath
+    if ($config.Review.RequireGate -and -not $ReviewDir)
+    {
+        throw (New-IpeErrorRecord -ErrorId 'Ipe.BadArguments' -Message "config $($config.ConfigPath) sets Review.RequireGate: pass -ReviewDir <run dir>\reviews\<NN> so the review gate runs. Nothing merged" -Category InvalidArgument)
+    }
+
     if ($PSCmdlet.ParameterSetName -eq 'Feature')
     {
         Assert-IpeName -Value $Feature -Name 'Feature'
@@ -7938,7 +7959,7 @@ function Get-IpeGateLine
 
 function Add-IpeDeferredFindings
 {
-    # Rebuilds the run-level deferred-findings.md with the rows already in it plus new (Ticket, Finding) rows per
+    # Rebuilds the run-level deferred-findings.md with the rows already in it plus new (Ticket, Round, Finding) rows per
     # section. Returns the number of rows added.
     param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Rows)
 
@@ -7971,9 +7992,9 @@ function Add-IpeDeferredFindings
             if ($current -and $line.TrimStart().StartsWith('|'))
             {
                 $cells = Split-IpeTableCells -Line $line
-                if ($cells.Count -ge 5 -and $cells[0] -ne 'Ticket' -and $cells[0] -notmatch '^-+$')
+                if ($cells.Count -ge 6 -and $cells[0] -ne 'Ticket' -and $cells[0] -notmatch '^-+$')
                 {
-                    $sections[$current].Add([string[]]$cells[0..4])
+                    $sections[$current].Add([string[]]$cells[0..5])
                 }
             }
         }
@@ -7982,12 +8003,12 @@ function Add-IpeDeferredFindings
     $added = 0
     foreach ($row in $Rows)
     {
-        $cells = [string[]]@(foreach ($value in @($row.Ticket, $row.Finding, $row.Location, $row.Category, $row.Summary))
+        $cells = [string[]]@(foreach ($value in @($row.Ticket, $row.Round, $row.Finding, $row.Location, $row.Category, $row.Summary))
             {
                 ConvertTo-IpeTableValue -Value ([regex]::Replace([string]$value, '\s*\r?\n\s*', ' '))
             })
         $existing = $sections[$row.Section]
-        if (@($existing | Where-Object { $_[0] -eq $cells[0] -and $_[1] -eq $cells[1] }).Count -eq 0)
+        if (@($existing | Where-Object { $_[0] -eq $cells[0] -and $_[1] -eq $cells[1] -and $_[2] -eq $cells[2] }).Count -eq 0)
         {
             $existing.Add($cells)
             $added++
@@ -8005,8 +8026,8 @@ function Add-IpeDeferredFindings
         $lines.Add('')
         $lines.Add($script:DeferredSections[$key][1])
         $lines.Add('')
-        $lines.Add('| Ticket | Finding | Location | Category | Summary |')
-        $lines.Add('| --- | --- | --- | --- | --- |')
+        $lines.Add('| Ticket | Round | Finding | Location | Category | Summary |')
+        $lines.Add('| --- | --- | --- | --- | --- | --- |')
         foreach ($cells in $sections[$key])
         {
             $lines.Add("| $($cells -join ' | ') |")
@@ -8198,7 +8219,7 @@ function Export-ReviewFindings
             $gateEntries.Add([ordered]@{ id = $id; location = $location; category = $category; verdict = $verdict; gate = $gate.Gate; handling = $gate.Handling; summary = $summary })
             if ($gate.Gate -eq 'deferred')
             {
-                $deferredRows.Add([pscustomobject]@{ Section = $gate.Handling; Ticket = $Ticket; Finding = $id; Location = $location; Category = $category; Summary = $summary })
+                $deferredRows.Add([pscustomobject]@{ Section = $gate.Handling; Ticket = $Ticket; Round = [System.IO.Path]::GetFileNameWithoutExtension($Out); Finding = $id; Location = $location; Category = $category; Summary = $summary })
             }
         }
 

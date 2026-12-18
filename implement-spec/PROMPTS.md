@@ -103,7 +103,8 @@ Root's own launch, not a subagent prompt. Prepare it with `Prepare-Review` (`ipe
 - Full review: `-Worktree -Base -Head -Label -Scope -Ticket -Spec -Rules -ImpactNote -Evidence`, all paths absolute.
   `-ImpactNote` is the change-impact note itself, not a whole handoff.
 - Repair review: add `-PriorRunDir -PriorReport -FindingIds`; it prepares the bounded `code-review-repair` run.
-  `-FindingIds` are only the round's blocking and decide IDs, plus promoted IDs and checks still open; pass the
+  `-FindingIds` are only the round's blocking and decide IDs, plus promoted IDs and every ID still open from an
+  earlier round (Merge-Ticket keeps an omitted ID open); pass the
   implementer's handoff (with its `## Dispositions`) as `-Evidence` (rules file "Implementation and repairs").
 - Escalated repair: add `-Full -Escalation <condition>` (rules file "Implementation and repairs"). It prepares the full
   review and the bounded repair review together; launch both calls it prints and record the ledger note it prints.

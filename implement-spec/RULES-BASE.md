@@ -101,8 +101,9 @@ line came from a retro of an earlier run. The rules file is the single source of
 - Implement one behavior at a time through the existing TDD and public seams. Trace affected callers and existing tests
   before changing behavior. Keep focused evidence tied to the candidate HEAD.
 - A repair batch names the finding IDs, prior report, exact base/head, patch hash, focused checks, and any negative control.
-  The IDs are only the round's blocking and decide IDs (see "Reviews"), plus IDs root promoted and checks still open
-  from the last repair round; deferred and follow-up findings never go to a repair review. For each decide ID it does
+  The IDs are only the round's blocking and decide IDs (see "Reviews"), plus IDs root promoted and every blocking or
+  decide ID still open from an earlier round; deferred and follow-up findings never go to a repair review. An ID a
+  round leaves out stays open, because Merge-Ticket carries it forward. For each decide ID it does
   not fix, the implementer writes `- <ID>: <why it stays>` under `## Dispositions` in its handoff, and root passes the
   handoff as `-Evidence` to `Prepare-Review`, so the bounded reviewer judges each disposition. New findings of a repair
   review are gated the same way as a full review's, so a cleanup remark on a fix commit never opens another round.
@@ -166,8 +167,10 @@ line came from a retro of an earlier run. The rules file is the single source of
     rules.
 - Root may promote any finding to blocking: it records the reason with `Update-Ledger -AppendNote`, lists the ID as
   blocking in the "Review fix" prompt and passes it in the next repair round's `-FindingIds`. An implementer never
-  demotes a finding.
-- A blocking or decide ID closes only through the next bounded repair round whose check for it is RESOLVED.
+  demotes a finding. Merge-Ticket sees the promotion of a deferred or follow-up finding only through that later round's
+  check, so root runs the round before it launches a merger; no tool enforces a promotion that no later round checks.
+- A blocking or decide ID closes only through a later round whose check for it is RESOLVED; an ID that no later round
+  checks stays open, and a later full run that reuses an ID raises a new finding, not a resolution.
   `Merge-Ticket -ReviewDir <run dir>\reviews\<NN> [-FollowUpTicket <ref>]` reads the round files and refuses the merge
   while one is open. Its parameters are in `ipe.ps1 help Merge-Ticket`; the gate table, round files and file formats
   are in the repo-toolkit scripts README, "Review gate".
@@ -204,7 +207,8 @@ line came from a retro of an earlier run. The rules file is the single source of
 - A merger reruns only the checked-in mutations whose files the merge changed relative to the source HEAD; on a
   tree-equal merge that is none. Each must still go red, except a record declared `control`, which must survive.
 - A merger always passes `-ReviewDir <run dir>\reviews\<NN>`, plus `-FollowUpTicket <ref>` when the ticket has
-  test-coverage findings. The review gate is a hard stop: `Ipe.ReviewGateOpen` (exit 1) merges nothing, and the merger
+  test-coverage findings. Set `Review.RequireGate = $true` in the repo-toolkit config, so Merge-Ticket refuses to run
+  without `-ReviewDir`. The review gate is a hard stop: `Ipe.ReviewGateOpen` (exit 1) merges nothing, and the merger
   reports the open IDs to root instead of fixing them.
 - An implementer brings the integration tip into its branch with `Sync-Integration`, which reruns the seed `Install`
   when the merge changes a `package.json` or `package-lock.json`. A conflict exits 3 with the merge in progress:

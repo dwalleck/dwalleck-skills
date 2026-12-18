@@ -431,7 +431,7 @@ function Test-MergeTicketReviewGateStopsOnAnOpenBlockingFinding
                 @{ id = 'K01'; category = 'correctness'; verdict = 'CONFIRMED' }
                 @{ id = 'K02'; category = 'reuse'; verdict = 'CONFIRMED' }
             ))
-        Assert-Throws { Invoke-TestMerge -Fixture $fixture -ReviewDir $reviews } -ErrorId 'Ipe.ReviewGateOpen' -MessageLike '*round 1 has 1 open item(s): K01 (blocking, 1.gate.json)*Nothing merged' | Out-Null
+        Assert-Throws { Invoke-TestMerge -Fixture $fixture -ReviewDir $reviews } -ErrorId 'Ipe.ReviewGateOpen' -MessageLike '*1 open item(s) after round 1: K01 (blocking, 1.gate.json)*Nothing merged' | Out-Null
         Assert-TestNothingMerged -Fixture $fixture -State $state
         Assert-Throws { Invoke-TestFastForward -Fixture $fixture -ReviewDir $reviews } -ErrorId 'Ipe.ReviewGateOpen' -MessageLike '*K01 (blocking, 1.gate.json)*' | Out-Null
         Assert-TestNothingMerged -Fixture $fixture -State $state
@@ -456,12 +456,12 @@ function Test-MergeTicketReviewGateStopsOnAnUnresolvedDecideFinding
         [void](Write-ImplementerRecord -Fixture $fixture -Head $fixture.SourceHead)
         $reviews = New-TestReviewDir -Root $dir
         [void](New-TestGateRound -ReviewDir $reviews -Name '1' -Kept @(@{ id = 'K01'; category = 'correctness'; verdict = 'PLAUSIBLE' }))
-        Assert-Throws { Invoke-TestMerge -Fixture $fixture -ReviewDir $reviews } -ErrorId 'Ipe.ReviewGateOpen' -MessageLike '*round 1 has 1 open item(s): K01 (decide, 1.gate.json)*' | Out-Null
+        Assert-Throws { Invoke-TestMerge -Fixture $fixture -ReviewDir $reviews } -ErrorId 'Ipe.ReviewGateOpen' -MessageLike '*1 open item(s) after round 1: K01 (decide, 1.gate.json)*' | Out-Null
         Assert-TestNothingMerged -Fixture $fixture -State $state
 
         # The bounded repair reviewer could not confirm the disposition.
         [void](New-TestGateRound -ReviewDir $reviews -Name '2-repair' -Checks @([ordered]@{ id = 'K01'; verdict = 'UNCERTAIN'; evidence = 'the disposition is not provable' }))
-        Assert-Throws { Invoke-TestMerge -Fixture $fixture -ReviewDir $reviews } -ErrorId 'Ipe.ReviewGateOpen' -MessageLike '*round 2 has 1 open item(s): K01 (check UNCERTAIN, 2-repair.gate.json)*' | Out-Null
+        Assert-Throws { Invoke-TestMerge -Fixture $fixture -ReviewDir $reviews } -ErrorId 'Ipe.ReviewGateOpen' -MessageLike '*1 open item(s) after round 2: K01 (check UNCERTAIN, 2-repair.gate.json)*' | Out-Null
         Assert-TestNothingMerged -Fixture $fixture -State $state
     }
     finally
@@ -550,6 +550,49 @@ function Test-MergeTicketReviewGateProceedsWhenSatisfied
         Assert-Equal $fixture.PreTip (Get-TestRevision $fixture.Repo 'HEAD^1')
         Assert-Equal $fixture.SourceHead (Get-TestRevision $fixture.Repo 'HEAD^2')
         Assert-Equal 0 $state.Checks.Count ' (full check calls)'
+    }
+    finally
+    {
+        Remove-MergeFixture $fixture
+        Remove-TempDir $dir
+    }
+}
+
+function Test-MergeTicketReviewGateCarriesOpenIdsForwardAndCanBeRequired
+{
+    Import-IpeForTest
+    Install-MergeSeams
+    $fixture = $null
+    $dir = New-TempDir
+    try
+    {
+        $fixture = New-MergeFixture -ConfigOverrides @{ Review = '@{ RequireGate = $true }' }
+        $state = New-MergeState
+        [void](Write-ImplementerRecord -Fixture $fixture -Head $fixture.SourceHead)
+        Assert-Throws { Invoke-TestMerge -Fixture $fixture } -ErrorId 'Ipe.BadArguments' -MessageLike '*sets Review.RequireGate: pass -ReviewDir*Nothing merged' | Out-Null
+        Assert-TestNothingMerged -Fixture $fixture -State $state
+
+        $reviews = New-TestReviewDir -Root $dir
+        [void](New-TestGateRound -ReviewDir $reviews -Name '1' -Kept @(
+                @{ id = 'K01'; category = 'correctness'; verdict = 'CONFIRMED' }
+                @{ id = 'K02'; category = 'correctness'; verdict = 'PLAUSIBLE' }
+            ))
+        # Round 2 leaves out K02: it stays open.
+        [void](New-TestGateRound -ReviewDir $reviews -Name '2-repair' -Checks @([ordered]@{ id = 'K01'; verdict = 'RESOLVED'; evidence = 'fixed' }))
+        Assert-Throws { Invoke-TestMerge -Fixture $fixture -ReviewDir $reviews } -ErrorId 'Ipe.ReviewGateOpen' -MessageLike '*1 open item(s) after round 2: K02 (decide, 1.gate.json)*' | Out-Null
+        Assert-TestNothingMerged -Fixture $fixture -State $state
+
+        # Round 3 closes K02; its full run reuses K01 for a new finding, which round 2's RESOLVED check does not close.
+        [void](New-TestGateRound -ReviewDir $reviews -Name '3-repair' -Checks @([ordered]@{ id = 'K02'; verdict = 'RESOLVED'; evidence = 'the disposition holds' }))
+        [void](New-TestGateRound -ReviewDir $reviews -Name '3-full' -Kept @(@{ id = 'K01'; category = 'correctness'; verdict = 'CONFIRMED' }))
+        Assert-Throws { Invoke-TestMerge -Fixture $fixture -ReviewDir $reviews } -ErrorId 'Ipe.ReviewGateOpen' -MessageLike '*1 open item(s) after round 3: K01 (blocking, 3-full.gate.json)*' | Out-Null
+        Assert-TestNothingMerged -Fixture $fixture -State $state
+
+        [void](New-TestGateRound -ReviewDir $reviews -Name '4' -Checks @([ordered]@{ id = 'K01'; verdict = 'RESOLVED'; evidence = 'fixed' }))
+        $result = Invoke-TestMerge -Fixture $fixture -ReviewDir $reviews
+        Assert-Equal 0 $result.ExitCode
+        Assert-Equal 'review gate: pass (round 4, 0 deferred, follow-up none needed)' $result.Report[0]
+        Assert-Equal $fixture.SourceHead (Get-TestRevision $fixture.Repo 'HEAD^2')
     }
     finally
     {
@@ -2308,14 +2351,14 @@ function Test-ExportReviewFindingsAppendsDeferredFindingsBySection
         Assert-Equal '01' $gate.ticket
         Assert-Equal 1 (Export-ReviewFindings -RunDir $runB -Out (Join-Path $dir 'run\reviews\02\1.md') -Ticket '02' -DeferredFile $deferred).Appended
         Assert-Equal 0 (Export-ReviewFindings -RunDir $runA -Out (Join-Path $dir 'run\reviews\01\1.md') -Ticket '01' -DeferredFile $deferred).Appended
-        $header = "| Ticket | Finding | Location | Category | Summary |`n| --- | --- | --- | --- | --- |`n"
+        $header = "| Ticket | Round | Finding | Location | Category | Summary |`n| --- | --- | --- | --- | --- | --- |`n"
         $expected = "# Deferred review findings`n`nWritten by Export-ReviewFindings. Never fixed in the ticket that found them.`n`n" +
             "## Cleanup`n`nFixed in one batch at the cross-ticket review (implement-spec step 7) or the final review (step 8).`n`n$header" +
-            "| 01 | K03 | src/k03.cs:10 | reuse | Duplicate \| split helper |`n| 02 | K01 | src/k01.cs:10 | simplification | Summary of k01 |`n`n" +
+            "| 01 | 1 | K03 | src/k03.cs:10 | reuse | Duplicate \| split helper |`n| 02 | 1 | K01 | src/k01.cs:10 | simplification | Summary of k01 |`n`n" +
             "## Unverified`n`nCorrectness findings no verifier checked (``unverified (sweep)``): recorded, not blocking.`n`n$header" +
-            "| 01 | K04 | src/k04.cs:10 | correctness | Summary of k04 |`n`n" +
+            "| 01 | 1 | K04 | src/k04.cs:10 | correctness | Summary of k04 |`n`n" +
             "## Conventions`n`nFor /retro, which turns repeated ones into analyzer or .editorconfig rules. Never fixed in the run.`n`n$header" +
-            "| 01 | K05 | src/k05.cs:10 | conventions | Summary of k05 |`n"
+            "| 01 | 1 | K05 | src/k05.cs:10 | conventions | Summary of k05 |`n"
         Assert-Equal $expected ([System.IO.File]::ReadAllText($deferred))
 
         Assert-Throws { Export-ReviewFindings -RunDir $runA -Out (Join-Path $dir 'x.md') -Ticket '01' } -ErrorId 'Ipe.BadArguments' -MessageLike '*-Ticket and -DeferredFile go together*' | Out-Null
@@ -2324,7 +2367,15 @@ function Test-ExportReviewFindingsAppendsDeferredFindingsBySection
         $output = & $script:PwshPath -NoProfile -File $script:IpeEntryPath Export-ReviewFindings -RunDir $runB -Out (Join-Path $dir 'run\reviews\03\1.md') -Ticket 03 -DeferredFile $deferred 2>&1
         Assert-Equal 0 $LASTEXITCODE
         Assert-Contains (($output | ForEach-Object { "$_" }) -join "`n") 'deferred findings: 1 new row(s) for 03'
-        Assert-Contains ([System.IO.File]::ReadAllText($deferred)) "| 02 | K01 | src/k01.cs:10 | simplification | Summary of k01 |`n| 03 | K01 | src/k01.cs:10 | simplification | Summary of k01 |`n`n## Unverified"
+        Assert-Contains ([System.IO.File]::ReadAllText($deferred)) "| 02 | 1 | K01 | src/k01.cs:10 | simplification | Summary of k01 |`n| 03 | 1 | K01 | src/k01.cs:10 | simplification | Summary of k01 |`n`n## Unverified"
+
+        # A later round of the same ticket reuses an ID for a different finding: both rows stay.
+        $runC = Write-TestReviewRun -RunDir (Join-Path $dir 'run-c') -Checks @() -Findings @(@{ id = 'K03'; category = 'efficiency'; verdict = 'CONFIRMED'; summary = 'Another finding' })
+        Assert-Equal 1 (Export-ReviewFindings -RunDir $runC -Out (Join-Path $dir 'run\reviews\01\2-repair.md') -Ticket '01' -DeferredFile $deferred).Appended
+        $text = [System.IO.File]::ReadAllText($deferred)
+        Assert-Contains $text "| 01 | 1 | K03 | src/k03.cs:10 | reuse | Duplicate \| split helper |`n"
+        Assert-Contains $text "| 03 | 1 | K01 | src/k01.cs:10 | simplification | Summary of k01 |`n| 01 | 2-repair | K03 | src/k03.cs:10 | efficiency | Another finding |`n`n## Unverified"
+        Assert-Equal 0 (Export-ReviewFindings -RunDir $runC -Out (Join-Path $dir 'run\reviews\01\2-repair.md') -Ticket '01' -DeferredFile $deferred).Appended
     }
     finally
     {
