@@ -176,6 +176,9 @@ Example: a repo's committed config has `UseSubst = $false` for a clone at `C:\sr
   `assignment.md`), for example a binding steering file. Absent, both are empty. `RequireGate` (optional bool,
   default `false`) makes Merge-Ticket refuse to run without `-ReviewDir` (`Ipe.BadArguments`, nothing merged); set it
   in repos that run implement-spec, so the review gate cannot be skipped. It is not an overlay key.
+  `ReviewCleanMerges` (optional bool, default `false`) makes the review gate ask for a review of every file that both
+  the ticket and the integration branch changed, even when git merged it without a conflict ("Review gate", "Clean
+  merges").
 - `WorktreeSeed` (optional) sets up untracked build inputs in every tree New-TicketWorktree creates; absent, nothing
   changes. `Copy` lists repo-relative files or directories that are copied from the main checkout into the same path
   of the new tree; a file that already exists in the tree (tracked content) is kept, never overwritten, and directory
@@ -508,8 +511,11 @@ Three checks, each a hard stop
    hold the same content: an anchoring review's start (one such review is enough), the merge base of the tip and the
    last reviewed head, the merge base of the tip and the `-Source` HEAD, and the tip.
 3. **Nothing changed after the last review.** For every file of the ticket's change, the last reviewed head and the
-   `-Source` HEAD hold the same content. A sync merge that brought in only other tickets' files passes; a new commit, or
-   a merge that changed a reviewed file, needs a review round of its own.
+   `-Source` HEAD hold the same content. A sync merge that brought in only other tickets' files passes; a new commit
+   needs a review round of its own.
+
+A file that fails check 2 or 3 only because the integration branch changed it too can still pass as a clean merge
+(below).
 
 "The ticket's change" is every file that differs between the merge base of the tip and the last reviewed head and that
 head, plus every file that differs between the merge base of the tip and the `-Source` HEAD and that HEAD. Files matching
@@ -517,13 +523,29 @@ an exclude recorded by a review of the rounds walked (`diff.exclude` in its `par
 they are outside the review. Two commits with more than one merge base (a criss-cross merge) are refused, because the
 review patch and the merge would each pick a base.
 
-Check 2 is strict on purpose. It refuses whenever the integration branch changed a file the ticket also changes: a
-clean merge inside the file (no review saw the combined file), a conflict resolved to either side, and the same change
-made on both sides. A file many tickets edit, such as a route table, a registration list or a mutation record that a
-merge appends a verdict to, therefore costs the later ticket a review round.
+**Clean merges.** A file many tickets edit, such as a route table, a registration list or a mutation record that a
+merge appends a verdict to, would cost every later ticket a review round under checks 2 and 3 alone. So when the
+integration branch changed such a file and the ticket branch has that change merged in (`Sync-Integration`, or a rebase
+onto it), the gate compares the whole `-Source` tree with git's own merge of the last reviewed head and the integration
+commit the `-Source` HEAD holds (`git merge-tree --write-tree`, git 2.38 or later):
 
-The review that always restores coverage is a full review of the branch as it is now, cut from the integration tip
-after the tip is merged in (`Sync-Integration`, or a rebase onto it): `Prepare-Review -Base <tip> -Head <ticket head>`
+- a file that is the same in both, and not conflicted in that merge, is accepted: it is exactly git's automatic merge;
+- any other path outside the excludes is refused, also one the integration branch never touched under that name (git
+  follows renames, so a merged change can sit at the renamed path).
+
+Each side was reviewed, by this ticket's rounds and by the other ticket's; nobody reviewed the combined file, and the
+full check that follows the sync is what tests it. A conflict resolved by hand (to either side or a mix), an edit after
+the merge, and a file the review's start already differed in still need a review. So does a shared file whose
+integration change is not in the ticket branch yet: the gate then asks for the sync, and nothing more if the merge is
+clean. An accepted merge stands when the integration branch moves on afterwards in files the ticket does not change.
+"Git's own merge" is the merge this repository is configured for: a merge driver set in git config or `.gitattributes`
+(`merge=ours`, say) decides the result here as it does in `Sync-Integration`, so a repo that uses one to discard a side
+should set `ReviewCleanMerges`. With an older git no file is accepted this way. `Review.ReviewCleanMerges = $true` in
+the config turns the acceptance off, so every shared file needs a review. The comparison writes the merged tree's
+objects into the repository's object store; no ref, index or working tree changes.
+
+When a review is needed, the one that always restores coverage is a full review of the branch as it is now, cut from
+the integration tip after the tip is merged in (`Sync-Integration`, or a rebase onto it): `Prepare-Review -Base <tip> -Head <ticket head>`
 without `-PriorRunDir`, exported as the next round. A commit after the last review can instead take a bounded repair
 review from that head when the ticket has finding IDs to check, and an escalated repair (`-Full -Escalation
 base-changed`) after a sync restores coverage too, with both of its runs exported.

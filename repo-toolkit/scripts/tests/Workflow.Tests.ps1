@@ -1229,6 +1229,390 @@ function Test-MergeTicketReviewGateAcceptsRealPrepareReviewRoundsThroughASync
     }
 }
 
+$script:TestRoutes = (@('a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i') | ForEach-Object { "route $_;" }) -join "`r`n"
+
+function New-TestSharedFileHistory
+{
+    # A file both sides change, far enough apart for git to merge it: main gains src/Routes.cs, the ticket syncs it in
+    # and changes its first line (the head to review), then main changes its last line. Returns where the review starts
+    # (Start) and the head it reviews (Reviewed); the fixture's PreTip and SourceHead follow the two branches.
+    param([Parameter(Mandatory)][hashtable]$Fixture)
+
+    Write-TestBytes -Path (Join-Path $Fixture.Repo 'src\Routes.cs') -Text "$script:TestRoutes`r`n"
+    New-TempCommit -Repo $Fixture.Repo -Message 'feat(00): routes'
+    $start = Get-TestRevision $Fixture.Repo
+    [void](Invoke-TestTicketSync -Fixture $Fixture)
+    $reviewed = New-TestTicketCommit -Fixture $Fixture -Path 'src\Routes.cs' -Text "$($script:TestRoutes.Replace('route a;', 'route a2;'))`r`n" -Message 'feat(01): route a2'
+    Write-TestBytes -Path (Join-Path $Fixture.Repo 'src\Routes.cs') -Text "$($script:TestRoutes.Replace('route i;', 'route i2;'))`r`n"
+    New-TempCommit -Repo $Fixture.Repo -Message 'feat(00): route i2'
+    $Fixture.PreTip = Get-TestRevision $Fixture.Repo
+    return @{ Start = $start; Reviewed = $reviewed }
+}
+
+function Test-MergeTicketReviewGateAcceptsACleanMergeInASharedFile
+{
+    # Another ticket changed a file this ticket changes too. Unsynced, the gate asks for the sync. Once the tip is in the
+    # ticket branch and the file is exactly git's automatic merge of the reviewed head and the tip, no new review is
+    # needed: by Sync-Integration for a merge, by a rebase onto the tip for a fast-forward.
+    Import-IpeForTest
+    Install-MergeSeams
+    foreach ($mode in @('merge', 'fast-forward'))
+    {
+        $fixture = $null
+        $dir = New-TempDir
+        try
+        {
+            $fixture = New-MergeFixture
+            $state = New-MergeState
+            $history = New-TestSharedFileHistory -Fixture $fixture
+            $reviews = New-TestReviewDir -Root $dir
+            [void](New-TestGateRound -ReviewDir $reviews -Name '1' -Base $history.Start -Head $history.Reviewed -Kept @(@{ id = 'K01'; category = 'reuse'; verdict = 'CONFIRMED' }))
+            $refused = if ($mode -eq 'merge') { { Invoke-TestMerge -Fixture $fixture -ReviewDir $reviews } } else { { Invoke-TestFastForward -Fixture $fixture -ReviewDir $reviews } }
+            Assert-Throws $refused -ErrorId 'Ipe.ReviewGateInvalid' -MessageLike '*the integration branch differs from where the review started in file(s) the ticket changes: src/Routes.cs. Merge the integration tip into the ticket branch (Sync-Integration*without a conflict*' | Out-Null
+            Assert-TestNothingMerged -Fixture $fixture -State $state
+
+            if ($mode -eq 'merge')
+            {
+                [void](Invoke-TestTicketSync -Fixture $fixture)
+            }
+            else
+            {
+                Use-TestEnvironment -Variables (Get-TestGitIdentity) -ScriptBlock {
+                    Invoke-TestGit -Repo $fixture.Source -Arguments @('-c', 'commit.gpgsign=false', 'rebase', '-q', 'main') | Out-Null
+                }
+                $fixture.SourceHead = Get-TestRevision $fixture.Source
+            }
+
+            [void](Write-ImplementerRecord -Fixture $fixture -Head $fixture.SourceHead)
+            $result = if ($mode -eq 'merge') { Invoke-TestMerge -Fixture $fixture -ReviewDir $reviews } else { Invoke-TestFastForward -Fixture $fixture -ReviewDir $reviews }
+            Assert-Equal 0 $result.ExitCode " ($mode)"
+            Assert-Equal 'review gate: pass (round 1, 1 deferred, follow-up none needed)' $result.Report[0] " ($mode)"
+            Assert-Equal $fixture.SourceHead (Get-TestRevision $fixture.Repo $(if ($mode -eq 'merge') { 'HEAD^2' } else { 'HEAD' })) " ($mode)"
+            $landed = [System.IO.File]::ReadAllText((Join-Path $fixture.Repo 'src\Routes.cs'))
+            Assert-Contains $landed 'route a2;' " ($mode)"
+            Assert-Contains $landed 'route i2;' " ($mode)"
+        }
+        finally
+        {
+            Remove-MergeFixture $fixture
+            Remove-TempDir $dir
+        }
+    }
+}
+
+function Test-MergeTicketReviewGateRefusesAnEditOnTopOfACleanMerge
+{
+    # The sync merged the shared file cleanly, but a later commit edited it again: the file is no longer git's
+    # automatic merge, so it needs a review. A full review cut from the tip covers it.
+    Import-IpeForTest
+    Install-MergeSeams
+    $fixture = $null
+    $dir = New-TempDir
+    try
+    {
+        $fixture = New-MergeFixture
+        $state = New-MergeState
+        $history = New-TestSharedFileHistory -Fixture $fixture
+        $reviews = New-TestReviewDir -Root $dir
+        [void](New-TestGateRound -ReviewDir $reviews -Name '1' -Base $history.Start -Head $history.Reviewed -Kept @(@{ id = 'K01'; category = 'reuse'; verdict = 'CONFIRMED' }))
+        [void](Invoke-TestTicketSync -Fixture $fixture)
+        $merged = [System.IO.File]::ReadAllText((Join-Path $fixture.Source 'src\Routes.cs'))
+        [void](New-TestTicketCommit -Fixture $fixture -Path 'src\Routes.cs' -Text $merged.Replace('route e;', 'route e2;') -Message 'fix(01): route e2')
+        Assert-Throws { Invoke-TestMerge -Fixture $fixture -ReviewDir $reviews } -ErrorId 'Ipe.ReviewGateInvalid' -MessageLike "*file(s) the ticket changes: src/Routes.cs, and the source head does not hold git's automatic merge of the last reviewed head $($history.Reviewed) and $($fixture.PreTip) for them*Prepare-Review -Base $($fixture.PreTip) -Head*" | Out-Null
+        Assert-TestNothingMerged -Fixture $fixture -State $state
+
+        [void](New-TestGateRound -ReviewDir $reviews -Name '2' -Kept @())
+        [void](Write-ImplementerRecord -Fixture $fixture -Head $fixture.SourceHead)
+        $result = Invoke-TestMerge -Fixture $fixture -ReviewDir $reviews
+        Assert-Equal 0 $result.ExitCode
+        Assert-Equal $fixture.SourceHead (Get-TestRevision $fixture.Repo 'HEAD^2')
+    }
+    finally
+    {
+        Remove-MergeFixture $fixture
+        Remove-TempDir $dir
+    }
+}
+
+function Test-MergeTicketReviewGateKeepsTheLaterCommitMessageBesideACleanMerge
+{
+    # After a clean sync of the shared file, a commit changes another file of the ticket. The shared file is accepted;
+    # the other file is a commit after the last review and is reported as that.
+    Import-IpeForTest
+    Install-MergeSeams
+    $fixture = $null
+    $dir = New-TempDir
+    try
+    {
+        $fixture = New-MergeFixture
+        $state = New-MergeState
+        $history = New-TestSharedFileHistory -Fixture $fixture
+        $reviews = New-TestReviewDir -Root $dir
+        [void](New-TestGateRound -ReviewDir $reviews -Name '1' -Base $history.Start -Head $history.Reviewed -Kept @())
+        [void](Invoke-TestTicketSync -Fixture $fixture)
+        [void](New-TestTicketCommit -Fixture $fixture -Path 'src\Calc.cs' -Text $script:TestCalcRepaired)
+        Assert-Throws { Invoke-TestMerge -Fixture $fixture -ReviewDir $reviews } -ErrorId 'Ipe.ReviewGateInvalid' -MessageLike "*differ between the last reviewed head $($history.Reviewed) and the source head: src/Calc.cs. *" | Out-Null
+        Assert-TestNothingMerged -Fixture $fixture -State $state
+    }
+    finally
+    {
+        Remove-MergeFixture $fixture
+        Remove-TempDir $dir
+    }
+}
+
+function Test-MergeTicketReviewGateFollowsARenameThroughACleanMerge
+{
+    # The ticket renamed and edited the shared file; the integration branch edited it under its old name. Git's merge
+    # carries that edit to the new name, which the integration branch itself never touched. That merge is accepted; a
+    # later commit that puts the renamed file back as reviewed drops the integration change and is refused.
+    Import-IpeForTest
+    Install-MergeSeams
+    foreach ($undo in @($false, $true))
+    {
+        $fixture = $null
+        $dir = New-TempDir
+        try
+        {
+            $fixture = New-MergeFixture
+            $state = New-MergeState
+            Write-TestBytes -Path (Join-Path $fixture.Repo 'src\Routes.cs') -Text "$script:TestRoutes`r`n"
+            New-TempCommit -Repo $fixture.Repo -Message 'feat(00): routes'
+            $start = Get-TestRevision $fixture.Repo
+            [void](Invoke-TestTicketSync -Fixture $fixture)
+            Invoke-TestGit -Repo $fixture.Source -Arguments @('mv', 'src/Routes.cs', 'src/Paths.cs') | Out-Null
+            $renamed = "$($script:TestRoutes.Replace('route a;', 'route a2;'))`r`n"
+            $reviewed = New-TestTicketCommit -Fixture $fixture -Path 'src\Paths.cs' -Text $renamed -Message 'feat(01): paths'
+            Write-TestBytes -Path (Join-Path $fixture.Repo 'src\Routes.cs') -Text "$($script:TestRoutes.Replace('route i;', 'route i2;'))`r`n"
+            New-TempCommit -Repo $fixture.Repo -Message 'feat(00): route i2'
+            $fixture.PreTip = Get-TestRevision $fixture.Repo
+            $reviews = New-TestReviewDir -Root $dir
+            [void](New-TestGateRound -ReviewDir $reviews -Name '1' -Base $start -Head $reviewed -Kept @())
+            [void](Invoke-TestTicketSync -Fixture $fixture)
+            Assert-Contains ([System.IO.File]::ReadAllText((Join-Path $fixture.Source 'src\Paths.cs'))) 'route i2;' ' (the sync carried the integration edit to the new name)'
+            if ($undo)
+            {
+                [void](New-TestTicketCommit -Fixture $fixture -Path 'src\Paths.cs' -Text $renamed -Message 'fix(01): paths as reviewed')
+                Assert-Throws { Invoke-TestMerge -Fixture $fixture -ReviewDir $reviews } -ErrorId 'Ipe.ReviewGateInvalid' -MessageLike "*file(s) the ticket changes: src/Paths.cs, and the source head does not hold git's automatic merge*" | Out-Null
+                Assert-TestNothingMerged -Fixture $fixture -State $state
+                continue
+            }
+
+            [void](Write-ImplementerRecord -Fixture $fixture -Head $fixture.SourceHead)
+            $result = Invoke-TestMerge -Fixture $fixture -ReviewDir $reviews
+            Assert-Equal 0 $result.ExitCode
+            Assert-Equal $fixture.SourceHead (Get-TestRevision $fixture.Repo 'HEAD^2')
+            Assert-True (-not (Test-Path -LiteralPath (Join-Path $fixture.Repo 'src\Routes.cs'))) 'src\Routes.cs after the merge'
+        }
+        finally
+        {
+            Remove-MergeFixture $fixture
+            Remove-TempDir $dir
+        }
+    }
+}
+
+function Test-MergeTicketReviewGateKeepsACleanMergeWhenTheTipMovesOn
+{
+    # After the clean sync the integration branch moves again. In a file the ticket does not change, the accepted merge
+    # stands and no second sync is needed. In the shared file, the new change is not in the ticket branch yet.
+    Import-IpeForTest
+    Install-MergeSeams
+    foreach ($again in @('src\Other.cs', 'src\Routes.cs'))
+    {
+        $fixture = $null
+        $dir = New-TempDir
+        try
+        {
+            $fixture = New-MergeFixture
+            $state = New-MergeState
+            $history = New-TestSharedFileHistory -Fixture $fixture
+            $reviews = New-TestReviewDir -Root $dir
+            [void](New-TestGateRound -ReviewDir $reviews -Name '1' -Base $history.Start -Head $history.Reviewed -Kept @())
+            $synced = Invoke-TestTicketSync -Fixture $fixture
+            $text = [System.IO.File]::ReadAllText((Join-Path $fixture.Repo $again))
+            Write-TestBytes -Path (Join-Path $fixture.Repo $again) -Text $(if ($again -eq 'src\Routes.cs') { $text.Replace('route e;', 'route e2;') } else { "$text// later`r`n" })
+            New-TempCommit -Repo $fixture.Repo -Message 'feat(02): later'
+            $fixture.PreTip = Get-TestRevision $fixture.Repo
+            if ($again -eq 'src\Routes.cs')
+            {
+                Assert-Throws { Invoke-TestMerge -Fixture $fixture -ReviewDir $reviews } -ErrorId 'Ipe.ReviewGateInvalid' -MessageLike '*file(s) the ticket changes: src/Routes.cs. Merge the integration tip into the ticket branch (Sync-Integration*' | Out-Null
+                Assert-TestNothingMerged -Fixture $fixture -State $state
+                continue
+            }
+
+            $result = Invoke-TestMerge -Fixture $fixture -ReviewDir $reviews
+            Assert-Equal 0 $result.ExitCode
+            Assert-Equal @($fixture.PreTip, $synced) @((Get-TestRevision $fixture.Repo 'HEAD^1'), (Get-TestRevision $fixture.Repo 'HEAD^2'))
+            $landed = [System.IO.File]::ReadAllText((Join-Path $fixture.Repo 'src\Routes.cs'))
+            Assert-Contains $landed 'route a2;'
+            Assert-Contains $landed 'route i2;'
+        }
+        finally
+        {
+            Remove-MergeFixture $fixture
+            Remove-TempDir $dir
+        }
+    }
+}
+
+function Test-MergeTicketReviewGateRefusesAConflictResolvedToTheIntegrationSide
+{
+    # The shared file conflicted and the sync kept the integration branch's side, so part of the reviewed change is gone.
+    # That is a resolution by hand, not git's automatic merge, whichever side it keeps.
+    Import-IpeForTest
+    Install-MergeSeams
+    $fixture = $null
+    $dir = New-TempDir
+    try
+    {
+        $fixture = New-MergeFixture -Conflict
+        $state = New-MergeState
+        $reviewed = $fixture.SourceHead
+        $fork = Get-TestRevision $fixture.Repo 'main~1'
+        $reviews = New-TestReviewDir -Root $dir
+        [void](New-TestGateRound -ReviewDir $reviews -Name '1' -Base $fork -Head $reviewed -Kept @())
+        Use-TestEnvironment -Variables (Get-TestGitIdentity) -ScriptBlock {
+            Invoke-TestGit -Repo $fixture.Source -Arguments @('-c', 'commit.gpgsign=false', 'merge', '-q', '--no-ff', '--no-edit', '-X', 'theirs', 'main') | Out-Null
+        }
+        $fixture.SourceHead = Get-TestRevision $fixture.Source
+        Assert-Throws { Invoke-TestMerge -Fixture $fixture -ReviewDir $reviews } -ErrorId 'Ipe.ReviewGateInvalid' -MessageLike "*file(s) the ticket changes: src/Calc.cs, and the source head does not hold git's automatic merge*" | Out-Null
+        Assert-TestNothingMerged -Fixture $fixture -State $state
+
+        # A sync commit that holds git's merge result with its conflict markers is the "automatic merge" byte for byte,
+        # and still no clean merge.
+        $tree = (Invoke-IpePrivate -ScriptBlock {
+                param([string]$Tree, [string]$Ours, [string]$Theirs)
+                Invoke-Git -Worktree $Tree -Arguments @('merge-tree', '--write-tree', '--no-messages', $Ours, $Theirs) -AllowExitCodes @(1)
+            } -ArgumentList @($fixture.Source, $reviewed, $fixture.PreTip)).Lines[0].Trim()
+        $marked = Use-TestEnvironment -Variables (Get-TestGitIdentity) -ScriptBlock {
+            @(Invoke-TestGit -Repo $fixture.Source -Arguments @('-c', 'commit.gpgsign=false', 'commit-tree', $tree, '-p', $reviewed, '-p', $fixture.PreTip, '-m', 'sync with markers'))[0]
+        }
+        Invoke-TestGit -Repo $fixture.Source -Arguments @('reset', '-q', '--hard', $marked) | Out-Null
+        $fixture.SourceHead = Get-TestRevision $fixture.Source
+        Assert-Equal @() @(Invoke-TestGit -Repo $fixture.Source -Arguments @('diff', '--name-only', $tree, 'HEAD')) ' (the source head is the merge result itself)'
+        Assert-Throws { Invoke-TestMerge -Fixture $fixture -ReviewDir $reviews } -ErrorId 'Ipe.ReviewGateInvalid' -MessageLike "*file(s) the ticket changes: src/Calc.cs, and the source head does not hold git's automatic merge*" | Out-Null
+        Assert-TestNothingMerged -Fixture $fixture -State $state
+    }
+    finally
+    {
+        Remove-MergeFixture $fixture
+        Remove-TempDir $dir
+    }
+}
+
+function Test-MergeTicketReviewGateJudgesACleanMergeOnlyOnceTheTipIsMergedIn
+{
+    # The integration branch made the very change the ticket made, so git's merge of the two is already the ticket's
+    # file. Without the tip in the ticket branch the gate still asks for the sync: only then is the source tree the tree
+    # that lands. After the sync it passes.
+    Import-IpeForTest
+    Install-MergeSeams
+    $fixture = $null
+    $dir = New-TempDir
+    try
+    {
+        $fixture = New-MergeFixture
+        $state = New-MergeState
+        $reviewed = $fixture.SourceHead
+        $fork = $fixture.PreTip
+        $reviews = New-TestReviewDir -Root $dir
+        [void](New-TestGateRound -ReviewDir $reviews -Name '1' -Kept @())
+        Write-TestBytes -Path (Join-Path $fixture.Repo 'src\Calc.cs') -Text ([System.IO.File]::ReadAllText((Join-Path $fixture.Source 'src\Calc.cs')))
+        New-TempCommit -Repo $fixture.Repo -Message 'feat(00): the same change'
+        $fixture.PreTip = Get-TestRevision $fixture.Repo
+        Assert-Equal @() @(Invoke-TestGit -Repo $fixture.Source -Arguments @('diff', '--name-only', $reviewed, $fixture.PreTip, '--', 'src/Calc.cs')) ' (both sides hold the same Calc.cs)'
+        Assert-Throws { Invoke-TestMerge -Fixture $fixture -ReviewDir $reviews } -ErrorId 'Ipe.ReviewGateInvalid' -MessageLike '*file(s) the ticket changes: src/Calc.cs. Merge the integration tip into the ticket branch (Sync-Integration*' | Out-Null
+        Assert-TestNothingMerged -Fixture $fixture -State $state
+
+        $synced = Invoke-TestTicketSync -Fixture $fixture
+        [void](Write-ImplementerRecord -Fixture $fixture -Head $synced)
+        $result = Invoke-TestMerge -Fixture $fixture -ReviewDir $reviews
+        Assert-Equal 0 $result.ExitCode
+        Assert-Equal $synced (Get-TestRevision $fixture.Repo 'HEAD^2')
+        Assert-Equal $fork (Get-TestRevision $fixture.Repo 'HEAD~2')
+    }
+    finally
+    {
+        Remove-MergeFixture $fixture
+        Remove-TempDir $dir
+    }
+}
+
+function Test-MergeTicketReviewGateReviewsCleanMergesWhenConfigured
+{
+    # Review.ReviewCleanMerges brings the strict rule back: a file both sides changed needs a review even when git
+    # merged it without a conflict.
+    Import-IpeForTest
+    Install-MergeSeams
+    $fixture = $null
+    $dir = New-TempDir
+    try
+    {
+        $fixture = New-MergeFixture -ConfigOverrides @{ Review = '@{ ReviewCleanMerges = $true }' }
+        $state = New-MergeState
+        $history = New-TestSharedFileHistory -Fixture $fixture
+        $reviews = New-TestReviewDir -Root $dir
+        [void](New-TestGateRound -ReviewDir $reviews -Name '1' -Base $history.Start -Head $history.Reviewed -Kept @())
+        [void](Invoke-TestTicketSync -Fixture $fixture)
+        Assert-Throws { Invoke-TestMerge -Fixture $fixture -ReviewDir $reviews } -ErrorId 'Ipe.ReviewGateInvalid' -MessageLike "*file(s) the ticket changes: src/Routes.cs. With the integration tip merged into the ticket branch*the rounds need a full review*" | Out-Null
+        Assert-TestNothingMerged -Fixture $fixture -State $state
+    }
+    finally
+    {
+        Remove-MergeFixture $fixture
+        Remove-TempDir $dir
+    }
+}
+
+function Test-MergeTicketReviewGateSaysWhenGitCannotComputeTheCleanMerge
+{
+    # A git older than 2.38 has no merge-tree --write-tree (usage error, exit 129). The gate then accepts no shared
+    # file, and its message names git as the reason instead of blaming a hand edit.
+    Import-IpeForTest
+    Install-MergeSeams
+    $fixture = $null
+    $dir = New-TempDir
+    try
+    {
+        $fixture = New-MergeFixture
+        $state = New-MergeState
+        $history = New-TestSharedFileHistory -Fixture $fixture
+        $reviews = New-TestReviewDir -Root $dir
+        [void](New-TestGateRound -ReviewDir $reviews -Name '1' -Base $history.Start -Head $history.Reviewed -Kept @())
+        [void](Invoke-TestTicketSync -Fixture $fixture)
+        & (Get-Module ipe) {
+            $script:TestRealInvokeGit = ${function:Invoke-Git}
+            function script:Invoke-Git
+            {
+                [CmdletBinding()]
+                param([string]$Worktree, [string[]]$Arguments, [int]$TimeoutSeconds, [int[]]$AllowExitCodes = @(0), [switch]$Bytes, [hashtable]$Environment, [string]$ConfigPath)
+
+                if ($Arguments -contains 'merge-tree')
+                {
+                    return [pscustomobject]@{ ExitCode = 129; Lines = [string[]]@(); StdOut = ''; StdErr = 'usage: git merge-tree <base-tree> <branch1> <branch2>' }
+                }
+
+                & $script:TestRealInvokeGit @PSBoundParameters
+            }
+        }
+        Assert-Throws { Invoke-TestMerge -Fixture $fixture -ReviewDir $reviews } -ErrorId 'Ipe.ReviewGateInvalid' -MessageLike "*file(s) the ticket changes: src/Routes.cs, and git could not compute its automatic merge of the last reviewed head $($history.Reviewed) and $($fixture.PreTip)*git 2.38 or later). With the integration tip merged into the ticket branch*" | Out-Null
+        Assert-TestNothingMerged -Fixture $fixture -State $state
+    }
+    finally
+    {
+        & (Get-Module ipe) {
+            if (Get-Variable -Name TestRealInvokeGit -Scope Script -ErrorAction SilentlyContinue)
+            {
+                Set-Item -Path function:script:Invoke-Git -Value $script:TestRealInvokeGit
+                Remove-Variable -Name TestRealInvokeGit -Scope Script
+            }
+        }
+        Remove-MergeFixture $fixture
+        Remove-TempDir $dir
+    }
+}
+
 function Test-MergeTicketReviewGateCarriesOpenIdsForwardAndCanBeRequired
 {
     Import-IpeForTest

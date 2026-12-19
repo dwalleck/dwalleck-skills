@@ -54,7 +54,7 @@ $script:ToolchainSchema = [ordered]@{
 $script:CommitSchema = [ordered]@{ Types = 'string[]+'; DenyNames = 'string[]'; DenySegments = 'string[]' }
 $script:ExtraCheckSchema = [ordered]@{ Name = 'string'; Script = 'string'; TimeoutSeconds = 'int?' }
 $script:CheckpointSchema = [ordered]@{ TagPrefix = 'string'; Checks = 'table[]+' }
-$script:ReviewSchema = [ordered]@{ Exclude = 'string[]?'; Instructions = 'string[]?'; RequireGate = 'bool?' }
+$script:ReviewSchema = [ordered]@{ Exclude = 'string[]?'; Instructions = 'string[]?'; RequireGate = 'bool?'; ReviewCleanMerges = 'bool?' }
 $script:WorktreeSeedSchema = [ordered]@{ Copy = 'string[]?'; SkipWorktree = 'string[]?'; Install = 'table[]+?' }
 $script:WorktreeSeedInstallSchema = [ordered]@{ Command = 'string[]+'; WorkingDirectory = 'string'; Triggers = 'string[]+?'; SkipWhenMissing = 'bool?' }
 $script:DefaultExtraCheckSeconds = 300
@@ -692,7 +692,7 @@ function Import-IpeConfig
         $checkpoint = @{ TagPrefix = $data.Checkpoint.TagPrefix; Checks = $checkpointChecks.ToArray() }
     }
 
-    $review = @{ Exclude = [string[]]@(); Instructions = [string[]]@(); RequireGate = $false }
+    $review = @{ Exclude = [string[]]@(); Instructions = [string[]]@(); RequireGate = $false; ReviewCleanMerges = $false }
     if ($data.ContainsKey('Review'))
     {
         Assert-IpeConfigSection -Table $data.Review -Schema $script:ReviewSchema -Prefix 'Review.' -ConfigPath $label
@@ -704,9 +704,12 @@ function Import-IpeConfig
             }
         }
 
-        if ($data.Review.ContainsKey('RequireGate'))
+        foreach ($reviewKey in @('RequireGate', 'ReviewCleanMerges'))
         {
-            $review.RequireGate = $data.Review.RequireGate
+            if ($data.Review.ContainsKey($reviewKey))
+            {
+                $review[$reviewKey] = $data.Review[$reviewKey]
+            }
         }
     }
 
@@ -6199,12 +6202,17 @@ function Assert-IpeReviewCoversMerge
     #   source head. For every file of it, and of the same range taken for the last reviewed head, the anchoring review's
     #   start, both merge bases and the tip must hold the same content, and so must the reviewed head and the source head.
     #   Each file then lands exactly as the rounds showed it. Files excluded by a review of the chain are left out.
+    #   Clean merges: unless -ReviewCleanMerges, the files the integration branch changed up to the integration commit the
+    #   source head holds are accepted when the source tree is exactly what git's automatic merge of the last reviewed
+    #   head and that commit gives, without a conflict. Both sides were reviewed; their combination is not. Files the
+    #   integration branch changed after that commit must still be untouched by the ticket.
     # Throws Ipe.ReviewGateInvalid; returns nothing.
     param(
         [Parameter(Mandatory)][object[]]$Rounds,
         [Parameter(Mandatory)][string]$SourceTree,
         [Parameter(Mandatory)][string]$IntegrationTip,
-        [Parameter(Mandatory)][string]$SourceHead
+        [Parameter(Mandatory)][string]$SourceHead,
+        [switch]$ReviewCleanMerges
     )
 
     $fullReview = "a full review of the branch as it is now, cut from the integration tip (Prepare-Review -Base $IntegrationTip -Head <ticket head>, without -PriorRunDir), exported as the next round"
@@ -6416,14 +6424,66 @@ function Assert-IpeReviewCoversMerge
         }
     }
 
-    $moved = [string[]]@(@($startDrift) + @(& $changed $reviewedBase $landingBase) + @(& $changed $landingBase $IntegrationTip) | Where-Object { $_ -and $covered.Contains($_) } | Sort-Object -Unique)
-    if ($moved.Count -gt 0)
+    # Held: what the integration branch changed between the reviewed head's merge base and the integration commit the
+    # source head holds. Ahead: what it changed after that commit. After: the last reviewed head and the source head.
+    $held = [string[]]@(@(& $changed $reviewedBase $landingBase) | Where-Object { $_ -and $covered.Contains($_) } | Sort-Object -Unique -CaseSensitive)
+    $ahead = [string[]]@(@(& $changed $landingBase $IntegrationTip) | Where-Object { $_ -and $covered.Contains($_) } | Sort-Object -Unique -CaseSensitive)
+    $late = [string[]]@(@(& $changed $reviewedHead $SourceHead) | Where-Object { $covered.Contains($_) } | Sort-Object -Unique -CaseSensitive)
+
+    # Clean merges: the source tree against git's own merge of the last reviewed head and the integration commit the
+    # source head holds. A file ahead of that commit is never judged, so what lands for a judged file is the source's.
+    $judged = $false
+    $unjudged = ''
+    if (-not $ReviewCleanMerges -and $held.Count -gt 0 -and @($startDrift).Count -eq 0)
     {
-        throw (New-IpeErrorRecord -ErrorId 'Ipe.ReviewGateInvalid' -Message "the review does not cover what would merge: the integration branch differs from where the review started in file(s) the ticket changes: $(& $list $moved). With the integration tip merged into the ticket branch (Sync-Integration, or a rebase onto it), the rounds need $fullReview" -Category InvalidData)
+        # The merge must start where the gate's own comparison does. Line 1 of merge-tree is the merged tree, the rest
+        # the conflicted files; exit 1 means conflicts, and a git older than 2.38 has no --write-tree.
+        $inLine = Invoke-Git -Worktree $SourceTree -Arguments @('merge-base', '--is-ancestor', $reviewedBase, $landingBase) -AllowExitCodes @(0, 1)
+        $unjudged = if ($inLine.ExitCode -eq 0) { ", and git could not compute its automatic merge of the last reviewed head $reviewedHead and $landingBase to compare them with (git merge-tree --write-tree, git 2.38 or later)" }
+        else { ", and the source head holds $landingBase, which does not contain $reviewedBase where the reviewed change starts, so there is no automatic merge to compare them with" }
+        $merge = if ($inLine.ExitCode -eq 0) { Invoke-Git -Worktree $SourceTree -Arguments @('-c', 'core.quotepath=off', 'merge-tree', '--write-tree', '--name-only', '--no-messages', $reviewedHead, $landingBase) -AllowExitCodes @(0, 1, 128, 129) } else { $null }
+        $mergeLines = [string[]]@(if ($merge) { $merge.Lines | Where-Object { "$_".Trim() } })
+        $conflicted = [string[]]@($mergeLines | Select-Object -Skip 1)
+        # A quoted name cannot be matched against a path, so then no file counts as cleanly merged.
+        if ($merge -and $merge.ExitCode -in @(0, 1) -and $mergeLines.Count -gt 0 -and $mergeLines[0].Trim() -match '^[0-9a-f]{40,64}$' -and @($conflicted | Where-Object { $_.StartsWith('"') }).Count -eq 0)
+        {
+            # Every path that is conflicted or differs from the merged tree, not only the files listed above: git
+            # follows renames, so a hand edit can sit at a path the integration branch never touched.
+            $unlike = [System.Collections.Generic.HashSet[string]]::new([string[]]@($conflicted), [System.StringComparer]::Ordinal)
+            foreach ($name in @((Invoke-Git -Worktree $SourceTree -Arguments @('-c', 'core.quotepath=off', 'diff', '--name-only', '--no-renames', '--ignore-submodules=none', $mergeLines[0].Trim(), $SourceHead)).Lines | Where-Object { $_ }))
+            {
+                [void]$unlike.Add($name)
+            }
+
+            # A file only a later commit changed keeps its own message below; every other path is a merge that is not
+            # git's.
+            $merged = [System.Collections.Generic.HashSet[string]]::new([string[]]@($held), [System.StringComparer]::Ordinal)
+            $later = [System.Collections.Generic.HashSet[string]]::new([string[]]@($late), [System.StringComparer]::Ordinal)
+            $held = [string[]]@($unlike | Where-Object { -not (Test-IpeReviewExcluded -Path $_ -Patterns $excluded) -and ($merged.Contains($_) -or -not $later.Contains($_)) } | Sort-Object -CaseSensitive)
+            $late = [string[]]@($late | Where-Object { $unlike.Contains($_) -and -not $merged.Contains($_) })
+            $judged = $true
+            $unjudged = ''
+        }
     }
 
-    # After: the last reviewed head and the source head.
-    $late = [string[]]@(@(& $changed $reviewedHead $SourceHead) | Where-Object { $covered.Contains($_) } | Sort-Object -Unique)
+    if ($judged -and $held.Count -gt 0)
+    {
+        throw (New-IpeErrorRecord -ErrorId 'Ipe.ReviewGateInvalid' -Message "the review does not cover what would merge: the integration branch differs from where the review started in file(s) the ticket changes: $(& $list $held), and the source head does not hold git's automatic merge of the last reviewed head $reviewedHead and $landingBase for them (a conflict resolved by hand, or an edit after the merge). The rounds need $fullReview" -Category InvalidData)
+    }
+
+    $moved = [string[]]@(@($startDrift) + @($held) + @($ahead) | Where-Object { $_ } | Sort-Object -Unique -CaseSensitive)
+    if ($moved.Count -gt 0)
+    {
+        # Only files ahead of the source are left: merging the tip in is all a clean merge needs.
+        $remedy = "With the integration tip merged into the ticket branch (Sync-Integration, or a rebase onto it), the rounds need $fullReview"
+        if (-not $ReviewCleanMerges -and @($startDrift).Count -eq 0 -and $held.Count -eq 0)
+        {
+            $remedy = "Merge the integration tip into the ticket branch (Sync-Integration, or a rebase onto it): a file git merges there without a conflict, and that nobody edits afterwards, is accepted as it is; for any other file the rounds need $fullReview"
+        }
+
+        throw (New-IpeErrorRecord -ErrorId 'Ipe.ReviewGateInvalid' -Message "the review does not cover what would merge: the integration branch differs from where the review started in file(s) the ticket changes: $(& $list $moved)$unjudged. $remedy" -Category InvalidData)
+    }
+
     if ($late.Count -gt 0)
     {
         throw (New-IpeErrorRecord -ErrorId 'Ipe.ReviewGateInvalid' -Message "the review does not cover what would merge: file(s) the ticket changes differ between the last reviewed head $reviewedHead and the source head: $(& $list $late). Review them and export the next round: a bounded repair review from that head (Prepare-Review -PriorRunDir) when it has finding IDs to check, otherwise $fullReview" -Category InvalidData)
@@ -6439,7 +6499,8 @@ function Test-IpeReviewGate
         [string]$FollowUpTicket,
         [string]$SourceTree,
         [string]$IntegrationTip,
-        [string]$SourceHead
+        [string]$SourceHead,
+        [switch]$ReviewCleanMerges
     )
 
     $validatePins = [bool]($SourceTree -or $IntegrationTip -or $SourceHead)
@@ -6562,7 +6623,7 @@ function Test-IpeReviewGate
     $latest = ($rounds | Measure-Object -Property Round -Maximum).Maximum
     if ($validatePins)
     {
-        Assert-IpeReviewCoversMerge -Rounds $rounds.ToArray() -SourceTree $SourceTree -IntegrationTip $IntegrationTip -SourceHead $SourceHead
+        Assert-IpeReviewCoversMerge -Rounds $rounds.ToArray() -SourceTree $SourceTree -IntegrationTip $IntegrationTip -SourceHead $SourceHead -ReviewCleanMerges:$ReviewCleanMerges
     }
 
     # An item is a blocking or decide finding, or a check that is not RESOLVED. It stays open until a check for the same
@@ -6734,7 +6795,7 @@ function Merge-Ticket
     {
         $sourceHead = Get-IpeHead -Worktree $sourceTree
         $integrationTip = Get-IpeHead -Worktree $integrationTree
-        $gateLine = if ($ReviewDir) { Test-IpeReviewGate -ReviewDir (Get-IpeNormalPath $ReviewDir) -FollowUpTicket $FollowUpTicket -SourceTree $sourceTree -IntegrationTip $integrationTip -SourceHead $sourceHead } else { $null }
+        $gateLine = if ($ReviewDir) { Test-IpeReviewGate -ReviewDir (Get-IpeNormalPath $ReviewDir) -FollowUpTicket $FollowUpTicket -SourceTree $sourceTree -IntegrationTip $integrationTip -SourceHead $sourceHead -ReviewCleanMerges:$config.Review.ReviewCleanMerges } else { $null }
         $fastForwardArguments = @{ Integration = $integrationTree; Source = $sourceTree; Branch = $branch; Id = $Id; Config = $config; Drive = $Drive }
         if ($PSCmdlet.ParameterSetName -eq 'Feature')
         {
@@ -6758,7 +6819,7 @@ function Merge-Ticket
     $sourceShort = Get-IpeHead -Worktree $sourceTree -Short
     $mergeHead = Get-IpeMergeHead -Worktree $integrationTree
     $integrationTip = Get-IpeHead -Worktree $integrationTree
-    $gateLine = if ($ReviewDir) { Test-IpeReviewGate -ReviewDir (Get-IpeNormalPath $ReviewDir) -FollowUpTicket $FollowUpTicket -SourceTree $sourceTree -IntegrationTip $integrationTip -SourceHead $sourceHead } else { $null }
+    $gateLine = if ($ReviewDir) { Test-IpeReviewGate -ReviewDir (Get-IpeNormalPath $ReviewDir) -FollowUpTicket $FollowUpTicket -SourceTree $sourceTree -IntegrationTip $integrationTip -SourceHead $sourceHead -ReviewCleanMerges:$config.Review.ReviewCleanMerges } else { $null }
     $gitSeconds = $config.Timeouts.GitSeconds
     $report = [System.Collections.Generic.List[string]]::new()
     if ($gateLine)
