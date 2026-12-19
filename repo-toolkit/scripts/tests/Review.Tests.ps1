@@ -479,7 +479,15 @@ function Test-PrepareReviewTreatsAnIntegrationMergeAsBaseChanged
             Invoke-TestGit -Repo $repo -Arguments @('-c', 'commit.gpgsign=false', 'merge', '-q', '--no-ff', '-m', 'sync integration', 'integration') | Out-Null
         }
         $mergeHead = @(Invoke-TestGit -Repo $repo -Arguments @('rev-parse', 'HEAD'))[0]
+        $tree = Join-Path $fixture.Dir 'integration-tree'
+        Invoke-TestGit -Repo $repo -Arguments @('worktree', 'add', '-q', $tree, 'integration') | Out-Null
         $repair = @{ Base = $fixture.Head; Head = $mergeHead; Label = 'sync'; Scope = 'repair IDs'; PriorRunDir = $priorDir; PriorReport = $fixture.Report; FindingIds = @('medium-1:C1') }
+
+        # Prepare-Review does not guess that a merged commit is the integration tip: it asks for the integration tree.
+        Assert-Throws -ErrorId 'Ipe.BadArguments' -MessageLike "*brings $tip into the repair range; pass -Integration*" -ScriptBlock {
+            Invoke-TestPrepareReview -Fixture $fixture -Arguments ($repair + @{ Full = $true; Escalation = 'base-changed' })
+        } | Out-Null
+        $repair.Integration = $tree
 
         # The merged file is not the repair's, so this is condition (c), not outside-files.
         Assert-Throws -ErrorId 'Ipe.BadArguments' -MessageLike "*integration tip $tip*-Full -Escalation base-changed*" -ScriptBlock {
@@ -497,6 +505,137 @@ function Test-PrepareReviewTreatsAnIntegrationMergeAsBaseChanged
         Assert-Contains $patch 'src/a.txt'
         Assert-NotContains $patch 'src/other.txt'
         Assert-Equal 0 @((Read-TestJson (Join-Path $result.RepairRunDir 'params.json')).outside_files).Count
+    }
+    finally
+    {
+        Remove-ReviewFixture $fixture
+    }
+}
+
+function Test-PrepareReviewReviewsAMergeThatIsNotOnTheIntegrationBranch
+{
+    # The repair range merges a branch that the integration branch does not hold. That is not a sync: what the merge
+    # brought in belongs to the repair, so both patches start at the repair's base and show it.
+    Import-IpeForTest
+    $fixture = New-ReviewFixture
+    try
+    {
+        $priorDir = New-TestPriorReview -Fixture $fixture
+        $repo = $fixture.Repo
+        Invoke-TestGit -Repo $repo -Arguments @('branch', '-q', 'integration', $fixture.Base) | Out-Null
+        Invoke-TestGit -Repo $repo -Arguments @('checkout', '-q', '-b', 'foreign', $fixture.Base) | Out-Null
+        Write-TestBytes -Path (Join-Path $repo 'src\other.txt') -Text "foreign work`n"
+        New-TempCommit -Repo $repo -Message 'foreign work'
+        $foreign = @(Invoke-TestGit -Repo $repo -Arguments @('rev-parse', 'HEAD'))[0]
+        Invoke-TestGit -Repo $repo -Arguments @('checkout', '-q', 'main') | Out-Null
+        [void](New-TestRepairCommit -Fixture $fixture -Path 'src\a.txt' -Text "one fixed`n")
+        Use-TestEnvironment -Variables (Get-TestGitIdentity) -ScriptBlock {
+            Invoke-TestGit -Repo $repo -Arguments @('-c', 'commit.gpgsign=false', 'merge', '-q', '--no-ff', '-m', 'merge foreign', 'foreign') | Out-Null
+        }
+        $mergeHead = @(Invoke-TestGit -Repo $repo -Arguments @('rev-parse', 'HEAD'))[0]
+        $tree = Join-Path $fixture.Dir 'integration-tree'
+        Invoke-TestGit -Repo $repo -Arguments @('worktree', 'add', '-q', $tree, 'integration') | Out-Null
+        $repair = @{ Base = $fixture.Head; Head = $mergeHead; Label = 'foreign'; Scope = 'repair IDs'; PriorRunDir = $priorDir; PriorReport = $fixture.Report; FindingIds = @('medium-1:C1'); Integration = $tree }
+
+        # The merged file is the repair's now: outside the reviewed diff, and not a moved base.
+        Assert-Throws -ErrorId 'Ipe.BadArguments' -MessageLike '*outside the previously reviewed diff: src/other.txt*-Full -Escalation outside-files*' -ScriptBlock {
+            Invoke-TestPrepareReview -Fixture $fixture -Arguments $repair
+        } | Out-Null
+        Assert-Throws -ErrorId 'Ipe.BadArguments' -MessageLike '*-Escalation base-changed*' -ScriptBlock {
+            Invoke-TestPrepareReview -Fixture $fixture -Arguments ($repair + @{ Full = $true; Escalation = 'base-changed' })
+        } | Out-Null
+
+        $result = Invoke-TestPrepareReview -Fixture $fixture -Arguments ($repair + @{ Full = $true; Escalation = 'outside-files' })
+        Assert-Equal $fixture.Head (Read-TestJson (Join-Path $result.RunDir 'params.json')).base_sha
+        $diff = [System.IO.File]::ReadAllText((Join-Path $result.RunDir 'diff.patch'))
+        Assert-Contains $diff 'src/a.txt'
+        Assert-Contains $diff 'src/other.txt'
+        $patch = [System.IO.File]::ReadAllText((Join-Path $result.RepairRunDir 'repair.patch'))
+        Assert-Contains $patch 'src/a.txt'
+        Assert-Contains $patch 'src/other.txt'
+        Assert-Equal @('src/other.txt') @((Read-TestJson (Join-Path $result.RepairRunDir 'params.json')).outside_files)
+        Assert-Contains ($result.Report -join "`n") "brings in $foreign, which is not on the integration branch"
+
+        # A tree that cannot answer the question is refused: the ticket's own tree (it holds everything the ticket
+        # merged), a detached tree, and a folder that is no git tree.
+        $repair.Integration = $repo
+        Assert-Throws -ErrorId 'Ipe.BadArguments' -MessageLike "*already holds the reviewed head $mergeHead*not the ticket's*" -ScriptBlock {
+            Invoke-TestPrepareReview -Fixture $fixture -Arguments ($repair + @{ Full = $true; Escalation = 'outside-files' })
+        } | Out-Null
+        Invoke-TestGit -Repo $tree -Arguments @('checkout', '-q', '--detach') | Out-Null
+        $repair.Integration = $tree
+        Assert-Throws -ErrorId 'Ipe.BadArguments' -MessageLike '*has a detached HEAD*' -ScriptBlock {
+            Invoke-TestPrepareReview -Fixture $fixture -Arguments ($repair + @{ Full = $true; Escalation = 'outside-files' })
+        } | Out-Null
+        $repair.Integration = $fixture.Dir
+        Assert-Throws -ErrorId 'Ipe.BadArguments' -MessageLike '*is not a git worktree with a commit checked out*' -ScriptBlock {
+            Invoke-TestPrepareReview -Fixture $fixture -Arguments ($repair + @{ Full = $true; Escalation = 'outside-files' })
+        } | Out-Null
+
+        # An integration tree that is not at a commit of this repository cannot answer it either.
+        $elsewhere = New-TempRepo
+        try
+        {
+            Write-TestBytes -Path (Join-Path $elsewhere 'x.txt') -Text "x`n"
+            New-TempCommit -Repo $elsewhere -Message 'elsewhere'
+            $repair.Integration = $elsewhere
+            Assert-Throws -ErrorId 'Ipe.BadArguments' -MessageLike "*cannot tell whether $foreign is on the integration branch*" -ScriptBlock {
+                Invoke-TestPrepareReview -Fixture $fixture -Arguments ($repair + @{ Full = $true; Escalation = 'outside-files' })
+            } | Out-Null
+        }
+        finally
+        {
+            Remove-TempDir $elsewhere
+        }
+    }
+    finally
+    {
+        Remove-ReviewFixture $fixture
+    }
+}
+
+function Test-PrepareReviewKeepsAForeignMergeBesideASync
+{
+    # The repair range holds a merge of a foreign branch and, after it, a sync. The sync's files are left out; the
+    # foreign branch's are not, and the report names the foreign merge although the sync is the newer one.
+    Import-IpeForTest
+    $fixture = New-ReviewFixture
+    try
+    {
+        $priorDir = New-TestPriorReview -Fixture $fixture
+        $repo = $fixture.Repo
+        Invoke-TestGit -Repo $repo -Arguments @('checkout', '-q', '-b', 'integration', $fixture.Base) | Out-Null
+        Write-TestBytes -Path (Join-Path $repo 'src\other.txt') -Text "another ticket`n"
+        New-TempCommit -Repo $repo -Message 'other ticket'
+        $tip = @(Invoke-TestGit -Repo $repo -Arguments @('rev-parse', 'HEAD'))[0]
+        Invoke-TestGit -Repo $repo -Arguments @('checkout', '-q', '-b', 'foreign', $fixture.Base) | Out-Null
+        Write-TestBytes -Path (Join-Path $repo 'src\foreign.txt') -Text "foreign work`n"
+        New-TempCommit -Repo $repo -Message 'foreign work'
+        $foreign = @(Invoke-TestGit -Repo $repo -Arguments @('rev-parse', 'HEAD'))[0]
+        Invoke-TestGit -Repo $repo -Arguments @('checkout', '-q', 'main') | Out-Null
+        [void](New-TestRepairCommit -Fixture $fixture -Path 'src\a.txt' -Text "one fixed`n")
+        Use-TestEnvironment -Variables (Get-TestGitIdentity) -ScriptBlock {
+            Invoke-TestGit -Repo $repo -Arguments @('-c', 'commit.gpgsign=false', 'merge', '-q', '--no-ff', '-m', 'merge foreign', 'foreign') | Out-Null
+            Invoke-TestGit -Repo $repo -Arguments @('-c', 'commit.gpgsign=false', 'merge', '-q', '--no-ff', '-m', 'sync integration', 'integration') | Out-Null
+        }
+        $mergeHead = @(Invoke-TestGit -Repo $repo -Arguments @('rev-parse', 'HEAD'))[0]
+        $tree = Join-Path $fixture.Dir 'integration-tree'
+        Invoke-TestGit -Repo $repo -Arguments @('worktree', 'add', '-q', $tree, 'integration') | Out-Null
+
+        $result = Invoke-TestPrepareReview -Fixture $fixture -Arguments @{
+            Base = $fixture.Head; Head = $mergeHead; Label = 'both'; Scope = 'repair IDs'; PriorRunDir = $priorDir; PriorReport = $fixture.Report
+            FindingIds = @('medium-1:C1'); Integration = $tree; Full = $true; Escalation = 'base-changed'
+        }
+        Assert-Equal $tip (Read-TestJson (Join-Path $result.RunDir 'params.json')).base_sha
+        foreach ($file in @((Join-Path $result.RunDir 'diff.patch'), (Join-Path $result.RepairRunDir 'repair.patch')))
+        {
+            $text = [System.IO.File]::ReadAllText($file)
+            Assert-Contains $text 'src/a.txt'
+            Assert-Contains $text 'src/foreign.txt'
+            Assert-NotContains $text 'src/other.txt'
+        }
+
+        Assert-Contains ($result.Report -join "`n") "brings in $foreign, which is not on the integration branch"
     }
     finally
     {

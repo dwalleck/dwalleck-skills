@@ -1514,7 +1514,7 @@ function ConvertTo-IpeSplat
 
 $script:IpeHelpMetadata = [ordered]@{
     'Get-RunActivity' = @{ Synopsis = 'Read workflow ledger and transcript activity without writing files.'; Parameters = 'LedgerPath is required; ActivityPath or TranscriptPath is optional; missing data is reported as unknown.'; Example = 'Get-RunActivity -LedgerPath C:\run\ledger.md -TranscriptPath C:\run\transcript.log' }
-    'Prepare-Review' = @{ Synopsis = 'Prepare a pinned full, bounded repair, escalated, or resumable code review.'; Parameters = 'Review paths and pins are absolute; use -ReviewFilterSeconds to own the diff-filter timeout.'; Example = 'Prepare-Review -Worktree C:\repo -Base <sha> -Head <sha> -Label ticket -Scope criteria' }
+    'Prepare-Review' = @{ Synopsis = 'Prepare a pinned full, bounded repair, escalated, or resumable code review.'; Parameters = 'Review paths and pins are absolute; use -ReviewFilterSeconds to own the diff-filter timeout. A repair range that merges a commit not already in -Base needs -Integration <integration worktree>.'; Example = 'Prepare-Review -Worktree C:\repo -Base <sha> -Head <sha> -Label ticket -Scope criteria' }
     'Sync-Integration' = @{ Synopsis = 'Merge an integration tip and restore denied handoff files automatically.'; Parameters = 'Only the configured Commit.DenyNames files are held aside; ordinary dirty source files still refuse the merge.'; Example = 'Sync-Integration -Worktree C:\ticket -Integration C:\integration' }
     'Invoke-Playwright' = @{ Synopsis = 'Run a focused PowerShell Playwright script through the configured process timeout.'; Parameters = 'Script, Worktree, WorkingDirectory and Filter identify the run; TimeoutSeconds overrides FocusedSeconds.'; Example = 'Invoke-Playwright -Worktree C:\repo -Script C:\repo\eng\Run-WebE2E.ps1 -Filter smoke' }
     'Claim-Ticket' = @{ Synopsis = 'Run a configured ticket-claim command without product-specific assumptions.'; Parameters = 'Command accepts only the {ticket} and {worktree} placeholders; timeout and working directory are caller-owned.'; Example = 'Claim-Ticket -Ticket PAY-123 -Worktree C:\ticket -WorkingDirectory C:\ticket -Command pwsh,-File,C:\claim.ps1,-Ticket,{ticket}' }
@@ -6184,6 +6184,252 @@ function Invoke-IpeFastForwardVerification
     }
 }
 
+function Assert-IpeReviewCoversMerge
+{
+    # The pin half of the review gate (scripts README "Review gate"): the exported rounds must cover the change
+    # Merge-Ticket would land. It compares content, not commit IDs, so a bounded repair round and a Sync-Integration after
+    # the last review both pass, while a file changed since the review does not.
+    #   Start: a review's patch starts at its base for a bounded repair (git diff base..head) and at the merge base of its
+    #   base and head for a full review (git diff base...head).
+    #   Chain: walking back from the latest round, a round is anchored when a review in it starts on the integration
+    #   branch. Until then every review of a round must have the head the round before it reviewed as its base, and must
+    #   start there or, for a full review whose base was rewritten away, at the head of an older round, where the walk
+    #   goes on. The bounded run of an escalated repair is left out of the chain: its patch can be limited to some files.
+    #   Content: the change that would land runs from the merge base of the integration tip and the source head to the
+    #   source head. For every file of it, and of the same range taken for the last reviewed head, the anchoring review's
+    #   start, both merge bases and the tip must hold the same content, and so must the reviewed head and the source head.
+    #   Each file then lands exactly as the rounds showed it. Files excluded by a review of the chain are left out.
+    # Throws Ipe.ReviewGateInvalid; returns nothing.
+    param(
+        [Parameter(Mandatory)][object[]]$Rounds,
+        [Parameter(Mandatory)][string]$SourceTree,
+        [Parameter(Mandatory)][string]$IntegrationTip,
+        [Parameter(Mandatory)][string]$SourceHead
+    )
+
+    $fullReview = "a full review of the branch as it is now, cut from the integration tip (Prepare-Review -Base $IntegrationTip -Head <ticket head>, without -PriorRunDir), exported as the next round"
+    $numbers = [long[]]@($Rounds | ForEach-Object { [long]$_.Round } | Sort-Object -Unique -Descending)
+    $headOf = {
+        param([long]$Number)
+
+        $heads = [string[]]@($Rounds | Where-Object { $_.Round -eq $Number } | ForEach-Object { [string](Get-IpeJsonValue (Get-IpeJsonValue $_.Record 'review') 'head_sha') } | Sort-Object -Unique)
+        if ($heads.Count -ne 1)
+        {
+            throw (New-IpeErrorRecord -ErrorId 'Ipe.ReviewGateInvalid' -Message "review round $Number holds reviews of different heads ($($heads -join ', ')); one round reviews one head" -Category InvalidData)
+        }
+
+        return $heads[0]
+    }
+    $mergeBase = {
+        param([string]$Left, [string]$Right, [string]$What)
+
+        # 1: no common history. 128: one of them is not a commit of this repository.
+        $result = Invoke-Git -Worktree $SourceTree -Arguments @('merge-base', '--all', $Left, $Right) -AllowExitCodes @(0, 1, 128)
+        $bases = [string[]]@($result.Lines | ForEach-Object { "$_".Trim() } | Where-Object { $_ })
+        if ($result.ExitCode -ne 0 -or $bases.Count -eq 0)
+        {
+            throw (New-IpeErrorRecord -ErrorId 'Ipe.ReviewGateInvalid' -Message "${What}: $Left and $Right have no merge base in $SourceTree (one of them is not a commit there, or they share no history); the rounds need $fullReview" -Category InvalidData)
+        }
+
+        if ($bases.Count -gt 1)
+        {
+            throw (New-IpeErrorRecord -ErrorId 'Ipe.ReviewGateInvalid' -Message "${What}: $Left and $Right have $($bases.Count) merge bases (a criss-cross merge), so the reviewed change cannot be told from the change that would merge. Merge the integration tip into the ticket branch (Sync-Integration); the rounds then need $fullReview" -Category InvalidData)
+        }
+
+        return $bases[0]
+    }
+
+    $reviewedHead = & $headOf $numbers[0]
+    foreach ($member in @($Rounds | Where-Object { $_.Round -eq $numbers[0] }))
+    {
+        $reviewSource = [string](Get-IpeJsonValue (Get-IpeJsonValue $member.Record 'review') 'source_tree')
+        if (-not (Test-IpeSamePath $reviewSource $SourceTree))
+        {
+            throw (New-IpeErrorRecord -ErrorId 'Ipe.ReviewGateInvalid' -Message "$($member.Name) reviewed source tree $reviewSource, not the source being merged ($SourceTree)" -Category InvalidData)
+        }
+    }
+
+    # The chain. $starts collects where the anchoring round's reviews start; $patterns the excludes of the rounds walked.
+    $starts = [System.Collections.Generic.List[string]]::new()
+    $patterns = [System.Collections.Generic.List[string]]::new()
+    for ($index = 0; $index -lt $numbers.Count -and $starts.Count -eq 0; $index++)
+    {
+        $roundHead = if ($index -eq 0) { $reviewedHead } else { & $headOf $numbers[$index] }
+        $pending = [System.Collections.Generic.List[object]]::new()
+        $partial = $null
+        foreach ($member in @($Rounds | Where-Object { $_.Round -eq $numbers[$index] } | Sort-Object -Property Name))
+        {
+            foreach ($pattern in @($member.Exclude | Where-Object { $_ }))
+            {
+                if (-not $patterns.Contains($pattern))
+                {
+                    $patterns.Add($pattern)
+                }
+            }
+
+            $repair = [string](Get-IpeJsonValue $member.Record 'kind') -eq 'repair'
+            if ($repair -and $member.Escalated)
+            {
+                # Prepare-Review can limit an escalated repair's bounded patch to some files (after a merge in the repair
+                # range), so that run proves nothing about coverage: the full run prepared beside it does.
+                if (-not $partial)
+                {
+                    $partial = $member.Name
+                }
+
+                continue
+            }
+
+            $base = [string](Get-IpeJsonValue (Get-IpeJsonValue $member.Record 'review') 'base_sha')
+            $start = $base
+            if (-not $repair)
+            {
+                $start = & $mergeBase $base $roundHead "$($member.Name), base and reviewed head"
+            }
+
+            # 128: the start is not a commit of this repository, so it is not on the integration branch either.
+            $onIntegration = Invoke-Git -Worktree $SourceTree -Arguments @('merge-base', '--is-ancestor', $start, $IntegrationTip) -AllowExitCodes @(0, 1, 128)
+            if ($onIntegration.ExitCode -eq 0)
+            {
+                if (-not $starts.Contains($start))
+                {
+                    $starts.Add($start)
+                }
+
+                continue
+            }
+
+            $pending.Add([pscustomobject]@{ Name = $member.Name; Base = $base; Start = $start })
+        }
+
+        if ($starts.Count -gt 0)
+        {
+            break
+        }
+
+        if ($pending.Count -eq 0)
+        {
+            throw (New-IpeErrorRecord -ErrorId 'Ipe.ReviewGateInvalid' -Message "$partial is the bounded run of an escalated repair, whose patch can leave files out, so the round counts only with the full run prepared beside it; export that run to the review folder too, or the rounds need $fullReview" -Category InvalidData)
+        }
+
+        $earlierHead = if ($index + 1 -lt $numbers.Count) { & $headOf $numbers[$index + 1] } else { $null }
+        $resume = $null
+        foreach ($item in $pending)
+        {
+            if (-not $earlierHead)
+            {
+                throw (New-IpeErrorRecord -ErrorId 'Ipe.ReviewGateInvalid' -Message "$($item.Name) reviews from $($item.Base), which is not on the integration branch at $IntegrationTip, and no earlier round reviewed up to it; the rounds need $fullReview" -Category InvalidData)
+            }
+
+            if ($item.Base -ne $earlierHead)
+            {
+                throw (New-IpeErrorRecord -ErrorId 'Ipe.ReviewGateInvalid' -Message "$($item.Name) reviews from $($item.Base), which is neither the head round $($numbers[$index + 1]) reviewed ($earlierHead) nor on the integration branch at $IntegrationTip, so the commits before it are unreviewed; prepare the repair review from the last reviewed head, or the rounds need $fullReview" -Category InvalidData)
+            }
+
+            $continues = $index + 1
+            if ($item.Start -ne $item.Base)
+            {
+                # A full review whose base was rewritten away (an amended or rebased fix): its patch starts further
+                # back. It continues the older round that reviewed exactly up to that start, if there is one.
+                $continues = $null
+                for ($older = $index + 2; $older -lt $numbers.Count -and $null -eq $continues; $older++)
+                {
+                    if ((& $headOf $numbers[$older]) -eq $item.Start)
+                    {
+                        $continues = $older
+                    }
+                }
+
+                if ($null -eq $continues)
+                {
+                    throw (New-IpeErrorRecord -ErrorId 'Ipe.ReviewGateInvalid' -Message "$($item.Name) is a full review whose base $($item.Base) is not an ancestor of the head it reviewed, so its patch starts at $($item.Start), where no round ended; the rounds need $fullReview" -Category InvalidData)
+                }
+            }
+
+            if ($null -eq $resume -or $continues -lt $resume)
+            {
+                $resume = $continues
+            }
+        }
+
+        # Each review of the round is complete from its start, so the walk goes on at the nearest round one continues.
+        $index = $resume - 1
+    }
+
+    foreach ($pattern in $patterns)
+    {
+        try
+        {
+            [void]('' -like $pattern)
+        }
+        catch
+        {
+            throw (New-IpeErrorRecord -ErrorId 'Ipe.ReviewGateInvalid' -Message "a review of this ticket recorded the exclude '$pattern', which is not a valid wildcard pattern, so the gate cannot tell which files it left out; the rounds need $fullReview" -Category InvalidData)
+        }
+    }
+
+    $reviewedBase = & $mergeBase $IntegrationTip $reviewedHead 'the integration tip and the last reviewed head'
+    $landingBase = if ($reviewedHead -eq $SourceHead) { $reviewedBase } else { & $mergeBase $IntegrationTip $SourceHead 'the integration tip and the source head' }
+    if ($reviewedHead -eq $SourceHead -and $reviewedBase -eq $IntegrationTip -and $starts.Contains($IntegrationTip))
+    {
+        # The review starts at the tip and ends at the source head, which holds the tip: nothing can have moved.
+        return
+    }
+
+    $excluded = [string[]]$patterns.ToArray()
+    $changed = {
+        param([string]$From, [string]$To)
+
+        if ($From -eq $To)
+        {
+            return
+        }
+
+        (Invoke-Git -Worktree $SourceTree -Arguments @('-c', 'core.quotepath=off', 'diff', '--name-only', '--no-renames', '--ignore-submodules=none', $From, $To)).Lines | Where-Object { $_ -and -not (Test-IpeReviewExcluded -Path $_ -Patterns $excluded) }
+    }
+    $list = {
+        param([string[]]$Names)
+
+        if ($Names.Count -le 10) { $Names -join ', ' } else { "$($Names[0..9] -join ', ') and $($Names.Count - 10) more" }
+    }
+
+    $covered = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+    foreach ($name in @(& $changed $reviewedBase $reviewedHead) + @(& $changed $landingBase $SourceHead))
+    {
+        [void]$covered.Add($name)
+    }
+
+    # Before: the anchoring review's start, the two merge bases and the tip. One anchoring review that started where the
+    # reviewed head's merge base is suffices; without one, report the first.
+    $startDrift = $null
+    foreach ($start in $starts)
+    {
+        $drift = [string[]]@(@(& $changed $start $reviewedBase) | Where-Object { $covered.Contains($_) })
+        if ($null -eq $startDrift -or $drift.Count -eq 0)
+        {
+            $startDrift = $drift
+        }
+
+        if ($drift.Count -eq 0)
+        {
+            break
+        }
+    }
+
+    $moved = [string[]]@(@($startDrift) + @(& $changed $reviewedBase $landingBase) + @(& $changed $landingBase $IntegrationTip) | Where-Object { $_ -and $covered.Contains($_) } | Sort-Object -Unique)
+    if ($moved.Count -gt 0)
+    {
+        throw (New-IpeErrorRecord -ErrorId 'Ipe.ReviewGateInvalid' -Message "the review does not cover what would merge: the integration branch differs from where the review started in file(s) the ticket changes: $(& $list $moved). With the integration tip merged into the ticket branch (Sync-Integration, or a rebase onto it), the rounds need $fullReview" -Category InvalidData)
+    }
+
+    # After: the last reviewed head and the source head.
+    $late = [string[]]@(@(& $changed $reviewedHead $SourceHead) | Where-Object { $covered.Contains($_) } | Sort-Object -Unique)
+    if ($late.Count -gt 0)
+    {
+        throw (New-IpeErrorRecord -ErrorId 'Ipe.ReviewGateInvalid' -Message "the review does not cover what would merge: file(s) the ticket changes differ between the last reviewed head $reviewedHead and the source head: $(& $list $late). Review them and export the next round: a bounded repair review from that head (Prepare-Review -PriorRunDir) when it has finding IDs to check, otherwise $fullReview" -Category InvalidData)
+    }
+}
+
 function Test-IpeReviewGate
 {
     # The review gate of Merge-Ticket -ReviewDir (scripts README "Review gate"). Reads the <n>[-<label>].gate.json files
@@ -6192,14 +6438,14 @@ function Test-IpeReviewGate
         [Parameter(Mandatory)][string]$ReviewDir,
         [string]$FollowUpTicket,
         [string]$SourceTree,
-        [string]$ExpectedBase,
-        [string]$ExpectedHead
+        [string]$IntegrationTip,
+        [string]$SourceHead
     )
 
-    $validatePins = [bool]($SourceTree -or $ExpectedBase -or $ExpectedHead)
-    if ($validatePins -and (-not $SourceTree -or -not $ExpectedBase -or -not $ExpectedHead))
+    $validatePins = [bool]($SourceTree -or $IntegrationTip -or $SourceHead)
+    if ($validatePins -and (-not $SourceTree -or -not $IntegrationTip -or -not $SourceHead))
     {
-        throw (New-IpeErrorRecord -ErrorId 'Ipe.ReviewGateInvalid' -Message 'review gate pin validation needs SourceTree, ExpectedBase and ExpectedHead' -Category InvalidArgument)
+        throw (New-IpeErrorRecord -ErrorId 'Ipe.ReviewGateInvalid' -Message 'review gate pin validation needs SourceTree, IntegrationTip and SourceHead' -Category InvalidArgument)
     }
 
     $rounds = [System.Collections.Generic.List[object]]::new()
@@ -6219,6 +6465,8 @@ function Test-IpeReviewGate
             throw (New-IpeErrorRecord -ErrorId 'Ipe.ReviewGateInvalid' -Message "$path is not a version 1 review gate file with a 'findings' list; export the round again with Export-ReviewFindings" -Category InvalidData)
         }
 
+        $exclude = [string[]]@()
+        $escalated = $false
         if ($validatePins)
         {
             $review = Get-IpeJsonValue $record 'review'
@@ -6255,6 +6503,8 @@ function Test-IpeReviewGate
             }
 
             $paramDiff = Get-IpeJsonValue $params 'diff'
+            $exclude = [string[]]@(Get-IpeJsonValue $paramDiff 'exclude' | Where-Object { $_ })
+            $escalated = [bool][string](Get-IpeJsonValue $params 'escalation')
             $paramPatch = if ([string](Get-IpeJsonValue $params 'target_kind') -eq 'repair') { [string](Get-IpeJsonValue $params 'patch_path') } else { [string](Get-IpeJsonValue $paramDiff 'path') }
             $paramHash = [string](Get-IpeJsonValue $params 'patch_sha256')
             if (-not $paramHash -and $paramPatch -and (Test-Path -LiteralPath $paramPatch -PathType Leaf))
@@ -6301,7 +6551,7 @@ function Test-IpeReviewGate
             }
         }
 
-        $rounds.Add([pscustomobject]@{ Round = $round; Name = $name; Record = $record })
+        $rounds.Add([pscustomobject]@{ Round = $round; Name = $name; Record = $record; Exclude = $exclude; Escalated = $escalated })
     }
 
     if ($rounds.Count -eq 0)
@@ -6312,40 +6562,7 @@ function Test-IpeReviewGate
     $latest = ($rounds | Measure-Object -Property Round -Maximum).Maximum
     if ($validatePins)
     {
-        $latestRounds = @($rounds | Where-Object { $_.Round -eq $latest })
-        $fullAtExpectedBase = $false
-        foreach ($round in $latestRounds)
-        {
-            $review = Get-IpeJsonValue $round.Record 'review'
-            $reviewSource = [string](Get-IpeJsonValue $review 'source_tree')
-            $reviewBase = [string](Get-IpeJsonValue $review 'base_sha')
-            $reviewHead = [string](Get-IpeJsonValue $review 'head_sha')
-            if (-not (Test-IpeSamePath $reviewSource $SourceTree) -or $reviewHead -ne $ExpectedHead)
-            {
-                throw (New-IpeErrorRecord -ErrorId 'Ipe.ReviewGateInvalid' -Message "$($round.Name) review pins do not match the source being merged: expected source $SourceTree head $ExpectedHead" -Category InvalidData)
-            }
-
-            if ([string](Get-IpeJsonValue $round.Record 'kind') -eq 'review')
-            {
-                if ($reviewBase -ne $ExpectedBase)
-                {
-                    throw (New-IpeErrorRecord -ErrorId 'Ipe.ReviewGateInvalid' -Message "$($round.Name) review base pin $reviewBase does not match the source being merged at $ExpectedBase" -Category InvalidData)
-                }
-
-                $fullAtExpectedBase = $true
-            }
-        }
-
-        if (-not $fullAtExpectedBase)
-        {
-            foreach ($round in $latestRounds)
-            {
-                if ([string](Get-IpeJsonValue $round.Record 'kind') -eq 'repair' -and [string](Get-IpeJsonValue (Get-IpeJsonValue $round.Record 'review') 'base_sha') -ne $ExpectedBase)
-                {
-                    throw (New-IpeErrorRecord -ErrorId 'Ipe.ReviewGateInvalid' -Message "$($round.Name) bounded review base pin does not match the source being merged at $ExpectedBase; prepare the full review for the changed base" -Category InvalidData)
-                }
-            }
-        }
+        Assert-IpeReviewCoversMerge -Rounds $rounds.ToArray() -SourceTree $SourceTree -IntegrationTip $IntegrationTip -SourceHead $SourceHead
     }
 
     # An item is a blocking or decide finding, or a check that is not RESOLVED. It stays open until a check for the same
@@ -6516,8 +6733,8 @@ function Merge-Ticket
     if ($FastForwardOnly)
     {
         $sourceHead = Get-IpeHead -Worktree $sourceTree
-        $expectedBase = Get-IpeHead -Worktree $integrationTree
-        $gateLine = if ($ReviewDir) { Test-IpeReviewGate -ReviewDir (Get-IpeNormalPath $ReviewDir) -FollowUpTicket $FollowUpTicket -SourceTree $sourceTree -ExpectedBase $expectedBase -ExpectedHead $sourceHead } else { $null }
+        $integrationTip = Get-IpeHead -Worktree $integrationTree
+        $gateLine = if ($ReviewDir) { Test-IpeReviewGate -ReviewDir (Get-IpeNormalPath $ReviewDir) -FollowUpTicket $FollowUpTicket -SourceTree $sourceTree -IntegrationTip $integrationTip -SourceHead $sourceHead } else { $null }
         $fastForwardArguments = @{ Integration = $integrationTree; Source = $sourceTree; Branch = $branch; Id = $Id; Config = $config; Drive = $Drive }
         if ($PSCmdlet.ParameterSetName -eq 'Feature')
         {
@@ -6540,8 +6757,8 @@ function Merge-Ticket
     $sourceHead = Get-IpeHead -Worktree $sourceTree
     $sourceShort = Get-IpeHead -Worktree $sourceTree -Short
     $mergeHead = Get-IpeMergeHead -Worktree $integrationTree
-    $expectedBase = Get-IpeHead -Worktree $integrationTree
-    $gateLine = if ($ReviewDir) { Test-IpeReviewGate -ReviewDir (Get-IpeNormalPath $ReviewDir) -FollowUpTicket $FollowUpTicket -SourceTree $sourceTree -ExpectedBase $expectedBase -ExpectedHead $sourceHead } else { $null }
+    $integrationTip = Get-IpeHead -Worktree $integrationTree
+    $gateLine = if ($ReviewDir) { Test-IpeReviewGate -ReviewDir (Get-IpeNormalPath $ReviewDir) -FollowUpTicket $FollowUpTicket -SourceTree $sourceTree -IntegrationTip $integrationTip -SourceHead $sourceHead } else { $null }
     $gitSeconds = $config.Timeouts.GitSeconds
     $report = [System.Collections.Generic.List[string]]::new()
     if ($gateLine)
@@ -9932,6 +10149,7 @@ function Prepare-Review
         [Parameter(ParameterSetName = 'Full')][switch]$Full,
         [Parameter(ParameterSetName = 'Full')][string]$Escalation,
         [Parameter(ParameterSetName = 'Full')][string]$EscalationNote,
+        [Parameter(ParameterSetName = 'Full')][string]$Integration,
         [Parameter(ParameterSetName = 'Full')][string]$StateRoot,
         [Parameter(Mandatory, ParameterSetName = 'Resume')][string]$ResumeRunDir,
         [Alias('ReviewFilterTimeoutSeconds', 'FilterTimeoutSeconds', 'TimeoutSeconds')][ValidateRange(1, 86400)][int]$ReviewFilterSeconds,
@@ -9973,6 +10191,17 @@ function Prepare-Review
     }
 
     $Worktree = Get-IpeNormalPath $Worktree
+    if ($Integration)
+    {
+        Assert-IpeAbsolutePath -Path $Integration -Name 'Integration'
+        if (-not (Test-Path -LiteralPath $Integration -PathType Container))
+        {
+            throw (New-IpeErrorRecord -ErrorId 'Ipe.BadArguments' -Message "-Integration $Integration does not exist" -Category ObjectNotFound)
+        }
+
+        $Integration = Get-IpeNormalPath $Integration
+    }
+
     if (-not $StateRoot)
     {
         $StateRoot = Join-Path $userHome '.local\state\kiro-code-review\runs'
@@ -10100,6 +10329,7 @@ function Prepare-Review
     $baseReasons = [System.Collections.Generic.List[string]]::new()
     $repairNames = [string[]]@()
     $mergedTip = $null
+    $foreignMerges = [System.Collections.Generic.List[string]]::new()
     $escalationDetail = $null
     if ($isRepair)
     {
@@ -10132,7 +10362,9 @@ function Prepare-Review
         }
 
         # A fix that ends with Sync-Integration merges the integration tip: that is condition (c), and the files only
-        # the merge brought in are not the repair's.
+        # the merge brought in are not the repair's. That holds only for a commit the integration branch has, so the
+        # integration tree is asked; any other merged commit is part of the repair and stays in both patches.
+        $integrationHead = $null
         $merges = Invoke-Git -Worktree $Worktree -Arguments @('rev-list', '--merges', '--first-parent', "$baseSha..$headSha")
         foreach ($mergeSha in @($merges.Lines | ForEach-Object { $_.Trim() } | Where-Object { $_ }))
         {
@@ -10143,11 +10375,60 @@ function Prepare-Review
                 continue
             }
 
+            if (-not $Integration)
+            {
+                throw (New-IpeErrorRecord -ErrorId 'Ipe.BadArguments' -Message "merge $mergeSha brings $tip into the repair range; pass -Integration <the integration worktree> so Prepare-Review can tell whether that commit is on the integration branch (a sync) or is part of the repair" -Category InvalidArgument)
+            }
+
+            if (-not $integrationHead)
+            {
+                # 128: not a git tree, or one with no commit.
+                $resolved = Invoke-Git -Worktree $Integration -Arguments @('rev-parse', '--verify', '--quiet', 'HEAD^{commit}') -AllowExitCodes @(0, 1, 128)
+                if ($resolved.ExitCode -ne 0 -or $resolved.Lines.Count -eq 0)
+                {
+                    throw (New-IpeErrorRecord -ErrorId 'Ipe.BadArguments' -Message "-Integration $Integration is not a git worktree with a commit checked out; pass the tree where the integration branch is checked out" -Category InvalidArgument)
+                }
+
+                $attached = Invoke-Git -Worktree $Integration -Arguments @('symbolic-ref', '--quiet', '--short', 'HEAD') -AllowExitCodes @(0, 1)
+                if ($attached.ExitCode -ne 0 -or $attached.Lines.Count -eq 0)
+                {
+                    throw (New-IpeErrorRecord -ErrorId 'Ipe.BadArguments' -Message "-Integration $Integration has a detached HEAD; pass the tree where the integration branch is checked out" -Category InvalidArgument)
+                }
+
+                # A tree that already holds the reviewed head (the ticket's own tree, say) would call every merged
+                # commit a sync. 128: this repository does not have that tree's HEAD.
+                $candidate = $resolved.Lines[0].Trim()
+                $holdsHead = Invoke-Git -Worktree $Worktree -Arguments @('merge-base', '--is-ancestor', $headSha, $candidate) -AllowExitCodes @(0, 1, 128)
+                if ($holdsHead.ExitCode -eq 128)
+                {
+                    throw (New-IpeErrorRecord -ErrorId 'Ipe.BadArguments' -Message "cannot tell whether $tip is on the integration branch: -Integration $Integration is at $candidate, which is not a commit of the repository of -Worktree $Worktree" -Category InvalidArgument)
+                }
+
+                if ($holdsHead.ExitCode -eq 0)
+                {
+                    throw (New-IpeErrorRecord -ErrorId 'Ipe.BadArguments' -Message "-Integration $Integration is at $candidate, which already holds the reviewed head $headSha, so it cannot tell a sync from any other merge; pass the tree where the integration branch is checked out, not the ticket's" -Category InvalidArgument)
+                }
+
+                $integrationHead = $candidate
+            }
+
+            $onIntegration = Invoke-Git -Worktree $Worktree -Arguments @('merge-base', '--is-ancestor', $tip, $integrationHead) -AllowExitCodes @(0, 1)
+            if ($onIntegration.ExitCode -ne 0)
+            {
+                $foreignMerges.Add("merge $mergeSha brings in $tip, which is not on the integration branch at $integrationHead, so its changes are reviewed as part of the repair")
+                continue
+            }
+
+            if ($mergedTip)
+            {
+                # An older sync; the newest one already set the tip. The walk goes on only to name other merges.
+                continue
+            }
+
             $mergedTip = $tip
             $ownNames = [System.Collections.Generic.HashSet[string]]::new([string[]]@((Invoke-Git -Worktree $Worktree -Arguments @('-c', 'core.quotepath=off', 'diff', '--name-only', '--no-renames', "$mergedTip..$headSha")).Lines | Where-Object { $_ }), [System.StringComparer]::Ordinal)
             $repairNames = [string[]]@($repairNames | Where-Object { $ownNames.Contains($_) })
             $baseReasons.Add("merge $mergeSha brings integration tip $mergedTip into the repair range")
-            break
         }
 
         $outside = [string[]]@($repairNames | Where-Object { -not (Test-IpeReviewExcluded -Path $_ -Patterns $excludes) -and -not $priorFiles.Contains($_) })
@@ -10562,6 +10843,10 @@ function Prepare-Review
     $report.Add("copied=$(if ($copied.Count -gt 0) { $copied -join ', ' } else { '(none)' })")
     $report.Add("repo_matches_head=$($repoMatchesHead.ToString().ToLowerInvariant())")
     $report.Add("escalation=$(if ($Escalation) { "${Escalation}: $escalationDetail" } else { 'none' })")
+    foreach ($foreignMerge in $foreignMerges)
+    {
+        $report.Add("note: $foreignMerge")
+    }
     foreach ($warning in $warnings)
     {
         $report.Add($warning)

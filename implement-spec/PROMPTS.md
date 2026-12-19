@@ -43,7 +43,8 @@ pass, and your handoff is current with the change-impact note, verification path
 REVIEW with the exact integration base, candidate HEAD and source-tree pins. This gate does not run `Sync-Integration`
 or `Invoke-FullCheck`. After the final review or repair round, inside root's reserved verification window, synchronize the
 current integration tip and run `Invoke-FullCheck` exactly once on that final candidate. If synchronization or conflict
-resolution changes ticket-owned source or tests, the old review and focused evidence no longer cover the candidate; complete
+resolution changes ticket-owned source or tests (the rules file's "Checks" section says when: any file both the ticket
+and the integration branch changed counts), the old review and focused evidence no longer cover the candidate; complete
 the appropriate review or repair and focused checks before the final full check. Report READY TO MERGE only then, with the
 passing full-check record and immutable evidence for that exact revision. Repairs name finding IDs, use the bounded
 [repair-review protocol](../code-review/references/repair-review.md), and include focused evidence for the new HEAD.
@@ -93,9 +94,12 @@ Do:
 2. Verify that the source handoff identifies the passing post-review full-check record and immutable evidence for the
    exact source HEAD. Merge with `Merge-Ticket ... -ReviewDir <run dir>\reviews\<NN> [-FollowUpTicket <ref>]`, as the
    rules file's "Merges and waiting" section says. `Ipe.ReviewGateOpen` means the review gate is open: report each ID it
-   names and stop. When the merged tree equals the source tree, `Merge-Ticket` reuses that final record and does not run a
-   redundant full check; otherwise it runs the normal check and affected mutations. On a conflict (exit 3), resolve each
-   file by hand, stage it, and run `Merge-Ticket -Continue`. On a failure, report it.
+   names and stop. `Ipe.ReviewGateInvalid` means the review rounds are unusable or do not cover the change being merged
+   (for example a file changed after the last reviewed head, the integration branch changed a file the ticket changes,
+   or a round does not continue the one before it): report its message and stop; do not prepare or export a review
+   round yourself. When the merged tree equals the source tree, `Merge-Ticket` reuses that final record and does not run
+   a redundant full check; otherwise it runs the normal check and affected mutations. On a conflict (exit 3), resolve
+   each file by hand, stage it, and run `Merge-Ticket -Continue`. On a failure, report it.
 3. <Resolve the ticket with `Resolve-Ticket` | record the merge>, covering the merge, checks, mutations, evidence and
    decisions. Leave the tree clean.
 
@@ -110,7 +114,8 @@ Root's own launch, not a subagent prompt. Prepare it with `Prepare-Review` (`ipe
 
 - Full review: `-Worktree -Base -Head -Label -Scope -Ticket -Spec -Rules -ImpactNote -Evidence`, all paths absolute.
   `-ImpactNote` is the change-impact note itself, not a whole handoff.
-- Repair review: add `-PriorRunDir -PriorReport -FindingIds`; it prepares the bounded `code-review-repair` run.
+- Repair review: add `-PriorRunDir -PriorReport -FindingIds -Integration <integration worktree>`; it prepares the
+  bounded `code-review-repair` run. `-Integration` lets it tell a sync merge from any other merge in the repair.
   `-FindingIds` are only the round's blocking and decide IDs, plus promoted IDs and every ID still open from an
   earlier round (Merge-Ticket keeps an omitted ID open); pass the
   implementer's handoff (with its `## Dispositions`) as `-Evidence` (rules file "Implementation and repairs").
