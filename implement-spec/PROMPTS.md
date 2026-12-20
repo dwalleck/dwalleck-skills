@@ -43,10 +43,9 @@ pass, and your handoff is current with the change-impact note, verification path
 REVIEW with the exact integration base, candidate HEAD and source-tree pins. This gate does not run `Sync-Integration`
 or `Invoke-FullCheck`. After the final review or repair round, inside root's reserved verification window, synchronize the
 current integration tip and run `Invoke-FullCheck` exactly once on that final candidate. If synchronization or conflict
-resolution changes ticket-owned source or tests (the rules file's "Checks" section says when: a conflict in a file the
-ticket changes always counts, a shared file that merged without a conflict does not), the old review and focused
-evidence no longer cover the candidate; complete the appropriate review or repair and focused checks before the final
-full check. Report READY TO MERGE only then, with the
+resolution changes ticket-owned source or tests (the rules file's "Checks" section defines when), the old review and
+focused evidence no longer cover the candidate; complete the appropriate review or repair and focused checks before the
+final full check. Report READY TO MERGE only then, with the
 passing full-check record and immutable evidence for that exact revision. Repairs name finding IDs, use the bounded
 [repair-review protocol](../code-review/references/repair-review.md), and include focused evidence for the new HEAD.
 ```

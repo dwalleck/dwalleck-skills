@@ -278,6 +278,24 @@ function Test-PrepareReviewRefusesARelativePriorReport
     }
 }
 
+function Test-PrepareReviewRefusesIntegrationForAFullReview
+{
+    # -Integration is repair-only, like -PriorReport and -FindingIds: a full review refuses it without looking at the path.
+    Import-IpeForTest
+    $fixture = New-ReviewFixture
+    try
+    {
+        Assert-Throws -ErrorId 'Ipe.BadArguments' -MessageLike '*-Integration apply only to a repair review (-PriorRunDir)' -ScriptBlock {
+            Invoke-TestPrepareReview -Fixture $fixture -Arguments @{ Base = $fixture.Base; Head = $fixture.Head; Label = 'full'; Scope = 'ticket'; Integration = (Join-Path $fixture.Dir 'missing') }
+        } | Out-Null
+        Assert-True (-not (Test-Path -LiteralPath $fixture.StateRoot)) 'a run folder was written'
+    }
+    finally
+    {
+        Remove-ReviewFixture $fixture
+    }
+}
+
 function Test-PrepareReviewPreparesABoundedRepairInsideTheFileSet
 {
     Import-IpeForTest
@@ -505,6 +523,7 @@ function Test-PrepareReviewTreatsAnIntegrationMergeAsBaseChanged
         Assert-Contains $patch 'src/a.txt'
         Assert-NotContains $patch 'src/other.txt'
         Assert-Equal 0 @((Read-TestJson (Join-Path $result.RepairRunDir 'params.json')).outside_files).Count
+        Assert-Equal $true (Read-TestJson (Join-Path $result.RepairRunDir 'params.json')).patch_limited ' (the bounded patch left the merged file out)'
     }
     finally
     {
@@ -554,11 +573,29 @@ function Test-PrepareReviewReviewsAMergeThatIsNotOnTheIntegrationBranch
         Assert-Contains $patch 'src/a.txt'
         Assert-Contains $patch 'src/other.txt'
         Assert-Equal @('src/other.txt') @((Read-TestJson (Join-Path $result.RepairRunDir 'params.json')).outside_files)
+        Assert-Equal $false (Read-TestJson (Join-Path $result.RepairRunDir 'params.json')).patch_limited ' (the bounded patch is the whole range)'
         Assert-Contains ($result.Report -join "`n") "brings in $foreign, which is not on the integration branch"
 
-        # A tree that cannot answer the question is refused: the ticket's own tree (it holds everything the ticket
-        # merged), a detached tree, and a folder that is no git tree.
+        # A tree that cannot answer the question is refused, by the checks Sync-Integration makes and two of its own: the
+        # ticket's own tree, a folder that is no git tree, a separate clone (even one at a commit this repository has),
+        # a detached tree, and another worktree that already holds the reviewed head.
         $repair.Integration = $repo
+        Assert-Throws -ErrorId 'Ipe.BadArguments' -MessageLike '*-Worktree and -Integration are the same tree*' -ScriptBlock {
+            Invoke-TestPrepareReview -Fixture $fixture -Arguments ($repair + @{ Full = $true; Escalation = 'outside-files' })
+        } | Out-Null
+        $repair.Integration = $fixture.Dir
+        Assert-Throws -ErrorId 'Ipe.BadArguments' -MessageLike "*-Integration $($fixture.Dir) is not a git worktree" -ScriptBlock {
+            Invoke-TestPrepareReview -Fixture $fixture -Arguments ($repair + @{ Full = $true; Escalation = 'outside-files' })
+        } | Out-Null
+        $clone = Join-Path $fixture.Dir 'clone'
+        Invoke-TestGit -Repo $fixture.Dir -Arguments @('clone', '-q', '--branch', 'integration', $repo, $clone) | Out-Null
+        $repair.Integration = $clone
+        Assert-Throws -ErrorId 'Ipe.BadArguments' -MessageLike '*are not worktrees of one repository' -ScriptBlock {
+            Invoke-TestPrepareReview -Fixture $fixture -Arguments ($repair + @{ Full = $true; Escalation = 'outside-files' })
+        } | Out-Null
+        $holder = Join-Path $fixture.Dir 'holder-tree'
+        Invoke-TestGit -Repo $repo -Arguments @('worktree', 'add', '-q', '-b', 'holder', $holder, $mergeHead) | Out-Null
+        $repair.Integration = $holder
         Assert-Throws -ErrorId 'Ipe.BadArguments' -MessageLike "*already holds the reviewed head $mergeHead*not the ticket's*" -ScriptBlock {
             Invoke-TestPrepareReview -Fixture $fixture -Arguments ($repair + @{ Full = $true; Escalation = 'outside-files' })
         } | Out-Null
@@ -567,19 +604,15 @@ function Test-PrepareReviewReviewsAMergeThatIsNotOnTheIntegrationBranch
         Assert-Throws -ErrorId 'Ipe.BadArguments' -MessageLike '*has a detached HEAD*' -ScriptBlock {
             Invoke-TestPrepareReview -Fixture $fixture -Arguments ($repair + @{ Full = $true; Escalation = 'outside-files' })
         } | Out-Null
-        $repair.Integration = $fixture.Dir
-        Assert-Throws -ErrorId 'Ipe.BadArguments' -MessageLike '*is not a git worktree with a commit checked out*' -ScriptBlock {
-            Invoke-TestPrepareReview -Fixture $fixture -Arguments ($repair + @{ Full = $true; Escalation = 'outside-files' })
-        } | Out-Null
 
-        # An integration tree that is not at a commit of this repository cannot answer it either.
+        # A tree of another repository cannot answer it either.
         $elsewhere = New-TempRepo
         try
         {
             Write-TestBytes -Path (Join-Path $elsewhere 'x.txt') -Text "x`n"
             New-TempCommit -Repo $elsewhere -Message 'elsewhere'
             $repair.Integration = $elsewhere
-            Assert-Throws -ErrorId 'Ipe.BadArguments' -MessageLike "*cannot tell whether $foreign is on the integration branch*" -ScriptBlock {
+            Assert-Throws -ErrorId 'Ipe.BadArguments' -MessageLike '*are not worktrees of one repository' -ScriptBlock {
                 Invoke-TestPrepareReview -Fixture $fixture -Arguments ($repair + @{ Full = $true; Escalation = 'outside-files' })
             } | Out-Null
         }

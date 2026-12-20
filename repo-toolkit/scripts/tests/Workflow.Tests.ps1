@@ -493,8 +493,9 @@ function New-TestGateRound
     # Exports a synthetic review run (-Kept) or repair run (-Checks, -Findings) to <ReviewDir>\<Name>.md, so the gate
     # file is the one Export-ReviewFindings writes. The pins default to the caller's fixture: integration tip to source
     # head. -Base and -Head pin another range (a repair's base is the head the round before reviewed); -Exclude records
-    # the review's excluded globs; -Escalation marks the run as one of an escalated repair's two.
-    param([Parameter(Mandatory)][string]$ReviewDir, [Parameter(Mandatory)][string]$Name, [hashtable[]]$Kept = @(), [object[]]$Checks, [hashtable[]]$Findings = @(), [string]$Base, [string]$Head, [string[]]$Exclude = @(), [string]$Escalation)
+    # the review's excluded globs; -Escalation marks the run as one of an escalated repair's two; -PatchLimited records
+    # whether Prepare-Review limited a bounded patch to some files (left out, as in a run prepared before the field).
+    param([Parameter(Mandatory)][string]$ReviewDir, [Parameter(Mandatory)][string]$Name, [hashtable[]]$Kept = @(), [object[]]$Checks, [hashtable[]]$Findings = @(), [string]$Base, [string]$Head, [string[]]$Exclude = @(), [string]$Escalation, [Nullable[bool]]$PatchLimited)
 
     $runDir = Join-Path (Split-Path -Parent $ReviewDir) "runs\$Name"
     $run = if ($null -ne $Checks) { Write-TestReviewRun -RunDir $runDir -Checks $Checks -Findings $Findings } else { Write-TestReviewRun -RunDir $runDir -Kept $Kept }
@@ -519,6 +520,11 @@ function New-TestGateRound
             diff = [ordered]@{ path = $patch; exclude = [string[]]$Exclude }
             escalation = if ($Escalation) { $Escalation } else { $null }
         }
+        if ($null -ne $PatchLimited)
+        {
+            $pins.patch_limited = [bool]$PatchLimited
+        }
+
         [System.IO.File]::WriteAllText((Join-Path $run 'params.json'), ($pins | ConvertTo-Json -Depth 5))
     }
 
@@ -908,6 +914,65 @@ function Test-MergeTicketReviewGateRefusesWhenIntegrationChangedAReviewedFile
     }
 }
 
+function Test-MergeTicketReviewGateRefusesAFileInAFolderTheIntegrationBranchRenamed
+{
+    # The ticket added src/Billing/New.cs and was reviewed; the integration branch then renamed src/Billing to
+    # src/Payments. No path list names New.cs on the integration side, yet git's merge stops on it (or, with
+    # merge.directoryRenames=true, moves it to src/Payments), so it would land where or as no round showed it.
+    Import-IpeForTest
+    Install-MergeSeams
+    $fixture = $null
+    $dir = New-TempDir
+    try
+    {
+        $fixture = New-MergeFixture
+        $state = New-MergeState
+        Write-TestBytes -Path (Join-Path $fixture.Repo 'src\Billing\Old.cs') -Text "class Old { }`r`n"
+        New-TempCommit -Repo $fixture.Repo -Message 'feat(00): billing'
+        $start = Get-TestRevision $fixture.Repo
+        [void](Invoke-TestTicketSync -Fixture $fixture)
+        $reviewed = New-TestTicketCommit -Fixture $fixture -Path 'src\Billing\New.cs' -Text "class New { }`r`n" -Message 'feat(01): new billing class'
+        $reviews = New-TestReviewDir -Root $dir
+        [void](New-TestGateRound -ReviewDir $reviews -Name '1' -Base $start -Head $reviewed -Kept @(@{ id = 'K01'; category = 'reuse'; verdict = 'CONFIRMED' }))
+        Invoke-TestGit -Repo $fixture.Repo -Arguments @('mv', 'src/Billing', 'src/Payments') | Out-Null
+        New-TempCommit -Repo $fixture.Repo -Message 'refactor(00): billing is payments'
+        $fixture.PreTip = Get-TestRevision $fixture.Repo
+        $merge = Invoke-IpePrivate -ScriptBlock {
+            param([string]$Tree, [string]$Ours, [string]$Theirs)
+            Invoke-Git -Worktree $Tree -Arguments @('merge-tree', '--write-tree', '--name-only', '--no-messages', $Ours, $Theirs) -AllowExitCodes @(1)
+        } -ArgumentList @($fixture.Repo, $fixture.PreTip, $reviewed)
+        Assert-Equal @('src/Payments/New.cs') @($merge.Lines | Select-Object -Skip 1 | Where-Object { $_ }) ' (git stops on the file the rename would move)'
+
+        $message = '*file(s) the ticket changes: src/Billing/New.cs; the integration branch removed or renamed the folder(s) src/Billing holding file(s) the ticket changes*With the integration tip merged into the ticket branch*the rounds need a full review*'
+        Assert-Throws { Invoke-TestMerge -Fixture $fixture -ReviewDir $reviews } -ErrorId 'Ipe.ReviewGateInvalid' -MessageLike $message | Out-Null
+        Assert-TestNothingMerged -Fixture $fixture -State $state
+        Assert-Throws { Invoke-TestFastForward -Fixture $fixture -ReviewDir $reviews } -ErrorId 'Ipe.ReviewGateInvalid' -MessageLike $message | Out-Null
+        Assert-TestNothingMerged -Fixture $fixture -State $state
+
+        # Synced with git moving the file cleanly: the move is still unreviewed, clean merge or not.
+        Use-TestEnvironment -Variables (Get-TestGitIdentity) -ScriptBlock {
+            Invoke-TestGit -Repo $fixture.Source -Arguments @('-c', 'commit.gpgsign=false', '-c', 'merge.directoryRenames=true', 'merge', '-q', '--no-ff', '--no-edit', 'main') | Out-Null
+        }
+        $fixture.SourceHead = Get-TestRevision $fixture.Source
+        Assert-True (Test-Path -LiteralPath (Join-Path $fixture.Source 'src\Payments\New.cs')) 'src\Payments\New.cs after the sync'
+        Assert-Throws { Invoke-TestMerge -Fixture $fixture -ReviewDir $reviews } -ErrorId 'Ipe.ReviewGateInvalid' -MessageLike $message | Out-Null
+        Assert-TestNothingMerged -Fixture $fixture -State $state
+
+        # The remedy the message names: a full review of the synced branch, cut from the integration tip.
+        [void](New-TestGateRound -ReviewDir $reviews -Name '2' -Kept @())
+        [void](Write-ImplementerRecord -Fixture $fixture -Head $fixture.SourceHead)
+        $result = Invoke-TestMerge -Fixture $fixture -ReviewDir $reviews
+        Assert-Equal 0 $result.ExitCode
+        Assert-Equal $fixture.SourceHead (Get-TestRevision $fixture.Repo 'HEAD^2')
+        Assert-True (Test-Path -LiteralPath (Join-Path $fixture.Repo 'src\Payments\New.cs')) 'src\Payments\New.cs after the merge'
+    }
+    finally
+    {
+        Remove-MergeFixture $fixture
+        Remove-TempDir $dir
+    }
+}
+
 function Test-MergeTicketReviewGateRefusesACommitAfterTheLastReview
 {
     # A commit after the last reviewed head is unreviewed, unless every file it changes is one the review excluded.
@@ -1082,9 +1147,10 @@ function Test-MergeTicketReviewGateRefusesACrissCrossMerge
 
 function Test-MergeTicketReviewGateDoesNotTrustTheBoundedRunOfAnEscalatedRepair
 {
-    # The ticket merged a branch that is not on the integration branch, then fixed a finding. Prepare-Review takes that
-    # merge for a sync: the bounded run's patch is limited to the fix's files and the full run starts at the merged
-    # branch's tip, so neither shows src/Foreign.cs. The bounded run must not carry the round, alone or as its anchor.
+    # The ticket merged a branch that is not on the integration branch, then fixed a finding. The rounds below are
+    # written as if that merge were a sync (Prepare-Review asks the -Integration tree and does not take it for one): the
+    # bounded run's patch is limited to the fix's files (patch_limited) and the full run starts at the merged branch's
+    # tip, so neither shows src/Foreign.cs. The limited bounded run must not carry the round, alone or as its anchor.
     Import-IpeForTest
     Install-MergeSeams
     $fixture = $null
@@ -1108,15 +1174,15 @@ function Test-MergeTicketReviewGateDoesNotTrustTheBoundedRunOfAnEscalatedRepair
         # Only the bounded run was exported: it links to round 1, but its patch is not the whole range.
         $alone = New-TestReviewDir -Root (Join-Path $dir 'alone')
         [void](New-TestGateRound -ReviewDir $alone -Name '1' -Head $reviewed -Kept @(@{ id = 'K01'; category = 'correctness'; verdict = 'CONFIRMED' }))
-        [void](New-TestGateRound -ReviewDir $alone -Name '2-repair' -Base $reviewed -Escalation 'base-changed' -Checks $resolved)
-        Assert-Throws { Invoke-TestMerge -Fixture $fixture -ReviewDir $alone } -ErrorId 'Ipe.ReviewGateInvalid' -MessageLike '*2-repair.gate.json is the bounded run of an escalated repair*export that run*' | Out-Null
+        [void](New-TestGateRound -ReviewDir $alone -Name '2-repair' -Base $reviewed -Escalation 'base-changed' -PatchLimited $true -Checks $resolved)
+        Assert-Throws { Invoke-TestMerge -Fixture $fixture -ReviewDir $alone } -ErrorId 'Ipe.ReviewGateInvalid' -MessageLike "*2-repair.gate.json is a bounded repair review whose patch Prepare-Review limited to the repair's own files*export that run*" | Out-Null
         Assert-TestNothingMerged -Fixture $fixture -State $state
 
         # Both runs, prepared from the fork: the bounded run's base is on the integration branch, yet it does not anchor,
         # and the full run starts at the foreign tip, which no round reviewed up to.
         $both = New-TestReviewDir -Root (Join-Path $dir 'both')
         [void](New-TestGateRound -ReviewDir $both -Name '1' -Head $reviewed -Kept @(@{ id = 'K01'; category = 'correctness'; verdict = 'CONFIRMED' }))
-        [void](New-TestGateRound -ReviewDir $both -Name '2-repair' -Escalation 'base-changed' -Checks $resolved)
+        [void](New-TestGateRound -ReviewDir $both -Name '2-repair' -Escalation 'base-changed' -PatchLimited $true -Checks $resolved)
         [void](New-TestGateRound -ReviewDir $both -Name '2-full' -Base $foreign -Escalation 'base-changed' -Kept @())
         Assert-Throws { Invoke-TestMerge -Fixture $fixture -ReviewDir $both } -ErrorId 'Ipe.ReviewGateInvalid' -MessageLike "*2-full.gate.json reviews from $foreign, which is neither the head round 1 reviewed ($reviewed) nor on the integration branch*" | Out-Null
         Assert-TestNothingMerged -Fixture $fixture -State $state
@@ -1126,6 +1192,45 @@ function Test-MergeTicketReviewGateDoesNotTrustTheBoundedRunOfAnEscalatedRepair
         [void](Write-ImplementerRecord -Fixture $fixture -Head $repaired)
         $result = Invoke-TestMerge -Fixture $fixture -ReviewDir $both
         Assert-Equal 0 $result.ExitCode
+        Assert-Equal $repaired (Get-TestRevision $fixture.Repo 'HEAD^2')
+    }
+    finally
+    {
+        Remove-MergeFixture $fixture
+        Remove-TempDir $dir
+    }
+}
+
+function Test-MergeTicketReviewGateCountsABoundedRunWhosePatchIsComplete
+{
+    # The gate reads patch_limited from params.json instead of guessing from the escalation: the bounded run of an
+    # outside-files escalation holds the whole repair range, so it links to round 1 on its own. A run prepared before
+    # Prepare-Review recorded the field counts as limited when it belongs to an escalated repair.
+    Import-IpeForTest
+    Install-MergeSeams
+    $fixture = $null
+    $dir = New-TempDir
+    try
+    {
+        $fixture = New-MergeFixture
+        $state = New-MergeState
+        $reviewed = $fixture.SourceHead
+        $resolved = @([ordered]@{ id = 'K01'; verdict = 'RESOLVED'; evidence = 'fixed' })
+        $repaired = New-TestTicketCommit -Fixture $fixture -Path 'src\Extra.cs' -Text "class Extra { }`r`n" -Message 'fix(01): add Extra'
+
+        $legacy = New-TestReviewDir -Root (Join-Path $dir 'legacy')
+        [void](New-TestGateRound -ReviewDir $legacy -Name '1' -Head $reviewed -Kept @(@{ id = 'K01'; category = 'correctness'; verdict = 'CONFIRMED' }))
+        [void](New-TestGateRound -ReviewDir $legacy -Name '2-repair' -Base $reviewed -Escalation 'outside-files' -Checks $resolved)
+        Assert-Throws { Invoke-TestMerge -Fixture $fixture -ReviewDir $legacy } -ErrorId 'Ipe.ReviewGateInvalid' -MessageLike '*2-repair.gate.json is a bounded repair review whose patch Prepare-Review limited*' | Out-Null
+        Assert-TestNothingMerged -Fixture $fixture -State $state
+
+        $reviews = New-TestReviewDir -Root (Join-Path $dir 'complete')
+        [void](New-TestGateRound -ReviewDir $reviews -Name '1' -Head $reviewed -Kept @(@{ id = 'K01'; category = 'correctness'; verdict = 'CONFIRMED' }))
+        [void](New-TestGateRound -ReviewDir $reviews -Name '2-repair' -Base $reviewed -Escalation 'outside-files' -PatchLimited $false -Checks $resolved)
+        [void](Write-ImplementerRecord -Fixture $fixture -Head $repaired)
+        $result = Invoke-TestMerge -Fixture $fixture -ReviewDir $reviews
+        Assert-Equal 0 $result.ExitCode
+        Assert-Equal 'review gate: pass (round 2, 0 deferred, follow-up none needed)' $result.Report[0]
         Assert-Equal $repaired (Get-TestRevision $fixture.Repo 'HEAD^2')
     }
     finally
