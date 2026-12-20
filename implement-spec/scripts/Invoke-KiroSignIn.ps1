@@ -3,6 +3,10 @@
 # The user runs this script at run start and during a planned pause only (no step running). An agent must never run
 # it: kiro-cli logout ends every Kiro session on the machine, including root's.
 # kiro-cli login refuses while a sign-in is valid, so the script runs kiro-cli logout and then kiro-cli login.
+# A Kiro logout alone does not start a new IAM Identity Center session: the browser's AWS access portal session sets
+# when the sign-in ends. Sign out of the AWS access portal in the browser before running this script. The times the
+# script records are estimates from the sign-in time; Kiro's own sign-in warning is the real cutoff (SKILL.md
+# "Sign-in expiry").
 # Usage: pwsh -NoProfile -File .kiro\skills\implement-spec\scripts\Invoke-KiroSignIn.ps1 -RunDir <run dir> [-SkipLogin] [-TaskName <name>]
 # -SkipLogin is the test mode: it skips kiro-cli logout and login and does everything else, recording the current
 # time as the sign-in time.
@@ -32,6 +36,7 @@ $RunDir = (Resolve-Path -LiteralPath $RunDir).ProviderPath
 
 if (-not $SkipLogin)
 {
+    Write-Output 'Sign out of the AWS access portal in your browser before this sign-in; a Kiro logout alone keeps the old session end.'
     & kiro-cli logout
     if ($LASTEXITCODE -ne 0)
     {
@@ -62,7 +67,7 @@ function ConvertTo-SingleQuotedLiteral
     return "'" + $Value.Replace("'", "''") + "'"
 }
 
-$line1 = 'Kiro sign-in expires at {0}.' -f $expiresAt.ToString('HH:mm', $invariant)
+$line1 = 'Estimated Kiro sign-in expiry: {0}. Kiro''s own sign-in warning is the real cutoff.' -f $expiresAt.ToString('HH:mm', $invariant)
 $line2 = 'When the run is paused, run Invoke-KiroSignIn.ps1 -RunDir {0}.' -f $RunDir
 $toastXml = '<toast><visual><binding template="ToastGeneric"><text>{0}</text><text>{1}</text></binding></visual></toast>' -f `
     [System.Security.SecurityElement]::Escape($line1), [System.Security.SecurityElement]::Escape($line2)
@@ -104,8 +109,9 @@ Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Pr
     -Description 'Reminds the user to run Invoke-KiroSignIn.ps1 before the Kiro sign-in expires.' -Force | Out-Null
 
 Write-Output "signedInAt: $($record.signedInAt)"
-Write-Output "noNewLongStepAfter: $($record.noNewLongStepAfter)"
+Write-Output "noNewLongStepAfter (estimate): $($record.noNewLongStepAfter)"
 Write-Output "reminderAt: $($record.reminderAt)"
-Write-Output "expiresAt: $($record.expiresAt)"
+Write-Output "expiresAt (estimate): $($record.expiresAt)"
+Write-Output 'The estimates hold only if this sign-in started a new session. Stop launching long steps at Kiro''s sign-in warning even if it comes earlier.'
 Write-Output "Sign-in record: $jsonPath"
 Write-Output "Reminder task: $TaskName"

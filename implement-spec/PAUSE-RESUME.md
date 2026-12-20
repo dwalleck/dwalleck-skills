@@ -13,7 +13,7 @@ At the safe point, record the exact integration tip, each candidate HEAD/tree, t
 open repair IDs, evidence paths, and any verification-window owner and expiry. Release a window only after its checkout
 is safe. A crash is not confirmation that work paused.
 
-For a sign-in pause (SKILL.md "Sign-in expiry"), the user runs `Invoke-KiroSignIn.ps1` once the pause is complete, then starts a fresh session that follows Resume.
+For a sign-in pause (SKILL.md "Sign-in expiry"), the user signs out of the AWS access portal in the browser and runs `Invoke-KiroSignIn.ps1` once the pause is complete, then starts a fresh session that follows Resume.
 
 ## Resume
 
@@ -39,5 +39,5 @@ Use this when a session stopped with no top-level handoff, for example when the 
 1. Derive workflow IDs only from ledger rows that are unfinished or unresolved. `inspect_workflow` every selected ID before relaunching anything, regardless of its running, unknown, failed, or paused status; reconcile the result and handle failed or paused work before a new launch. Do not re-inspect IDs recorded only on completed historical rows. Kiro's `chat.workflow.continueInterrupted` setting may continue a workflow after a reconnect; whether a step that failed on sign-in expiry counts as interrupted, and whether it resumes its session or starts again, is untested. Treat it as a convenience, not a recovery plan. Never relaunch a selected ticket whose workflow is still running.
 2. Rebuild state from the run ledger and each active worktree's git state (`git -C <worktree> log -1 --format=%H`, `git -C <worktree> status --porcelain`) and its handoff, which is current at every committed step. Record each worktree's HEAD and uncommitted paths with `Update-Ledger -AppendNote`.
 3. Uncommitted paths in a worktree belong to the step that was cut off and are not gated. List them in the ticket's handoff as unfinished work for the next implementer.
-4. If the sign-in has expired, ask the user to run `Invoke-KiroSignIn.ps1` before any launch.
+4. If the sign-in has expired, ask the user to sign out of the AWS access portal in the browser and run `Invoke-KiroSignIn.ps1` before any launch.
 5. Continue with Resume steps 2 to 5.
