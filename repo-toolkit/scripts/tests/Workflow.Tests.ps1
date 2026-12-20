@@ -973,6 +973,139 @@ function Test-MergeTicketReviewGateRefusesAFileInAFolderTheIntegrationBranchRena
     }
 }
 
+function Test-MergeTicketReviewGateRefusesAnIntegrationFileInAFolderTheTicketRenamed
+{
+    # The mirror of the test above: the ticket renamed src/Billing to src/Payments and was reviewed; the integration
+    # branch then added src/Billing/Extra.cs. No path list of the ticket names Extra.cs, yet git's merge stops on it (or,
+    # with merge.directoryRenames=true, moves it to src/Payments), so it would land where or as no round showed it.
+    Import-IpeForTest
+    Install-MergeSeams
+    $fixture = $null
+    $dir = New-TempDir
+    try
+    {
+        $fixture = New-MergeFixture
+        $state = New-MergeState
+        Write-TestBytes -Path (Join-Path $fixture.Repo 'src\Billing\Old.cs') -Text "class Old { }`r`n"
+        New-TempCommit -Repo $fixture.Repo -Message 'feat(00): billing'
+        $start = Get-TestRevision $fixture.Repo
+        [void](Invoke-TestTicketSync -Fixture $fixture)
+        Invoke-TestGit -Repo $fixture.Source -Arguments @('mv', 'src/Billing', 'src/Payments') | Out-Null
+        New-TempCommit -Repo $fixture.Source -Message 'refactor(01): billing is payments'
+        $reviewed = Get-TestRevision $fixture.Source
+        $fixture.SourceHead = $reviewed
+        $reviews = New-TestReviewDir -Root $dir
+        [void](New-TestGateRound -ReviewDir $reviews -Name '1' -Base $start -Head $reviewed -Kept @(@{ id = 'K01'; category = 'reuse'; verdict = 'CONFIRMED' }))
+        Write-TestBytes -Path (Join-Path $fixture.Repo 'src\Billing\Extra.cs') -Text "class Extra { }`r`n"
+        New-TempCommit -Repo $fixture.Repo -Message 'feat(00): extra billing class'
+        $fixture.PreTip = Get-TestRevision $fixture.Repo
+        $merge = Invoke-IpePrivate -ScriptBlock {
+            param([string]$Tree, [string]$Ours, [string]$Theirs)
+            Invoke-Git -Worktree $Tree -Arguments @('merge-tree', '--write-tree', '--name-only', '--no-messages', $Ours, $Theirs) -AllowExitCodes @(1)
+        } -ArgumentList @($fixture.Repo, $fixture.PreTip, $reviewed)
+        Assert-Equal @('src/Payments/Extra.cs') @($merge.Lines | Select-Object -Skip 1 | Where-Object { $_ }) ' (git stops on the file the rename would move)'
+
+        $message = '*file(s) the ticket changes: src/Billing/Extra.cs; the ticket removed or renamed the folder(s) src/Billing, and the integration branch added file(s) there*With the integration tip merged into the ticket branch*the rounds need a full review*'
+        Assert-Throws { Invoke-TestMerge -Fixture $fixture -ReviewDir $reviews } -ErrorId 'Ipe.ReviewGateInvalid' -MessageLike $message | Out-Null
+        Assert-TestNothingMerged -Fixture $fixture -State $state
+        Assert-Throws { Invoke-TestFastForward -Fixture $fixture -ReviewDir $reviews } -ErrorId 'Ipe.ReviewGateInvalid' -MessageLike $message | Out-Null
+        Assert-TestNothingMerged -Fixture $fixture -State $state
+
+        # Synced with git moving the file cleanly: the move is still unreviewed, clean merge or not.
+        Use-TestEnvironment -Variables (Get-TestGitIdentity) -ScriptBlock {
+            Invoke-TestGit -Repo $fixture.Source -Arguments @('-c', 'commit.gpgsign=false', '-c', 'merge.directoryRenames=true', 'merge', '-q', '--no-ff', '--no-edit', 'main') | Out-Null
+        }
+        $fixture.SourceHead = Get-TestRevision $fixture.Source
+        Assert-True (Test-Path -LiteralPath (Join-Path $fixture.Source 'src\Payments\Extra.cs')) 'src\Payments\Extra.cs after the sync'
+        Assert-Throws { Invoke-TestMerge -Fixture $fixture -ReviewDir $reviews } -ErrorId 'Ipe.ReviewGateInvalid' -MessageLike $message | Out-Null
+        Assert-TestNothingMerged -Fixture $fixture -State $state
+
+        # The remedy the message names: a full review of the synced branch, cut from the integration tip.
+        [void](New-TestGateRound -ReviewDir $reviews -Name '2' -Kept @())
+        [void](Write-ImplementerRecord -Fixture $fixture -Head $fixture.SourceHead)
+        $result = Invoke-TestMerge -Fixture $fixture -ReviewDir $reviews
+        Assert-Equal 0 $result.ExitCode
+        Assert-Equal $fixture.SourceHead (Get-TestRevision $fixture.Repo 'HEAD^2')
+        Assert-True (Test-Path -LiteralPath (Join-Path $fixture.Repo 'src\Payments\Extra.cs')) 'src\Payments\Extra.cs after the merge'
+    }
+    finally
+    {
+        Remove-MergeFixture $fixture
+        Remove-TempDir $dir
+    }
+}
+
+function Test-ReviewGateReadsPathsGitQuotes
+{
+    # git C-quotes a path holding a double quote even with core.quotepath=off. The gate reads its path lists
+    # NUL-separated, so a file the review excluded keeps matching its exclude under such a name: a later commit to it does
+    # not count as unreviewed, and a conflict in it does not stop a clean merge of the shared file beside it. NTFS cannot
+    # hold the name, so the commits are built with git plumbing and the gate is called directly.
+    Import-IpeForTest
+    $repo = New-TempRepo
+    $blobs = New-TempDir
+    try
+    {
+        $lock = 'gen/a"b.lock'
+        $shared = 'src/Shared.txt'
+        $text = (1..9 | ForEach-Object { "line $_" }) -join "`n"
+        $plumbing = @('-c', 'core.protectNTFS=false')
+        $commit = {
+            param([string]$From, [string[]]$Parents, [hashtable]$Files)
+
+            $read = if ($From) { @('read-tree', $From) } else { @('read-tree', '--empty') }
+            Invoke-TestGit -Repo $repo -Arguments ($plumbing + $read) | Out-Null
+            foreach ($path in $Files.Keys)
+            {
+                $file = Join-Path $blobs ([guid]::NewGuid().ToString('N'))
+                Write-TestBytes -Path $file -Text $Files[$path]
+                $blob = [string](Invoke-TestGit -Repo $repo -Arguments @('hash-object', '-w', '--no-filters', $file))
+                Invoke-TestGit -Repo $repo -Arguments ($plumbing + @('update-index', '--add', '--cacheinfo', "100644,$blob,$path")) | Out-Null
+            }
+
+            $tree = [string](Invoke-TestGit -Repo $repo -Arguments ($plumbing + @('write-tree')))
+            $parentArguments = [string[]]@($Parents | ForEach-Object { '-p', $_ })
+            return [string](Use-TestEnvironment -Variables (Get-TestGitIdentity) -ScriptBlock {
+                    Invoke-TestGit -Repo $repo -Arguments (@('commit-tree', $tree) + $parentArguments + @('-m', 'plumbing'))
+                })
+        }
+        $gate = {
+            param([string]$Tip, [string]$Source)
+
+            $record = [pscustomobject]@{ kind = 'full'; review = [pscustomobject]@{ head_sha = $reviewed; base_sha = $start; source_tree = $repo } }
+            $rounds = @([pscustomobject]@{ Round = 1; Name = '1.gate.json'; Record = $record; Exclude = [string[]]@('*.lock'); PatchLimited = $false })
+            Invoke-IpePrivate -ScriptBlock {
+                param([object[]]$Rounds, [string]$Tree, [string]$IntegrationTip, [string]$SourceHead)
+                Assert-IpeReviewCoversMerge -Rounds $Rounds -SourceTree $Tree -IntegrationTip $IntegrationTip -SourceHead $SourceHead
+            } -ArgumentList @($rounds, $repo, $Tip, $Source)
+        }
+
+        $start = & $commit '' @() @{ $shared = "$text`n"; $lock = "v0`n" }
+        $reviewed = & $commit $start @($start) @{ $shared = "$($text.Replace('line 1', 'line 1 ticket'))`n"; $lock = "v1`n" }
+        Assert-Contains (@(Invoke-TestGit -Repo $repo -Arguments @('-c', 'core.quotepath=off', 'diff', '--name-only', $start, $reviewed)) -join '|') '"gen/a\"b.lock"' ' (git quotes the name)'
+
+        # A commit after the review that changes only the excluded file.
+        $relocked = & $commit $reviewed @($reviewed) @{ $lock = "v1b`n" }
+        & $gate $start $relocked
+
+        # The integration branch changes the other end of the shared file and the lock file; the sync merges the shared
+        # file cleanly and resolves the lock file's conflict by hand.
+        $tip = & $commit $start @($start) @{ $shared = "$($text.Replace('line 9', 'line 9 integration'))`n"; $lock = "v2`n" }
+        $merged = $text.Replace('line 1', 'line 1 ticket').Replace('line 9', 'line 9 integration')
+        $synced = & $commit $relocked @($relocked, $tip) @{ $shared = "$merged`n"; $lock = "v3`n" }
+        & $gate $tip $synced
+
+        # An edit of the shared file on top of the sync is still refused.
+        $edited = & $commit $synced @($synced) @{ $shared = "$merged`nline 10`n" }
+        Assert-Throws { & $gate $tip $edited } -ErrorId 'Ipe.ReviewGateInvalid' -MessageLike '*src/Shared.txt*' | Out-Null
+    }
+    finally
+    {
+        Remove-TempDir $blobs
+        Remove-TempDir $repo
+    }
+}
+
 function Test-MergeTicketReviewGateRefusesACommitAfterTheLastReview
 {
     # A commit after the last reviewed head is unreviewed, unless every file it changes is one the review excluded.

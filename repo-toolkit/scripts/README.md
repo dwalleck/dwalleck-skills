@@ -516,8 +516,10 @@ Three checks, each a hard stop
    a folder the integration branch removed after the merge base of the tip and the last reviewed head (all its files
    deleted or renamed, as when
    `src/Billing/` becomes `src/Payments/`) fails this check too, although no path list names it: git's merge moves
-   such a file to the renamed folder or stops on it (`merge.directoryRenames`), and no round showed it there. Merging
-   the tip in does not make it pass, even when git moved the file without a conflict; it needs a full review of the
+   such a file to the renamed folder or stops on it (`merge.directoryRenames`), and no round showed it there. So does
+   the mirror case: a file the integration branch added after that merge base to a folder the ticket's change removed
+   (the ticket renamed `src/Billing/` and the integration branch then added `src/Billing/Extra.cs`). Merging
+   the tip in does not make either pass, even when git moved the file without a conflict; it needs a full review of the
    synced branch.
 3. **Nothing changed after the last review.** For every file of the ticket's change, the last reviewed head and the
    `-Source` HEAD hold the same content. A sync merge that brought in only other tickets' files passes; a new commit

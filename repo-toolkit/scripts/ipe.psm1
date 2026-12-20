@@ -6204,7 +6204,8 @@ function Assert-IpeReviewCoversMerge
     #   start, both merge bases and the tip must hold the same content, and so must the reviewed head and the source head.
     #   Each file then lands exactly as the rounds showed it. Files excluded by a review of the chain are left out.
     #   Folders: no path list shows that the integration branch removed or renamed a folder the ticket added a file to,
-    #   yet git's merge moves that file or stops on it, so such a file counts as changed on the integration branch.
+    #   or added a file to a folder the ticket removed or renamed, yet git's merge moves that file or stops on it, so such
+    #   a file counts as changed on the integration branch.
     #   Clean merges: unless -ReviewCleanMerges, the files the integration branch changed up to the integration commit the
     #   source head holds are accepted when the source tree is exactly what git's automatic merge of the last reviewed
     #   head and that commit gives, without a conflict. Both sides were reviewed; their combination is not. Files the
@@ -6417,6 +6418,14 @@ function Assert-IpeReviewCoversMerge
     # (directory rename detection), or stops on it, so no path list of either side names that file. A file of the
     # ticket's change under a folder that holds files at From and none at To therefore counts as changed between them.
     # $folders collects the outermost such folder of each file, for the message.
+    $parents = {
+        param([string]$Path)
+
+        for ($at = $Path.LastIndexOf('/'); $at -gt 0; $at = $Path.LastIndexOf('/', $at - 1))
+        {
+            $Path.Substring(0, $at)
+        }
+    }
     $folders = [System.Collections.Generic.SortedSet[string]]::new([System.StringComparer]::Ordinal)
     $emptied = {
         param([string]$From, [string]$To)
@@ -6426,14 +6435,6 @@ function Assert-IpeReviewCoversMerge
             return
         }
 
-        $parents = {
-            param([string]$Path)
-
-            for ($at = $Path.LastIndexOf('/'); $at -gt 0; $at = $Path.LastIndexOf('/', $at - 1))
-            {
-                $Path.Substring(0, $at)
-            }
-        }
         $gone = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
         foreach ($path in (Split-IpeNul (Invoke-Git -Worktree $SourceTree -Arguments @('diff', '--name-only', '--no-renames', '--diff-filter=D', '-z', $From, $To)).StdOut))
         {
@@ -6460,6 +6461,51 @@ function Assert-IpeReviewCoversMerge
         }
     }
 
+    # The other direction: a file the integration branch added between From and To under a folder that the ticket's
+    # change from TicketFrom to TicketTo removed. git's merge moves that file to where the ticket's files of the folder
+    # went, or stops on it, so no round showed where or as what it lands. Such a file counts as changed between From and
+    # To. $vacated collects the outermost such folder of each file, for the message.
+    $vacated = [System.Collections.Generic.SortedSet[string]]::new([System.StringComparer]::Ordinal)
+    $stranded = {
+        param([string]$TicketFrom, [string]$TicketTo, [string]$From, [string]$To)
+
+        if ($TicketFrom -eq $TicketTo -or $From -eq $To)
+        {
+            return
+        }
+
+        $gone = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+        foreach ($path in (Split-IpeNul (Invoke-Git -Worktree $SourceTree -Arguments @('diff', '--name-only', '--no-renames', '--diff-filter=D', '-z', $TicketFrom, $TicketTo)).StdOut))
+        {
+            $gone.UnionWith([string[]]@(& $parents $path))
+        }
+
+        if ($gone.Count -eq 0)
+        {
+            return
+        }
+
+        $added = Split-IpeNul (Invoke-Git -Worktree $SourceTree -Arguments @('diff', '--name-only', '--no-renames', '--diff-filter=A', '-z', $From, $To)).StdOut
+        $inside = [string[]]@($added | Where-Object { -not (Test-IpeReviewExcluded -Path $_ -Patterns $excluded) -and @(& $parents $_ | Where-Object { $gone.Contains($_) }).Count -gt 0 })
+        if ($inside.Count -eq 0)
+        {
+            return
+        }
+
+        # A folder that still holds a file at TicketTo was not removed by the ticket.
+        $kept = Split-IpeNul (Invoke-Git -Worktree $SourceTree -Arguments @('ls-tree', '-r', '-d', '--name-only', '-z', '--full-tree', $TicketTo)).StdOut
+        $gone.ExceptWith([string[]]@($kept))
+        foreach ($name in $inside)
+        {
+            $removed = [string[]]@(& $parents $name | Where-Object { $gone.Contains($_) })
+            if ($removed.Count -gt 0)
+            {
+                [void]$vacated.Add($removed[-1])
+                $name
+            }
+        }
+    }
+
     # Before: the anchoring review's start, the two merge bases and the tip. One anchoring review that started where the
     # reviewed head's merge base is suffices; without one, report the first.
     $startDrift = $null
@@ -6479,11 +6525,12 @@ function Assert-IpeReviewCoversMerge
 
     # Held: what the integration branch changed between the reviewed head's merge base and the integration commit the
     # source head holds. Ahead: what it changed after that commit. After: the last reviewed head and the source head.
-    # Relocated: files of the ticket in a folder the integration branch removed before that commit, which the sync
-    # merge moved or stopped on; no clean merge accepts them.
+    # Relocated: files of the ticket in a folder the integration branch removed before that commit, and files the
+    # integration branch added before it to a folder the reviewed change removed, which the sync merge moved or stopped
+    # on; no clean merge accepts them.
     $held = [string[]]@(@(& $changed $reviewedBase $landingBase) | Where-Object { $covered.Contains($_) } | Sort-Object -Unique -CaseSensitive)
-    $ahead = [string[]]@(@(& $changed $landingBase $IntegrationTip) + @(& $emptied $landingBase $IntegrationTip) | Where-Object { $covered.Contains($_) } | Sort-Object -Unique -CaseSensitive)
-    $relocated = [string[]]@(& $emptied $reviewedBase $landingBase)
+    $ahead = [string[]]@(@(@(& $changed $landingBase $IntegrationTip) + @(& $emptied $landingBase $IntegrationTip) | Where-Object { $covered.Contains($_) }) + @(& $stranded $landingBase $SourceHead $landingBase $IntegrationTip) | Sort-Object -Unique -CaseSensitive)
+    $relocated = [string[]]@(@(& $emptied $reviewedBase $landingBase) + @(& $stranded $reviewedBase $reviewedHead $reviewedBase $landingBase))
     $late = [string[]]@(@(& $changed $reviewedHead $SourceHead) | Where-Object { $covered.Contains($_) } | Sort-Object -Unique -CaseSensitive)
 
     # Clean merges: the source tree against git's own merge of the last reviewed head and the integration commit the
@@ -6541,12 +6588,16 @@ function Assert-IpeReviewCoversMerge
         # Only files ahead of the source are left: merging the tip in is all a clean merge needs. A file in a removed
         # folder always needs a review.
         $remedy = "With the integration tip merged into the ticket branch (Sync-Integration, or a rebase onto it), the rounds need $fullReview"
-        if (-not $ReviewCleanMerges -and @($startDrift).Count -eq 0 -and $held.Count -eq 0 -and $folders.Count -eq 0)
+        if (-not $ReviewCleanMerges -and @($startDrift).Count -eq 0 -and $held.Count -eq 0 -and $folders.Count -eq 0 -and $vacated.Count -eq 0)
         {
             $remedy = "Merge the integration tip into the ticket branch (Sync-Integration, or a rebase onto it): a file git merges there without a conflict, and that nobody edits afterwards, is accepted as it is; for any other file the rounds need $fullReview"
         }
 
         $folderNote = if ($folders.Count -gt 0) { "; the integration branch removed or renamed the folder(s) $(& $list ([string[]]@($folders))) holding file(s) the ticket changes, so git's merge moves those files or stops on them" } else { '' }
+        if ($vacated.Count -gt 0)
+        {
+            $folderNote += "; the ticket removed or renamed the folder(s) $(& $list ([string[]]@($vacated))), and the integration branch added file(s) there, so git's merge moves those files or stops on them"
+        }
         throw (New-IpeErrorRecord -ErrorId 'Ipe.ReviewGateInvalid' -Message "the review does not cover what would merge: the integration branch differs from where the review started in file(s) the ticket changes: $(& $list $moved)$unjudged$folderNote. $remedy" -Category InvalidData)
     }
 
