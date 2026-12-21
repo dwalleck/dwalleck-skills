@@ -10,6 +10,8 @@ uncertain, at `max`.
 
 Arguments: `$ARGUMENTS`
 
+For [implement-spec v2](../implement-spec/RULES-BASE.md#reviews), root routes ordinary coverage through [spec-review](../spec-review/README.md). Use this skill for explicitly requested audits and the [bounded repair protocol](references/repair-review.md); do not expand a prepared assignment into a standalone audit. Standalone defaults below are unchanged.
+
 ## Arguments
 
 Parse the text after `/code-review` (above, or the user's request if it was not

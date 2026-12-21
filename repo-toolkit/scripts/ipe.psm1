@@ -54,7 +54,7 @@ $script:ToolchainSchema = [ordered]@{
 $script:CommitSchema = [ordered]@{ Types = 'string[]+'; DenyNames = 'string[]'; DenySegments = 'string[]' }
 $script:ExtraCheckSchema = [ordered]@{ Name = 'string'; Script = 'string'; TimeoutSeconds = 'int?' }
 $script:CheckpointSchema = [ordered]@{ TagPrefix = 'string'; Checks = 'table[]+' }
-$script:ReviewSchema = [ordered]@{ Exclude = 'string[]?'; Instructions = 'string[]?'; RequireGate = 'bool?'; ReviewCleanMerges = 'bool?' }
+$script:ReviewSchema = [ordered]@{ PolicyRoot = 'string?'; SensitivePaths = 'string[]?'; ExemptPaths = 'string[]?'; Exclude = 'string[]?'; Instructions = 'string[]?'; RequireGate = 'bool?'; ReviewCleanMerges = 'bool?' }
 $script:WorktreeSeedSchema = [ordered]@{ Copy = 'string[]?'; SkipWorktree = 'string[]?'; Install = 'table[]+?' }
 $script:WorktreeSeedInstallSchema = [ordered]@{ Command = 'string[]+'; WorkingDirectory = 'string'; Triggers = 'string[]+?'; SkipWhenMissing = 'bool?' }
 $script:DefaultExtraCheckSeconds = 300
@@ -692,11 +692,16 @@ function Import-IpeConfig
         $checkpoint = @{ TagPrefix = $data.Checkpoint.TagPrefix; Checks = $checkpointChecks.ToArray() }
     }
 
-    $review = @{ Exclude = [string[]]@(); Instructions = [string[]]@(); RequireGate = $false; ReviewCleanMerges = $false }
+    $review = @{ PolicyRoot = $null; SensitivePaths = [string[]]@(); ExemptPaths = [string[]]@(); Exclude = [string[]]@(); Instructions = [string[]]@(); RequireGate = $false; ReviewCleanMerges = $false }
     if ($data.ContainsKey('Review'))
     {
         Assert-IpeConfigSection -Table $data.Review -Schema $script:ReviewSchema -Prefix 'Review.' -ConfigPath $label
-        foreach ($reviewKey in @('Exclude', 'Instructions'))
+        if ($data.Review.ContainsKey('PolicyRoot'))
+        {
+            Assert-IpeAbsolutePath -Path $data.Review.PolicyRoot -Name 'Review.PolicyRoot'
+            $review.PolicyRoot = Get-IpeNormalPath $data.Review.PolicyRoot
+        }
+        foreach ($reviewKey in @('Exclude', 'Instructions', 'SensitivePaths', 'ExemptPaths'))
         {
             if ($data.Review.ContainsKey($reviewKey))
             {
@@ -1516,8 +1521,12 @@ function ConvertTo-IpeSplat
 }
 
 $script:IpeHelpMetadata = [ordered]@{
+    'Add-RunMetric' = @{ Synopsis = 'Record one attempt or a higher revision of it.'; Parameters = 'Use a stable AttemptId. Omit Credits when unknown.'; Example = 'Add-RunMetric -RunDir C:\run -AttemptId w1 -Operation Review -Ticket 07 -Outcome Passed -Credits 12.4' }
+    'Get-RunSummary' = @{ Synopsis = 'Parse a log or summarize recorded credits.'; Parameters = 'Use Path for a log or RunDir for one or more runs.'; Example = 'Get-RunSummary -RunDir C:\run' }
+    'Export-RunReport' = @{ Synopsis = 'Write cost-report.md beside metrics.jsonl.'; Parameters = 'RunDir is required.'; Example = 'Export-RunReport -RunDir C:\run' }
+    'Test-ReviewGate' = @{ Synopsis = 'Validate v2 coverage and release evidence without merging.'; Parameters = 'Use the configured Review.PolicyRoot and the full base/head pins. Checkpoint: ticket, foundation or final.'; Example = 'Test-ReviewGate -Worktree C:\repo -ReviewDir C:\run\reviews\final -Id final -Base <sha> -Head <sha> -Checkpoint final' }
     'Get-RunActivity' = @{ Synopsis = 'Read workflow ledger and transcript activity without writing files.'; Parameters = 'LedgerPath is required; ActivityPath or TranscriptPath is optional; missing data is reported as unknown.'; Example = 'Get-RunActivity -LedgerPath C:\run\ledger.md -TranscriptPath C:\run\transcript.log' }
-    'Prepare-Review' = @{ Synopsis = 'Prepare a pinned full, bounded repair, escalated, or resumable code review.'; Parameters = 'Review paths and pins are absolute; use -ReviewFilterSeconds to own the diff-filter timeout. A repair range that merges a commit not already in -Base needs -Integration <integration worktree>.'; Example = 'Prepare-Review -Worktree C:\repo -Base <sha> -Head <sha> -Label ticket -Scope criteria' }
+    'Prepare-Review' = @{ Synopsis = 'Prepare a pinned full, bounded repair, escalated, or resumable code review.'; Parameters = 'V2: use -Profile ticket|sensitive|foundation|integration|none and -PolicyPath; none requires -Reason. Set Review.PolicyRoot in the trusted run config for enforcement. For legacy audits omit -Profile or use audit. Review paths and pins are absolute; use -ReviewFilterSeconds to own the diff-filter timeout. A repair range that merges a commit not already in -Base needs -Integration <integration worktree>.'; Example = 'Prepare-Review -Worktree C:\repo -Base <sha> -Head <sha> -Label ticket -Scope criteria' }
     'Sync-Integration' = @{ Synopsis = 'Merge an integration tip and restore denied handoff files automatically.'; Parameters = 'Only the configured Commit.DenyNames files are held aside; ordinary dirty source files still refuse the merge.'; Example = 'Sync-Integration -Worktree C:\ticket -Integration C:\integration' }
     'Invoke-Playwright' = @{ Synopsis = 'Run a focused PowerShell Playwright script through the configured process timeout.'; Parameters = 'Script, Worktree, WorkingDirectory and Filter identify the run; TimeoutSeconds overrides FocusedSeconds.'; Example = 'Invoke-Playwright -Worktree C:\repo -Script C:\repo\eng\Run-WebE2E.ps1 -Filter smoke' }
     'Claim-Ticket' = @{ Synopsis = 'Run a configured ticket-claim command without product-specific assumptions.'; Parameters = 'Command accepts only the {ticket} and {worktree} placeholders; timeout and working directory are caller-owned.'; Example = 'Claim-Ticket -Ticket PAY-123 -Worktree C:\ticket -WorkingDirectory C:\ticket -Command pwsh,-File,C:\claim.ps1,-Ticket,{ticket}' }
@@ -1742,14 +1751,21 @@ function Edit-File
     }
 }
 
+. (Join-Path $PSScriptRoot 'RunMetrics.ps1')
+
 function Get-RunSummary
 {
-    [CmdletBinding()]
+    [CmdletBinding(DefaultParameterSetName = 'Log')]
     param(
-        [Parameter(Mandatory)][string]$Path,
-        [ValidateSet('auto', 'tunit', 'xunit', 'msbuild')][string]$Kind = 'auto',
-        [string]$ConfigPath
+        [Parameter(Mandatory, ParameterSetName = 'Log')][string]$Path,
+        [Parameter(ParameterSetName = 'Log')][ValidateSet('auto', 'tunit', 'xunit', 'msbuild')][string]$Kind = 'auto',
+        [Parameter(ParameterSetName = 'Log')][string]$ConfigPath,
+        [Parameter(Mandatory, ParameterSetName = 'Cost')][string[]]$RunDir
     )
+    if ($PSCmdlet.ParameterSetName -eq 'Cost')
+    {
+        return Get-IpeCostSummary -RunDir $RunDir
+    }
 
     $text = [regex]::Replace([System.IO.File]::ReadAllText($Path), $script:AnsiPattern, '')
     $lines = Split-IpeLines $text
@@ -5912,7 +5928,9 @@ function Invoke-IpeFastForwardMerge
         [string]$Feature,
         [string]$SpecDir,
         [Parameter(Mandatory)][hashtable]$Config,
-        [string]$Drive
+        [string]$Drive,
+        [string]$AuthorizedBase,
+        [string]$AuthorizedHead
     )
 
     $gitSeconds = $Config.Timeouts.GitSeconds
@@ -5954,6 +5972,10 @@ function Invoke-IpeFastForwardMerge
 
     $preTip = Get-IpeHead -Worktree $Integration
     $origHead = Get-IpeHead -Worktree $Source
+    if ($Config.Review.PolicyRoot -and ($preTip -cne $AuthorizedBase -or $origHead -cne $AuthorizedHead))
+    {
+        throw (New-IpeErrorRecord -ErrorId Ipe.ReviewGateInvalid -Message 'Fast-forward pins moved after review authorization')
+    }
     $preShort = Get-IpeShortSha -Worktree $Integration -Revision $preTip
     $origShort = Get-IpeShortSha -Worktree $Source -Revision $origHead
     $merged = Invoke-Git -Worktree $Source -Arguments @('merge-base', '--is-ancestor', $origHead, $preTip) -AllowExitCodes @(0, 1)
@@ -5975,6 +5997,7 @@ function Invoke-IpeFastForwardMerge
     }
     else
     {
+        if ($Config.Review.PolicyRoot) { throw (New-IpeErrorRecord -ErrorId Ipe.ReviewGateInvalid -Message 'V2 requires synchronization and review before fast-forward; cannot rebase') }
         $mergeCount = [int](Invoke-Git -Worktree $Source -Arguments @('rev-list', '--merges', '--count', "$preTip..$origHead")).Lines[0].Trim()
         if ($mergeCount -gt 0)
         {
@@ -6022,6 +6045,7 @@ function Invoke-IpeFastForwardMerge
     }
 
     $newHead = Get-IpeHead -Worktree $Source
+    if ($Config.Review.PolicyRoot -and $newHead -cne $AuthorizedHead) { throw (New-IpeErrorRecord -ErrorId Ipe.ReviewGateInvalid -Message 'Source changed before fast-forward verification') }
     $newShort = Get-IpeShortSha -Worktree $Source -Revision $newHead
     if ($rebased)
     {
@@ -6056,6 +6080,7 @@ function Invoke-IpeFastForwardMerge
         throw (New-IpeErrorRecord -ErrorId 'Ipe.IntegrationMoved' -Message "$integrationBranch moved from $preShort to $(Get-IpeShortSha -Worktree $Integration -Revision $currentTip) during the check; nothing fast-forwarded. Rerun Merge-Ticket -FastForwardOnly" -Category InvalidOperation)
     }
 
+    if ($Config.Review.PolicyRoot -and (Get-IpeHead -Worktree $Source) -cne $AuthorizedHead) { throw (New-IpeErrorRecord -ErrorId Ipe.ReviewGateInvalid -Message 'Source changed during fast-forward verification') }
     # The sha, not the branch, so a commit added to the source branch during the check is not taken.
     $fastForward = Invoke-Git -Worktree $Integration -Arguments @('merge', '--ff-only', $newHead) -TimeoutSeconds $gitSeconds -AllowExitCodes @(0, 1, 128)
     $afterTip = Get-IpeHead -Worktree $Integration
@@ -6891,6 +6916,14 @@ function Merge-Ticket
     }
 
     $config = Resolve-IpeConfig -Worktree $integrationTree -ConfigPath $ConfigPath
+    if ($config.Review.PolicyRoot)
+    {
+        $expectedDir = Join-Path $config.Review.PolicyRoot 'reviews' $Id
+        if (!$ReviewDir -or !(Test-IpeSamePath $expectedDir $ReviewDir))
+        {
+            throw (New-IpeErrorRecord -ErrorId 'Ipe.ReviewGateInvalid' -Message "V2 requires -ReviewDir $expectedDir")
+        }
+    }
     if ($config.Review.RequireGate -and -not $ReviewDir)
     {
         throw (New-IpeErrorRecord -ErrorId 'Ipe.BadArguments' -Message "config $($config.ConfigPath) sets Review.RequireGate: pass -ReviewDir <run dir>\reviews\<NN> so the review gate runs. Nothing merged" -Category InvalidArgument)
@@ -6914,11 +6947,16 @@ function Merge-Ticket
     }
 
     $branch = $branchResult.Lines[0].Trim()
+    $sourceHead = Get-IpeHead -Worktree $sourceTree
+    $integrationTip = Get-IpeHead -Worktree $integrationTree
+    $gateLine = if ($config.Review.PolicyRoot)
+    {
+        $gate = Test-ReviewGate -ReviewDir $ReviewDir -Worktree $sourceTree -Base $integrationTip -Head $sourceHead -Id $Id -Checkpoint ticket -ConfigPath $config.ConfigPath -FollowUpTicket $FollowUpTicket
+        $gate.Report
+    }
+    elseif ($ReviewDir) { Test-IpeReviewGate -ReviewDir (Get-IpeNormalPath $ReviewDir) -FollowUpTicket $FollowUpTicket -SourceTree $sourceTree -IntegrationTip $integrationTip -SourceHead $sourceHead -ReviewCleanMerges:$config.Review.ReviewCleanMerges }
     if ($FastForwardOnly)
     {
-        $sourceHead = Get-IpeHead -Worktree $sourceTree
-        $integrationTip = Get-IpeHead -Worktree $integrationTree
-        $gateLine = if ($ReviewDir) { Test-IpeReviewGate -ReviewDir (Get-IpeNormalPath $ReviewDir) -FollowUpTicket $FollowUpTicket -SourceTree $sourceTree -IntegrationTip $integrationTip -SourceHead $sourceHead -ReviewCleanMerges:$config.Review.ReviewCleanMerges } else { $null }
         $fastForwardArguments = @{ Integration = $integrationTree; Source = $sourceTree; Branch = $branch; Id = $Id; Config = $config; Drive = $Drive }
         if ($PSCmdlet.ParameterSetName -eq 'Feature')
         {
@@ -6929,7 +6967,7 @@ function Merge-Ticket
             $fastForwardArguments.SpecDir = $specDirectory
         }
 
-        $fastForward = Invoke-IpeFastForwardMerge @fastForwardArguments
+        $fastForward = Invoke-IpeFastForwardMerge @fastForwardArguments -AuthorizedBase $integrationTip -AuthorizedHead $sourceHead
         if ($gateLine)
         {
             $fastForward.Report = [string[]](@($gateLine) + @($fastForward.Report))
@@ -6938,11 +6976,8 @@ function Merge-Ticket
         return $fastForward
     }
 
-    $sourceHead = Get-IpeHead -Worktree $sourceTree
     $sourceShort = Get-IpeHead -Worktree $sourceTree -Short
     $mergeHead = Get-IpeMergeHead -Worktree $integrationTree
-    $integrationTip = Get-IpeHead -Worktree $integrationTree
-    $gateLine = if ($ReviewDir) { Test-IpeReviewGate -ReviewDir (Get-IpeNormalPath $ReviewDir) -FollowUpTicket $FollowUpTicket -SourceTree $sourceTree -IntegrationTip $integrationTip -SourceHead $sourceHead -ReviewCleanMerges:$config.Review.ReviewCleanMerges } else { $null }
     $gitSeconds = $config.Timeouts.GitSeconds
     $report = [System.Collections.Generic.List[string]]::new()
     if ($gateLine)
@@ -6991,7 +7026,13 @@ function Merge-Ticket
         }
 
         $preTip = Get-IpeHead -Worktree $integrationTree
-        $merge = Invoke-Git -Worktree $integrationTree -Arguments @('merge', '--no-ff', '--no-commit', $branch) -AllowExitCodes @(0, 1, 2, 128) -TimeoutSeconds $gitSeconds
+        $mergeTarget = if ($config.Review.PolicyRoot)
+        {
+            if ($preTip -cne $integrationTip -or (Get-IpeHead -Worktree $sourceTree) -cne $sourceHead) { throw (New-IpeErrorRecord -ErrorId Ipe.ReviewGateInvalid -Message 'Merge pins moved after authorization') }
+            $sourceHead
+        }
+        else { $branch }
+        $merge = Invoke-Git -Worktree $integrationTree -Arguments @('merge', '--no-ff', '--no-commit', $mergeTarget) -AllowExitCodes @(0, 1, 2, 128) -TimeoutSeconds $gitSeconds
         $mergeHead = Get-IpeMergeHead -Worktree $integrationTree
         if ($merge.ExitCode -ne 0)
         {
@@ -7016,6 +7057,12 @@ function Merge-Ticket
         }
 
         $report.Add("merging $branch at $sourceShort into $integrationTree at $(Get-IpeShortSha -Worktree $integrationTree -Revision $preTip) (no commit yet)")
+    }
+
+    if ($config.Review.PolicyRoot -and ($preTip -cne $integrationTip -or $mergeHead -cne $sourceHead -or (Invoke-Git -Worktree $integrationTree -Arguments @('write-tree')).Lines[0] -ne $gate.Tree))
+    {
+        if (!$Continue) { [void](Undo-IpeMerge -Worktree $integrationTree -PreTip $preTip) }
+        throw (New-IpeErrorRecord -ErrorId 'Ipe.ReviewGateInvalid' -Message 'Staged merge differs from the reviewed candidate; review the resolution on the source branch.')
     }
 
     # Validate every active/control record against the staged merged tree before any slow check runs.
@@ -9421,6 +9468,9 @@ function Add-IpeDeferredFindings
     return $added
 }
 
+. (Join-Path $PSScriptRoot 'SpecGate.ps1')
+. (Join-Path $PSScriptRoot 'SpecPolicyGate.ps1')
+
 function Export-ReviewFindings
 {
     [CmdletBinding()]
@@ -9430,11 +9480,17 @@ function Export-ReviewFindings
         [switch]$IncludeDropped,
         [string]$Ticket,
         [string]$DeferredFile,
+        [switch]$V2Audit,
         [string]$ConfigPath
     )
 
     Assert-IpeAbsolutePath -Path $RunDir -Name 'RunDir'
     Assert-IpeAbsolutePath -Path $Out -Name 'Out'
+    if ($V2Audit -or (Test-Path -LiteralPath (Join-Path $RunDir 'spec-receipt.json')) -or (Test-Path -LiteralPath (Join-Path $RunDir 'repair-v2.json')))
+    {
+        if ($DeferredFile -or $IncludeDropped) { throw 'V2 exports use the run advisory backlog, not legacy exporter options' }
+        return Export-IpeSpecRound $RunDir $Out $Ticket
+    }
     if ([bool]$Ticket -ne [bool]$DeferredFile)
     {
         throw (New-IpeErrorRecord -ErrorId 'Ipe.BadArguments' -Message '-Ticket and -DeferredFile go together: pass both to append deferred findings, or neither' -Category InvalidArgument)
@@ -9942,16 +9998,17 @@ function Get-IpeReviewAngles
 
 function Install-IpeReviewAssets
 {
-    # Copies every shipped recipe and both step agents into the Kiro home when missing or different.
-    param([Parameter(Mandatory)][string]$SkillDir, [Parameter(Mandatory)][string]$KiroHome)
+    param([Parameter(Mandatory)][string]$SkillDir, [Parameter(Mandatory)][string]$KiroHome, [switch]$SpecReview)
 
     $pairs = [System.Collections.Generic.List[object]]::new()
     foreach ($file in @(Get-ChildItem -LiteralPath (Join-Path $SkillDir 'assets\workflows') -Filter '*.workflow.json' -File | Sort-Object Name))
     {
+        if ($SpecReview -and $file.Name -notin 'spec-review-single.workflow.json','spec-review-dual.workflow.json') { continue }
         $pairs.Add(@($file.FullName, (Join-Path $KiroHome 'workflows' $file.Name)))
     }
 
-    foreach ($name in $script:ReviewAgentFiles)
+    $agents = if ($SpecReview) { 'spec-review-worker.json' } else { $script:ReviewAgentFiles }
+    foreach ($name in $agents)
     {
         $pairs.Add(@((Join-Path $SkillDir 'assets\agents' $name), (Join-Path $KiroHome 'agents' $name)))
     }
@@ -9963,7 +10020,7 @@ function Install-IpeReviewAssets
         $target = $pair[1]
         if (-not (Test-Path -LiteralPath $source -PathType Leaf))
         {
-            throw (New-IpeErrorRecord -ErrorId 'Ipe.BadArguments' -Message "the code-review skill has no $source" -Category ObjectNotFound)
+            throw (New-IpeErrorRecord -ErrorId 'Ipe.BadArguments' -Message "the review skill has no $source" -Category ObjectNotFound)
         }
 
         if ((Test-Path -LiteralPath $target -PathType Leaf) -and (Get-FileHash -LiteralPath $source).Hash -eq (Get-FileHash -LiteralPath $target).Hash)
@@ -10143,12 +10200,18 @@ function Get-IpeReviewReceipt
     }
 }
 
+. (Join-Path $PSScriptRoot 'SpecRouting.ps1')
+
 function Invoke-IpeReviewResume
 {
     param([Parameter(Mandatory)][string]$RunDir, [Parameter(Mandatory)][string]$SkillDir, [Parameter(Mandatory)][string]$KiroHome)
 
     Assert-IpeAbsolutePath -Path $RunDir -Name 'ResumeRunDir'
     $RunDir = Get-IpeNormalPath $RunDir
+    if (Test-Path -LiteralPath (Join-Path $RunDir 'spec-receipt.json'))
+    {
+        return Resume-IpeSpecReview $RunDir $SkillDir $KiroHome
+    }
     $launchPath = Join-Path $RunDir 'launch.json'
     if (-not (Test-Path -LiteralPath $launchPath -PathType Leaf))
     {
@@ -10365,6 +10428,14 @@ function Prepare-Review
         [Parameter(Mandatory, ParameterSetName = 'Full')][string]$Head,
         [Parameter(Mandatory, ParameterSetName = 'Full')][string]$Label,
         [Parameter(Mandatory, ParameterSetName = 'Full')][string]$Scope,
+        [Parameter(ParameterSetName = 'Full')][ValidateSet('ticket','sensitive','integration','foundation','none','audit')][string]$Profile,
+        [Parameter(ParameterSetName = 'Full')][string]$PolicyPath,
+        [Parameter(ParameterSetName = 'Full')][string]$Reason,
+        [Parameter(ParameterSetName = 'Full')][string[]]$AdditionalTickets = @(),
+        [Parameter(ParameterSetName = 'Full')][string[]]$Decisions = @(),
+        [Parameter(ParameterSetName = 'Full')][string[]]$Downstream = @(),
+        [Parameter(ParameterSetName = 'Full')][string[]]$Standards = @(),
+        [Parameter(ParameterSetName = 'Full')][string]$Tooling,
         [Parameter(ParameterSetName = 'Full')][string]$Level = 'medium',
         [Parameter(ParameterSetName = 'Full')][string]$VerifyPolicy,
         [Parameter(ParameterSetName = 'Full')][string]$FindingsCap = 'all',
@@ -10391,15 +10462,25 @@ function Prepare-Review
     )
 
     $userHome = Get-IpeNormalPath ([System.Environment]::GetFolderPath('UserProfile'))
+    $specMode = if ($ResumeRunDir) { Test-Path -LiteralPath (Join-Path $ResumeRunDir 'spec-receipt.json') } else { $Profile -and $Profile -ne 'audit' }
+    if ($ResumeRunDir -and $specMode -and ($ConfigPath -or $PSBoundParameters.ContainsKey('ReviewFilterSeconds'))) { throw 'V2 resume reuses the pinned configuration and has no filter override' }
+    if (!$ResumeRunDir)
+    {
+        $incompatible = if ($specMode) { 'Level','VerifyPolicy','FindingsCap','Exclude','PriorRunDir','Full','ReviewFilterSeconds' }
+            else { 'PolicyPath','Reason','AdditionalTickets','Decisions','Downstream','Standards','Tooling' }
+        foreach ($key in $incompatible) { if ($PSBoundParameters.ContainsKey($key)) { throw "-$key is incompatible with this review route" } }
+        if ($Profile -eq 'audit' -and $PriorRunDir) { throw 'Use the existing repair entry point without -Profile' }
+    }
     if (-not $SkillDir)
     {
-        $SkillDir = Get-IpeNormalPath (Join-Path $script:ModuleRoot '..\..\code-review')
+        $provider = if ($specMode) { 'spec-review' } else { 'code-review' }
+        $SkillDir = Get-IpeNormalPath (Join-Path $script:ModuleRoot "..\..\$provider")
     }
 
     Assert-IpeAbsolutePath -Path $SkillDir -Name 'SkillDir'
     $SkillDir = Get-IpeNormalPath $SkillDir
-    if (-not (Test-Path -LiteralPath (Join-Path $SkillDir 'references\angles\a-line-scan.md') -PathType Leaf) -or
-        -not (Test-Path -LiteralPath (Join-Path $SkillDir 'assets\workflows\code-review-8.workflow.json') -PathType Leaf))
+    if (!$specMode -and (!(Test-Path -LiteralPath (Join-Path $SkillDir 'references\angles\a-line-scan.md') -PathType Leaf) -or
+        !(Test-Path -LiteralPath (Join-Path $SkillDir 'assets\workflows\code-review-8.workflow.json') -PathType Leaf)))
     {
         throw (New-IpeErrorRecord -ErrorId 'Ipe.BadArguments' -Message "-SkillDir $SkillDir is not the code-review skill (needs references\angles\a-line-scan.md and assets\workflows\code-review-8.workflow.json)" -Category InvalidArgument)
     }
@@ -10544,6 +10625,19 @@ function Prepare-Review
         $warnings.Add("note: no model (pass -Model or add a 'Model: <model id>' line to the rules file); the call has no modelId")
     }
 
+    if ($specMode)
+    {
+        $request = @{
+            Worktree = $Worktree; Base = $baseSha; Head = $headSha; Label = $Label; Scope = $Scope
+            Kind = $Profile.ToLowerInvariant(); PolicyPath = $PolicyPath; Reason = $Reason; Model = $modelId
+            SkillDir = $SkillDir; KiroHome = $KiroHome; StateRoot = $StateRoot; Config = $config; ConfigPath = $ConfigPath
+            Inputs = [ordered]@{ spec = $Spec; tickets = @($Ticket) + $AdditionalTickets; decisions = $Decisions
+                impact_note = $ImpactNote; evidence = $Evidence; standards = $Standards; tooling = $Tooling; downstream = $Downstream }
+            Rules = $Rules
+        }
+        return New-IpeSpecReview @request
+    }
+
     # Repair scope: which changed files lie outside the reviewed diff, and whether the base moved beneath the review.
     $outside = [string[]]@()
     $reviewedFiles = [string[]]@()
@@ -10552,17 +10646,29 @@ function Prepare-Review
     $mergedTip = $null
     $foreignMerges = [System.Collections.Generic.List[string]]::new()
     $escalationDetail = $null
+    $v2Repair = $null
     if ($isRepair)
     {
         $PriorRunDir = Get-IpeNormalPath $PriorRunDir
         $priorParamsPath = Join-Path $PriorRunDir 'params.json'
-        if (-not (Test-Path -LiteralPath $priorParamsPath -PathType Leaf))
+        $priorGate = [IO.Path]::ChangeExtension($PriorReport,'gate.json')
+        if ((Test-Path -LiteralPath (Join-Path $PriorRunDir 'spec-receipt.json')) -or (Test-Path -LiteralPath (Join-Path $PriorRunDir 'repair-v2.json')) -or
+            ((Test-Path -LiteralPath $priorGate) -and (Read-IpeV2Json $priorGate).version -eq 2))
+        {
+            $v2Repair = Get-IpeRepairBinding $PriorRunDir $PriorReport $Worktree $baseSha $FindingIds $Evidence $config
+            $priorParams = [pscustomobject]@{ reviewed_files = $v2Repair.reviewed_files; head_sha = $baseSha }
+            $excludes = @()
+        }
+        elseif (-not (Test-Path -LiteralPath $priorParamsPath -PathType Leaf))
         {
             throw (New-IpeErrorRecord -ErrorId 'Ipe.ReviewRunInvalid' -Message "$PriorRunDir has no params.json; a bounded repair needs a complete prior review receipt" -Category ObjectNotFound)
         }
 
-        $priorParams = Read-IpeJsonFile -Path $priorParamsPath -ErrorId 'Ipe.ReviewRunInvalid'
-        $priorReceipt = Get-IpeReviewReceipt -PriorRunDir $PriorRunDir -PriorReport $PriorReport -Params $priorParams -Worktree $Worktree
+        else
+        {
+            $priorParams = Read-IpeJsonFile -Path $priorParamsPath -ErrorId 'Ipe.ReviewRunInvalid'
+            $priorReceipt = Get-IpeReviewReceipt -PriorRunDir $PriorRunDir -PriorReport $PriorReport -Params $priorParams -Worktree $Worktree
+        }
         $priorReviewed = Get-IpeJsonValue $priorParams 'reviewed_files'
         if ($null -ne $priorReviewed)
         {
@@ -10681,7 +10787,7 @@ function Prepare-Review
     }
 
     # An escalated repair gets the full review and the bounded review of its IDs, so -Full prepares both runs.
-    $passes = [string[]]@(if (-not $isRepair) { 'full' } elseif ($Full) { 'full'; 'bounded' } else { 'bounded' })
+    $passes = [string[]]@(if (-not $isRepair) { 'full' } elseif ($Full -and !$v2Repair) { 'full'; 'bounded' } else { 'bounded' })
     if ($passes -contains 'bounded')
     {
         if (-not $repoMatchesHead)
@@ -10768,8 +10874,15 @@ function Prepare-Review
                 $assignment.Add('')
                 $assignment.Add('## Gate')
                 $assignment.Add('')
-                $assignment.Add("- An ID is RESOLVED when the repair removes its failure, or, for an ID the implementer left unfixed, when the disposition in the evidence (the handoff's Dispositions section) holds against the code; a disposition that does not hold is OPEN.")
-                $assignment.Add("- Give every new finding id (unique, for example R1), file, line, summary, failure_scenario, evidence, category (a slug from $SkillDir\references\output.md) and verdict (CONFIRMED or PLAUSIBLE). Export-ReviewFindings gates new findings by category and verdict, as it gates a full review's.")
+                if ($v2Repair)
+                {
+                    $assignment.Add('V2: only a demonstrated fix closes a blocker. Include the exact binding object from repair-v2.json in repair-result.json. Review focused evidence and give negativeControlEvidence. Use the v2 finding schema in repair-review.md.')
+                    foreach ($original in $v2Repair.reports) { $assignment.Add("- Original finding report: $($original.path)") }
+                    $v2Repair.binding = [ordered]@{ attempt = [guid]::NewGuid().ToString('N'); base_sha = $baseSha; head_sha = $headSha; patch_sha256 = $patchHash }
+                    Write-IpeReviewFile (Join-Path $runDir 'repair-v2.json') ($v2Repair | ConvertTo-Json -Depth 8)
+                }
+                else { $assignment.Add("- An ID is RESOLVED when the repair removes its failure, or, for an ID the implementer left unfixed, when the disposition in the evidence (the handoff's Dispositions section) holds against the code; a disposition that does not hold is OPEN.") }
+                if (!$v2Repair) { $assignment.Add("- Give every new finding id (unique, for example R1), file, line, summary, failure_scenario, evidence, category (a slug from $SkillDir\references\output.md) and verdict (CONFIRMED or PLAUSIBLE). Export-ReviewFindings gates new findings by category and verdict, as it gates a full review's.") }
                 if ($extraInstructions.Count -gt 0)
                 {
                     $assignment.Add('')
@@ -11033,6 +11146,7 @@ function Prepare-Review
     $report.Add("copied=$(if ($copied.Count -gt 0) { $copied -join ', ' } else { '(none)' })")
     $report.Add("repo_matches_head=$($repoMatchesHead.ToString().ToLowerInvariant())")
     $report.Add("escalation=$(if ($Escalation) { "${Escalation}: $escalationDetail" } else { 'none' })")
+    if ($v2Repair -and $Full) { $report.Add('V2: also prepare a fresh profile review of the full candidate (sensitive for a new public seam); export the bounded round first.') }
     foreach ($foreignMerge in $foreignMerges)
     {
         $report.Add("note: $foreignMerge")
@@ -11593,6 +11707,8 @@ Export-ModuleMember -Function @(
     'Search-Worktree'
     'Edit-File'
     'Get-RunSummary'
+    'Add-RunMetric'
+    'Export-RunReport'
     'Use-Drive'
     'Use-Sql'
     'Stop-TestHosts'
@@ -11618,6 +11734,7 @@ Export-ModuleMember -Function @(
     'Get-StateCard'
     'Write-CompactionNote'
     'Export-ReviewFindings'
+    'Test-ReviewGate'
     'Prepare-Review'
     'ReviewBundle'
 )

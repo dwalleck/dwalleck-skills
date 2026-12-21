@@ -1,20 +1,22 @@
 flowchart TD
-    A[Start: verify tracker, authorized scope and tools] --> B[Pin integration base and candidate trees]
-    B --> C[Read tickets and select foundation wave]
-    C --> D[Recompute frontier]
-    D --> E[Implement one ticket in a worktree]
-    E --> F[Record change-impact note and focused evidence]
-    F --> G[Independent code-review-8 review]
-    G --> H{Blocking finding?}
-    H -->|yes| I[Repair shared cause in bounded batch]
-    I --> G
-    H -->|no| J[Reserve verification window]
-    J --> K[Full check and Save-VerificationEvidence]
-    K --> L{Mutation records and pins valid?}
-    L -->|no| I
-    L -->|yes| M[Merge pinned candidate]
-    M --> N[Reconcile tracker, ownership, evidence and joint acceptance]
-    N --> D
-    D --> O{Authorized scope complete?}
-    O -->|no| E
-    O -->|yes| P[Final reconciliation and handoff]
+    A[Pin tracker, scope, policy, budget and base] --> B[Claim eligible ticket in isolated worktree]
+    B --> C[Impact note, implementation and focused proof]
+    C --> D{Reconcile committed risk}
+    D -->|Approved none| E[Validate exemption receipt]
+    D -->|Ticket or sensitive| F[Run assigned axes and export]
+    F --> G{Open obligations?}
+    G -->|Yes| H[Decide or batch fixes and bounded checks]
+    H -->|Escalated| F
+    H -->|Replay| G
+    G -->|No| I[Reserve window and sync]
+    E --> I
+    I -->|Changed pins| C
+    I -->|Covered| J[Full check, archive evidence and gate]
+    J -->|Pass| K[Merge and resolve]
+    K --> L{Foundation decision due?}
+    L -->|Yes| M[Record skip or pass downstream gate]
+    M --> N{Scoped work complete?}
+    L -->|No| N
+    N -->|No| B
+    N -->|Yes| O[Final coverage, acceptance and release gate]
+    O -->|Pass| P[PR readiness or request main approval]

@@ -1,0 +1,54 @@
+{
+  "clean": {
+    "version": 2, "assignment_id": "run-7-final", "attempt_id": "first", "profile": "integration",
+    "candidate": {
+      "base_sha": "1111111111111111111111111111111111111111",
+      "head_sha": "2222222222222222222222222222222222222222",
+      "tree_sha": "3333333333333333333333333333333333333333",
+      "patch_sha256": "4444444444444444444444444444444444444444444444444444444444444444"
+    },
+    "axis": "spec", "status": "complete", "reason": "", "findings": []
+  },
+  "defect": {
+    "version": 2, "assignment_id": "run-7-final", "attempt_id": "first", "profile": "integration",
+    "candidate": {
+      "base_sha": "1111111111111111111111111111111111111111",
+      "head_sha": "2222222222222222222222222222222222222222",
+      "tree_sha": "3333333333333333333333333333333333333333",
+      "patch_sha256": "4444444444444444444444444444444444444444444444444444444444444444"
+    },
+    "axis": "spec", "status": "complete", "reason": "",
+    "findings": [{"category":"acceptance","verdict":"CONFIRMED","location":"Prices.cs:42","requirement":"AC-3 rejects negative prices","scenario":"Saving -1 succeeds.","evidence":"The guard checks price == 0, then calls Save."}]
+  },
+  "smell": {
+    "version": 2, "assignment_id": "run-7-final", "attempt_id": "first", "profile": "integration",
+    "candidate": {
+      "base_sha": "1111111111111111111111111111111111111111",
+      "head_sha": "2222222222222222222222222222222222222222",
+      "tree_sha": "3333333333333333333333333333333333333333",
+      "patch_sha256": "4444444444444444444444444444444444444444444444444444444444444444"
+    },
+    "axis": "standards", "status": "complete", "reason": "",
+    "findings": [{"category":"smell","verdict":"ADVISORY","location":"Prices.cs:39","requirement":"possible mysterious name","scenario":"A maintainer must trace t to distinguish tax from total.","evidence":"The new variable is called `t` in `var t = subtotal + tax;`."}]
+  },
+  "incomplete": {
+    "version": 2, "assignment_id": "run-7-final", "attempt_id": "first", "profile": "integration",
+    "candidate": {
+      "base_sha": "1111111111111111111111111111111111111111",
+      "head_sha": "2222222222222222222222222222222222222222",
+      "tree_sha": "3333333333333333333333333333333333333333",
+      "patch_sha256": "4444444444444444444444444444444444444444444444444444444444444444"
+    },
+    "axis": "standards", "status": "incomplete", "reason": "Missing tooling note", "findings": []
+  },
+  "mismatched": {
+    "version": 2, "assignment_id": "run-7-final", "attempt_id": "first", "profile": "integration",
+    "candidate": {
+      "base_sha": "1111111111111111111111111111111111111111",
+      "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "tree_sha": "3333333333333333333333333333333333333333",
+      "patch_sha256": "4444444444444444444444444444444444444444444444444444444444444444"
+    },
+    "axis": "spec", "status": "complete", "reason": "", "findings": []
+  }
+}

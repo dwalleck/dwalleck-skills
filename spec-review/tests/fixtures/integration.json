@@ -1,0 +1,24 @@
+{
+  "version": 2,
+  "assignment_id": "run-7-final",
+  "attempt_id": "first",
+  "profile": "integration",
+  "required_axes": ["spec", "standards"],
+  "assigned_axes": ["spec", "standards"],
+  "candidate": {
+    "base_sha": "1111111111111111111111111111111111111111",
+    "head_sha": "2222222222222222222222222222222222222222",
+    "tree_sha": "3333333333333333333333333333333333333333",
+    "patch_sha256": "4444444444444444444444444444444444444444444444444444444444444444"
+  },
+  "scope": "All price validation tickets",
+  "repo_dir": "/example/prices",
+  "patch_path": "/example/review/change.patch",
+  "spec": "/example/spec.md",
+  "tickets": ["/example/01.md"],
+  "decisions": [],
+  "impact_note": "/example/impact.md",
+  "evidence": ["/example/focused.log"],
+  "standards": ["/example/CONTRIBUTING.md"],
+  "tooling": "/example/analyzers.md"
+}

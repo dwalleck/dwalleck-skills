@@ -515,7 +515,8 @@ function Test-StateCardHookFilesParseAndRunQuietlyForAnUnregisteredSession
             $resolved = $command.Replace('<repo-toolkit scripts dir>', $script:ScriptsRoot)
             $tokens = @([regex]::Matches($resolved, '"[^"]*"|\S+') | ForEach-Object { $_.Value.Trim('"') })
             Assert-Equal 'pwsh' $tokens[0]
-            Assert-Equal $script:IpeEntryPath $tokens[3]
+            # The hook template is Windows-formatted; compare the resolved filesystem path on either host.
+            Assert-Equal $script:IpeEntryPath (Convert-Path -LiteralPath $tokens[3])
             $stdin = '{"hook_event_name":"' + $hook.trigger + '","session_id":"' + $script:CardUnregistered + '","reason":"auto"}'
             Use-TestEnvironment -Variables (Get-TestCardEnvironment -Registry $registry) -ScriptBlock {
                 $out = @($stdin | & $script:PwshPath @($tokens | Select-Object -Skip 1))

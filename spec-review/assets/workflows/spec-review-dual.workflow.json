@@ -1,0 +1,29 @@
+{
+  "name": "spec-review-dual",
+  "description": "Two independent specification axes, with a separate result per worker.",
+  "inputs": { "skill_dir": "string", "run_dir": "string", "axis": "string", "second_axis": "string" },
+  "injectOriginalUserRequest": false,
+  "steps": [
+    {
+      "type": "parallel",
+      "id": "review",
+      "joinPolicy": "allSettled",
+      "branches": [
+        {
+          "type": "step",
+          "id": "primary",
+          "agent": "spec-review-worker",
+          "prompt": "Read {{skill_dir}}/references/worker.md and {{run_dir}}/assignment.json. Follow only the {{axis}} axis in {{skill_dir}}/references/axes.md. Write only {{run_dir}}/result-{{axis}}.json. End with the axis and status.",
+          "artifacts": { "primary_result": "{{run_dir}}/result-{{axis}}.json" }
+        },
+        {
+          "type": "step",
+          "id": "secondary",
+          "agent": "spec-review-worker",
+          "prompt": "Read {{skill_dir}}/references/worker.md and {{run_dir}}/assignment.json. Follow only the {{second_axis}} axis in {{skill_dir}}/references/axes.md. Write only {{run_dir}}/result-{{second_axis}}.json. End with the axis and status.",
+          "artifacts": { "secondary_result": "{{run_dir}}/result-{{second_axis}}.json" }
+        }
+      ]
+    }
+  ]
+}

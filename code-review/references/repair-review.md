@@ -51,6 +51,10 @@ Return one object per assignment, for example:
 }
 ```
 
+## V2 assignments
+
+When the assignment says `V2`, read `repair-v2.json` beside it. Copy its `binding` object unchanged to the result alongside `checks`, `regressionEvidence` and `findings`. Use the exact case-sensitive IDs, including the round and axis. Read each original finding report listed in the assignment. Check focused evidence and return a nonempty `negativeControlEvidence` string describing the negative control and its observed result, or why no control applies. Only a demonstrated fix closes a blocker. Without proof, report `OPEN` or `UNCERTAIN`. User dispositions are handled outside this worker. New findings contain nonempty string `location`, `requirement`, `scenario`, `evidence`, `category` (correctness, acceptance, scope, risk or evidence) and `verdict` (CONFIRMED or PLAUSIBLE). The exporter assigns IDs. Escalated v2 coverage comes from a separately prepared specification profile, never an automatic finder audit.
+
 ## Reconcile
 
 Require exactly one evidenced verdict per assigned ID, explicit regression evidence, and a findings array, including `[]`

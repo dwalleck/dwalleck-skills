@@ -10,7 +10,7 @@ These terms describe an implementation run, not the product being built. The [sk
 
 **Foundation ticket**: An early prerequisite for several later tickets. It is a run role, not a tracker type, priority, or permanent label.
 
-**Foundation wave**: The fixed set of foundation tickets selected at run start. It determines when the cross-ticket foundation review is due.
+**Foundation wave**: The fixed set of foundation tickets selected at run start. It determines when root must decide whether downstream work needs a foundation gate. Hold affected consumers until the decision and any required gate pass.
 
 **Foundation review**: An independent review of interactions among foundation tickets, including shared formats, contracts, and decisions.
 
@@ -40,15 +40,25 @@ pointer for resumption, not durable product knowledge and not a substitute for a
 
 ## Review and acceptance
 
+**Review route**: The run's pinned rules for preparing and enforcing reviews. Legacy uses v1 gate files. V2 uses an independently configured coordinator policy and replays pinned evidence.
+
+**Profile**: Required review coverage at a checkpoint. `ticket`, `sensitive`, `foundation` and `integration` have distinct [axes](../spec-review/README.md#assignment). An explicit audit supplements rather than replaces them.
+
+**Exemption**: A `none` decision validated against the full candidate and permitted paths. It waives reviewer dispatch, not focused proof, verification or authorization.
+
+**Attempt**: One execution, including a failed or cancelled one. Resume preserves its billing identity; a paid retry gets a distinct ID. A review round is a numbered export that can retain axes from earlier attempts.
+
+**Budget hold**: A coordinator stop on new paid dispatch for one run. Unknown charges are not zero. Neither a hold nor a warning changes required coverage.
+
 **Gate**: A condition required before a transition, such as focused checks before review or a full check before merge.
 
 **Verdict**: A reviewer's assessment of evidence for a finding or repair. A confirmed finding is not automatically a blocker.
 
-**Disposition**: The orchestrator's policy decision about what a finding requires, such as a repair, follow-up, or user decision.
+**Disposition**: A documented resolution of a decision finding. In v2, `dispose` cannot waive a technical blocker. `promote` makes a concern blocking. Each decision takes effect after its recorded round.
 
 **Repair batch**: A set of fixes reviewed against the last reviewed revision and the original finding IDs.
 
-**Escalation condition**: One of the three reasons a repair gets a full review instead of only the bounded repair review: files outside the previously reviewed diff's file set, a new public seam, or a base or integration change beneath the review. Root records which one applied.
+**Escalation condition**: One of the three reasons a repair needs fresh full-range coverage in addition to bounded checks: files outside the previously reviewed diff's file set, a new public seam, or a base or integration change beneath the review. Root records which one applied.
 
 **Convergence**: The point at which every blocker has an independently verified resolution and no new blocker remains. Required follow-ups and verification still apply.
 

@@ -1,252 +1,121 @@
 # Baseline rules
 
-Rules version: 2.6
+Rules version: 3.0
 Model: <model id>
+Review route: v2
 
-Start every run's rules file from these, then add the run's concrete commands, build slots, hosts and paths. Each
-line came from a retro of an earlier run. The rules file is the single source of truth for the run.
+Root copies this file beside the ledger. Fill in the model, concrete commands, trusted toolkit/config paths, build slots, shared lock and lease protocol, hosts, run directory, tracker lookup, decision log and budget. Resolve skill-relative links to installed absolute paths in the copy. Map stack skills to their triggers, including test quality, test running, diagnostics and performance. Workers follow the run copy.
 
 ## Model
 
-- Root passes the `Model:` value above as `modelId` on every `run_workflow` launch: implementers, mergers, ticket,
-  cross-ticket and final reviews, and investigations. A recipe without per-step models uses the launch `modelId` for
-  every step.
-- A resumed root whose default model differs keeps launching with the `Model:` value. Only a rules-file edit changes it.
+Root sets `modelId` from `Model:` on every `run_workflow` launch, including reviews, investigations and mergers. Use `-Rules` with the pinned rules snapshot for review preparation. Verify the prepared model before dispatch. A resumed root keeps the recorded model, not its own default.
 
 ## Tracker and scope
 
-- Root records the tracker location, read command, run identity, authorized scope, integration branch and exact base
-  revision before dispatch. Every worker reads the current ticket from that pinned location and stops if the tracker is
-  unavailable or inconsistent.
-- Root owns claims, release, evidence notes and closure. A dependency outside authorized scope can block work but does
-  not authorize implementation. The tracker decides ownership and closure; the ledger records execution checkpoints.
-- After each merge and on resume, root recomputes the frontier from the scoped ticket graph. A ticket is eligible only
-  when it is in scope, unclaimed, and all blocking tickets are resolved or explicitly waived by the user.
-- Root names the fixed foundation wave at run start: the earliest resolved prerequisites that block the most scoped
-  tickets. Sharing a downstream ticket alone does not make two tickets foundation work. Review foundation interactions
-  after the wave merges.
-
-## Pins and impact
-
-- Record the integration base, candidate branch, candidate HEAD, source tree, reviewed base and reviewed head as full
-  commit IDs. A branch name, moving worktree, or uncommitted tree cannot satisfy an exact-pin gate.
-- Before editing, the implementer writes a change-impact note naming affected callers, interfaces, existing tests,
-  compatibility risks, and the focused evidence that will prove the change. Reviewers challenge the note; it never
-  narrows review scope.
-- When several findings share a cause, repair the cause once and re-check every affected finding. Do not tailor a patch
-  to one example or silently expand scope. After two unsuccessful repair rounds, pause for reassessment.
+- Pin run ID, tracker identity and read command, authorized spec and tickets, decisions, integration branch and full base before dispatch. Stop if the authoritative tracker is unavailable or inconsistent. Root owns claims, release, evidence and closure; the ledger records execution, not tracker authority.
+- Recompute the frontier after each merge and on resume. Require in-scope, unclaimed work, all blockers resolved or explicitly waived by the user, and applicable foundation holds released. An external blocker grants no implementation authority.
+- At start name the fixed prerequisite wave and downstream IDs, or record why there is none. Look for early prerequisites with the most dependents. A common downstream ticket alone does not establish a shared foundation. Reserve the dependency holds now, not after dispatch.
 
 ## Rules file
 
-- The rules file is the single source of truth. Prompts point to it and add only the ticket's facts; a prompt that
-  needs a different behaviour changes the rules file (with a dated log entry) instead of saying it in the prompt.
-- Give the rules file a version line, bumped on every edit. Agents re-read it before reporting and name the version
-  they followed.
-- Every rule names the command, script or check that carries it out. A rule nobody can run is a wish. Name a toolkit
-  command and point to `ipe.ps1 help <Command>` for its parameters instead of restating them.
+- Bump `Rules version:` on every edit and log date, reason and decision separately. Preserve prior snapshots. Read the current rules before reporting and name the version followed. Prompts supply facts, not exceptions. Turn a twice-broken rule into a mechanical check.
+- Root alone records numbered user decisions. A proposed change in scope, meaning, model, review policy or budget is not approval. Record the answer and affected work before continuing. Keep policy and evidence separate.
 
 ## Toolkit
 
-- Build, test, check, commit and merge only through `.kiro\skills\repo-toolkit\scripts\ipe.ps1`, the repo-toolkit
-  skill (see [repo-toolkit scripts/README.md](../repo-toolkit/scripts/README.md)), which must be installed beside
-  implement-spec. The repo's `.kiro/repo-toolkit.psd1` (the old name `.kiro/implement-spec.psd1` is still read)
-  configures it, plus its `.local.psd1` overlay for machine values. When it lacks a job, add the job to the toolkit
-  instead of writing a one-off script.
-- Commit only with `Commit-Change`.
-- Search worktrees and paths outside the workspace with `Search-Worktree`.
+- Build, test, check, commit and merge through the installed sibling repo-toolkit's `scripts/ipe.ps1`. Use `ipe.ps1 help <Command>` and the [scripts reference](../repo-toolkit/scripts/README.md). Use the pinned `.kiro/repo-toolkit.psd1` (legacy `.kiro/implement-spec.psd1`) and machine `.local.psd1` overlay or approved run-specific config. Use `Search-Worktree` outside the workspace and `Commit-Change` for commits. Add missing operations to the toolkit rather than inventing one-off alternatives.
+- Respect run and cross-run resource holders. Acquire the named build slot, host and device leases under the recorded protocol before use. Record owner and expiry, release at safe points, and confirm abandoned ownership before reassignment. A verification reservation is not a resource lease.
+
+## Pins and impact
+
+- Record worktree, branch, full base and HEAD commit IDs and Git tree hash at every gate. A moving branch, uncommitted tree or investigation is not proof.
+- Before editing, write a change-impact note: callers, interfaces, existing tests, compatibility risks and focused proof. Challenge the note against the actual diff; it is not a scope limit. Implement one behavior at a time through public seams with TDD. Keep mutation and focused proof tied to HEAD.
 
 ## Checks
 
-- A failure in a test the diff does not touch: rerun that test alone, record both results and the load, and add it to
-  the run's known-intermittent list (`Invoke-Focused`, or `Repeat-Tests` to rerun it several times). Rerun the full
-  check only when the focused rerun fails too.
-- One full check per verified state; a second only after a failure.
-- `READY FOR REVIEW` is the focused-check gate: the ticket HEAD is committed, focused tests and checks pass, and the current handoff records the exact base, candidate HEAD and source-tree pins. Do not run `Sync-Integration` or `Invoke-FullCheck` before independent review.
-- After the final ticket-review or repair round, inside the reserved verification window, the implementer synchronizes the current integration tip and runs `Invoke-FullCheck` exactly once on that final candidate. `READY TO MERGE` requires its passing record and immutable evidence tied to the exact candidate pins.
-- If synchronization or conflict resolution changes ticket-owned source or tests after the last review, the old review and focused proof are invalid. Run the appropriate review or repair and focused verification before the final full check; do not claim that the old review covered the changed candidate.
-- "Changes ticket-owned source or tests" means: a conflict in a file the ticket changes, however it was resolved (to either side, or to a result identical to the reviewed file); any edit of such a file after the sync merge; a file of the ticket in a folder the integration branch removed or renamed, or a file the integration branch added to a folder the ticket removed or renamed, which git's merge moves or stops on (a clean move counts too); or anything else committed after the last reviewed head. A file that both the ticket and the integration branch changed and that `Sync-Integration` merged without a conflict does not count: each side was reviewed, and the full check tests the combined file. A sync that brings in only other tickets' files keeps the review too, and so does a bounded repair round that starts at the last reviewed head. Files the review excluded (`Review.Exclude` or `-Exclude`: lock files, generated bundles, visual baselines and the like) are outside these rules and outside the review gate's content checks: a later change to one does not invalidate the review, and the gate does not stop it. To see the shared files before the sync, with `<review base>` the merge base the ticket review was cut from: a file listed by both `git diff --name-only --no-renames <review base> <integration tip>` and `git diff --name-only --no-renames <review base> <last reviewed head>` is one, unless the review excluded it. A repo whose config sets `Review.ReviewCleanMerges = $true` reviews every shared file, clean merge or not.
-- `Merge-Ticket -ReviewDir` enforces the two rules above by content and refuses with `Ipe.ReviewGateInvalid` (scripts README "Review gate"). It accepts a cleanly merged shared file only once the integration branch's change to it is in the ticket branch, so a shared file always needs the sync first. The review that always restores coverage is a full review of the synced branch cut from the integration tip (`Prepare-Review -Base <tip> -Head <ticket head>`, without `-PriorRunDir`), exported as the next round. After a sync, an escalated repair (`-Full -Escalation base-changed`) does too when the ticket has finding IDs to check; export both of its runs, because its bounded patch then leaves the merged files out (`patch_limited` in its `params.json`) and the gate does not count that run without the full one. After a hand rebase that touched a file the ticket changes, or when a fix of several commits is rewritten after its repair round, only the full review from the tip does.
-- Run no full check while your own end-to-end run or a load test is running.
-- Run a batch of focused runs (several test classes, isolated reruns, a red→green pair, a mutation sweep) inside one
-  hold of the build lock.
-- Count warnings from a non-incremental build and compare the set against a stored baseline file, not a number in
-  prose. `Invoke-FullCheck` does this through `Compare-Warnings`.
-- A test project that skipped tests it needs (database, containers, a service) has not passed. The full check
-  (`Invoke-FullCheck`) reports skips per project and fails on any skip the run did not plan for.
-- Give every test command its own timeout, shorter than the tool call's timeout, so a hang fails the run instead of
-  killing the script mid-step. Every toolkit command does this, with the limits from the config's `Timeouts`. Call
-  `New-TicketWorktree`, `Invoke-FullCheck`, `Merge-Ticket` and `Sync-Integration` with a tool-call timeout of at least
-  1800000 ms, so the tool call outlives the toolkit's own limits.
-
-## End-to-end evidence
-
-- Run the final end-to-end (native) evidence once, after the last review verdict and the integration-tip merge. Before
-  that, at most one smoke run of a new scenario on one host.
-- Build a candidate only for the commit you will run.
-- Measure timings only for a target the ticket or design names.
-- Start a new driver or scenario from the run's shared driver template, not from another ticket's copy.
-- A ticket split into tracks runs on one candidate at a time: the code track builds it, pins it by source tree, and
-  hands the pin to every host track. A code change makes a new candidate, and every track reruns on it.
-
-## Verification window and evidence
-
-- Root reserves a verification window for one exact candidate revision. Do not start overlapping full checks or mutate the
-  candidate while the window is open. A reservation records owner, checkout, revision, purpose and expiry in the ledger.
-- The post-review verification window is the only place the implementer performs the final `Sync-Integration` and
-  `Invoke-FullCheck` pair. Root reserves it at the last reviewed head. The sync is the window's first step and the one
-  change allowed in it: its result is the final candidate, so record that HEAD in the reservation before the full check
-  and change nothing after it. Confirm the candidate HEAD, tree hash, clean state, reviewed base/head and evidence paths
-  before the full check; archive its passing record and immutable evidence for that exact revision before reporting
-  `READY TO MERGE`. The candidate may differ from the reviewed head only by the sync merge, and in files the review
-  excluded, which the gate's content checks do not cover ("Checks").
-- Required evidence proves the acceptance criterion on the pinned tree. Investigative probes can expose uncertainty but do
-  not satisfy acceptance. Archive logs and reports with `Save-VerificationEvidence`; the archive is an immutable snapshot,
-  while the command result and verdict remain separate evidence.
-- Before the final full check, confirm the candidate HEAD, tree hash, clean state, review base/head and evidence paths. If a
-  pause or crash occurs, reconcile those facts against Git and runtime state before reusing a result.
-- If synchronization or conflict resolution changes ticket-owned source or tests after the last review, reconcile the pins,
-  invalidate the old review and focused evidence, and complete the appropriate review or repair plus focused verification
-  before the final full check. Never treat a stale reservation or unpinned log as proof.
-
-## Implementation and repairs
-
-- Implement one behavior at a time through the existing TDD and public seams. Trace affected callers and existing tests
-  before changing behavior. Keep focused evidence tied to the candidate HEAD.
-- A ticket implementer reports `READY FOR REVIEW` only after the committed ticket HEAD passes focused checks and the
-  handoff records exact base, head and source-tree pins plus the current handoff. This report is not a full-check gate;
-  `Sync-Integration` and `Invoke-FullCheck` wait until the final review or repair round is complete.
-- A repair batch names the finding IDs, prior report, exact base/head, patch hash, focused checks, and any negative control.
-  The IDs are only the round's blocking and decide IDs (see "Reviews"), plus IDs root promoted and every blocking or
-  decide ID still open from an earlier round; deferred and follow-up findings never go to a repair review. An ID a
-  round leaves out stays open, because Merge-Ticket carries it forward. For each decide ID it does
-  not fix, the implementer writes `- <ID>: <why it stays>` under `## Dispositions` in its handoff, and root passes the
-  handoff as `-Evidence` to `Prepare-Review`, so the bounded reviewer judges each disposition. New findings of a repair
-  review are gated the same way as a full review's, so a cleanup remark on a fix commit never opens another round.
-  Use one independent bounded reviewer (the `code-review-repair` recipe). Escalate to a full review only on one of these
-  **escalation conditions**:
-  (a) the repair changes files outside the previously reviewed diff's file set;
-  (b) the repair adds a new public seam (a new exported function, command or public API);
-  (c) the base was rewritten or the integration branch changed beneath the review.
-- Root records which condition applied with `Update-Ledger -AppendNote`, using the note `Prepare-Review` prints.
-- A repair review's scope is the bounded reviewer's job. Never tell angle finders of a full review to re-verify repairs.
-- `Prepare-Review` (`ipe.ps1 help Prepare-Review`) carries this out: with `-PriorRunDir` it prepares the bounded review,
-  it refuses a full review of a repair without `-Full -Escalation <condition>`, and it checks conditions (a) and (c).
-  Condition (b) is root's judgment and needs `-EscalationNote`. An escalated preparation writes the full review and the
-  bounded review together. A fix that merged the integration tip counts as (c), and its full review starts at that tip.
-  Pass `-Integration <integration worktree>` with every repair preparation: `Prepare-Review` refuses a repair range that
-  merges a commit not already in `-Base` without it, and treats a merged commit as a sync only when the integration
-  branch has that commit. Any other merged commit is part of the repair and is reviewed with it. `-Integration` is the
-  tree where the integration branch is checked out, a worktree of the ticket's repository as for `Sync-Integration`;
-  the ticket's own tree and a separate clone are refused, and so is `-Integration` on a full review.
-- A ticket review is converged when no blocking or unresolved decide ID is open and no new blocking finding appeared.
-  Deferred findings never keep a ticket open; they stay in `<run dir>\deferred-findings.md`.
-
-## Mutations
-
-- Affected mutation selection is evidence-based: `Invoke-Mutations -AffectedSince <ref>` considers changed hunks, removed
-  lines, and changed record files, then narrows with `-Only`. Stale records remain skipped. Before a merge, validate all
-  active and control records against the staged merged tree; a mismatch leaves the merge in progress with exit 3 until
-  the record is re-pointed or marked stale and `Merge-Ticket -Continue` validates it again.
-- Merge-time mutation verdicts are appended to checked-in records and staged with the merge commit when the records are
-  tracked. Fast-forward paths do not write verdicts. Preserve script records, project filters, restore journals, and
-  clean-tree guarantees.
-- A mutation's RED stays valid while its mutated line and the assertions that turned it red are unchanged. Cite it
-  with an applicability line; never rerun the set as a final pass.
-- Check a ticket's mutations into the repo's mutation spec directory in the ticket's last code commit, in a form the
-  run's mutation runner reads (file, original text, mutated text, expected match count, test filter), so mergers
-  rerun them instead of rewriting them. The runner is `Invoke-Mutations`, and the record format is its front matter
-  (../repo-toolkit/scripts/README.md).
-- A mutation run restores every file byte for byte in a `finally`, runs each test under its own timeout, and ends by
-  checking the tree is clean. A run killed from outside skips its `finally`: after any timeout or kill, restore and
-  check the tree before doing anything else (`Invoke-Mutations -RestoreOnly`, then `Stop-TestHosts`).
+- `READY FOR REVIEW` means the committed candidate passes focused tests and applicable deterministic checks, with current handoff, impact note, pins and evidence paths. Include applicable formatting, links, generated-artifact or script checks for mechanical work. Neither `Sync-Integration` nor `Invoke-FullCheck` belongs to this step.
+- Batch focused runs, isolated reruns, red/green pairs and mutation sweeps under one build lock. For an unrelated test failure, rerun that test alone with `Invoke-Focused` or `Repeat-Tests`; record both results and load in the known-intermittent list. Investigate a repeated failure. A focused pass does not turn a failed full-check record into a pass.
+- Count warnings from a non-incremental build against the stored baseline via `Compare-Warnings`. Missing required services, database or containers and unplanned skips do not pass. Run no full check alongside your own load or end-to-end run.
+- Use per-command timeouts shorter than the tool-call timeout. For `New-TicketWorktree`, `Sync-Integration`, `Invoke-FullCheck` and `Merge-Ticket` allow at least 1800000 ms and outlive the configured toolkit timeouts. Run long jobs in the foreground from a script unless the run explicitly supports background jobs or a Monitor.
 
 ## Reviews
 
-- Give your reviewer this file. A reviewer works in its own clone or worktree, runs mutations and repros with the
-  focused filter of the affected tests, and reports to the implementer that started it.
-- While a reviewer runs, keep working or end your turn, and let its notification wake you. If the notification
-  arrives without the report, read the reviewer's output file.
-- A review in the implementer's own context is a self-check, not a review. A ticket's independent review comes from
-  root (`code-review-8`, medium, cap `all`), which can start workflows when its subagents cannot.
-- Every finding is still listed (cap `all`); only the gate decides what blocks a merge. Root exports each round with
-  `Export-ReviewFindings -Ticket <NN> -DeferredFile <run dir>\deferred-findings.md -Out <run dir>\reviews\<NN>\<round>.md`,
-  which writes a `Gate:` line on every finding and the round's gate file. A round is `<n>.md`; when one round has a full
-  and a bounded run (an escalated repair), they are `<n>-full.md` and `<n>-repair.md`. The **gate** comes from the
-  finding's category (code-review `references\output.md`) and verdict alone, with no severity judgement:
-  - correctness group (`correctness` and every slug not listed below) and CONFIRMED: **blocking**, fixed before merge;
-  - correctness group and PLAUSIBLE: **decide**, fixed within the ticket's acceptance criteria or kept with a
-    disposition that the bounded repair reviewer checks; an unresolved decide ID blocks the merge;
-  - correctness group and `unverified (sweep)`: **deferred**, recorded, not blocking;
-  - cleanup group (`reuse`, `simplification`, `efficiency`, `altitude`), any verdict: **deferred**, recorded in
-    deferred-findings.md and not fixed in the ticket, even when it is easy; step 7 or 8 of the skill fixes them;
-  - `test-coverage`, any verdict: **follow-up**, not blocking. Before the merge, root files one follow-up ticket in the
-    tracker per source ticket, grouping all its test-coverage findings, and records it with
-    `Update-Ledger -AppendNote 'follow-up <ref> for test-coverage <IDs>'`;
-  - `conventions`, any verdict: **deferred**, never fixed in the run, not even at the final review. They stay in the
-    Conventions section of deferred-findings.md for /retro, which turns repeated ones into analyzer or .editorconfig
-    rules.
-- Root may promote any finding to blocking: it records the reason with `Update-Ledger -AppendNote`, lists the ID as
-  blocking in the "Review fix" prompt and passes it in the next repair round's `-FindingIds`. An implementer never
-  demotes a finding. Merge-Ticket sees the promotion of a deferred or follow-up finding only through that later round's
-  check, so root runs the round before it launches a merger; no tool enforces a promotion that no later round checks.
-- Pass repair IDs as the finding IDs of the gate files (`C01`) or with the repair prefix (`medium-1:C01`); Merge-Ticket
-  compares the part after the last `:`. A check closes the item of the most recent earlier round with that ID, so root
-  checks a reused ID once per round that holds it.
-- A blocking or decide ID closes only through a later round whose check for it is RESOLVED; an ID that no later round
-  checks stays open, and a later full run that reuses an ID raises a new finding, not a resolution.
-  `Merge-Ticket -ReviewDir <run dir>\reviews\<NN> [-FollowUpTicket <ref>]` reads the round files and refuses the merge
-  while one is open. Its parameters are in `ipe.ps1 help Merge-Ticket`; the gate table, round files and file formats
-  are in the repo-toolkit scripts README, "Review gate".
-- Root prepares every ticket review with `Prepare-Review` and passes the `run_workflow` call it prints unchanged.
+### Select once
+
+New runs default to **v2**. Pin the route before dispatch and configure a private absolute `Review.PolicyRoot` in the trusted base config outside the checkout, unique per run. An explicit legacy override requires a numbered decision and version bump. Root owns this directory and the trusted config used for every preparation, gate and merge, including retries and `-Continue`. Confirm the effective config in each worktree; stop on a mismatch. Keep `Review.RequireGate = $true` for both routes. Keep legacy configs free of `PolicyRoot`. Missing assets, budget pressure or a failed gate never select a fallback.
+
+For legacy use **Legacy only** instead of the v2 ticket, checkpoint, foundation and final sections. The shared checks, verification window, tracker and recovery rules apply to both routes.
+
+Preserve existing runs. Change routes only prospectively at a clean ticket boundary by numbered user decision: finish or explicitly close in-flight rounds, reconcile outstanding obligations, retain paid evidence and prior versions, and pin the new policy/config before the next claim. Never migrate an active repair or use rollback to approve failed work.
+
+### V2 ticket selection
+
+Record expected risk at dispatch. At `READY FOR REVIEW`, reconcile against the **whole** committed range, including deletes, both sides of moves, config and generated files. Apply the strongest applicable requirement, including repository restrictions. Elevate uncertain material risk or ask. If an audit is requested, use at least `ticket` rather than combining it with a single-round exemption. Skill and tooling edits are neither automatic exemptions nor automatic audits.
+
+| Minimum | When |
+| --- | --- |
+| `none` | Explicitly approved, mechanically eligible low-risk change only. Use the exact approved reason: `DocumentationOnly`, `GeneratedMetadata`, `Formatting` or `ReportingHelper`. Confirm the toolkit path restrictions and semantic eligibility. |
+| `ticket` | Ordinary behavioral changes, scoped tooling or instructions not eligible for exemption. |
+| `sensitive` | Auth, money or data integrity, concurrency, public contracts, critical infrastructure, protected paths, or changes to enforcement such as locks, dispatch, evidence and merge authorization. |
+
+### V2 checkpoint loop
+
+Use the toolkit reference for [preparation](../repo-toolkit/scripts/README.md#opt-in-specification-review-preparation) and [export, repair and authorization](../repo-toolkit/scripts/README.md#v2-review-gate-opt-in). Keep `spec-review` and `code-review` installed beside the toolkit. Use the prepared provider instructions, not a second reviewer brief.
+
+1. Root records the required minimum, reason, decision, run/checkpoint ID and exact base/head **before** launch. Keep each attempt decision immutable and distinct from the coordinator's checkpoint policy. Snapshot absolute spec, ticket set, rules, binding decisions, impact note and focused evidence; preserve their paths and hashes. Never pin a live handoff or mutable tracker page. Refresh affected inputs when sources change.
+2. `Prepare-Review` with the required profile and decision. For `none`, supply the matching reason; require a valid receipt and no launch. Otherwise root launches the printed request unchanged after the skill's cost check. Workers are independent and read-only; an implementer self-check never substitutes. Wait for all assigned results. For interrupted work use PAUSE-RESUME.md. An explicit comprehensive audit is supplementary only: prepare `audit` on the same full candidate and import via `-V2Audit` after required coverage. Never add it automatically.
+3. `Export-ReviewFindings` for each completed attempt, including an exemption. Use consecutive `<PolicyRoot>\reviews\<id>\<n>.md` paths. Pin the gate digest in order in `<PolicyRoot>\<id>.json`. Preserve earlier rounds, actions and obligations. A valid exemption goes straight to verification, not a synthetic clean review. Missing, stale, mismatched or incomplete evidence stops progress.
+4. Use the exported classifications. Fix blockers; ask the user about disputed scope or material risk. Record a reasoned, numbered `dispose` only for a decision, or `promote` to make an advisory blocking. Set `after_round` to the latest completed export at the time of the decision. Never dispose a technical blocker. Carry unresolved IDs into **Implementation and repairs**. No automatic cleanup pass. Keep other suggestions in `advisory-findings.md` for one closing report, outside implementation unless separately authorized. If tracker policy requires follow-up, group optional coverage items per checkpoint, file and verify the reference, record it and supply `-FollowUpTicket`.
+5. On convergence, use the checkpoint's required verification below. Bind the actual authorized pins, ordered digests, actions, follow-up requirement and applicable manifest to the root policy. Require `Test-ReviewGate` with matching `-Checkpoint ticket|foundation|final`, ID, worktree, full base/head and review directory. `Ipe.ReviewGateOpen` means resolve obligations; `Ipe.ReviewGateInvalid` means restore evidence or coverage. Neither permits release. A later full review does not close earlier findings.
+
+### Foundation
+
+After the wave merges, record which remaining tickets rely on shared contracts, state, harnesses, fixtures or lifecycle and what could break. If reliance creates cross-ticket risk, hold those consumers and run the v2 checkpoint loop with `foundation` over the integration base through the merged tip, naming downstream tickets with `-Downstream`. Require a passing foundation gate before release; it uses focused proof, not a redundant release full check. If not needed, record why and what final review must cover before releasing dependents. Unrelated ready work may proceed. Recheck moved pins before release.
+
+### Final
+
+Classify the entire integrated change, not the last ticket. Use a distinct final ID. Product work requires `integration` (Spec and Standards) from original base through final tip, with all tickets, decisions, applicable standards and tooling context. Include shared harnesses, capture/replay boundaries, fixtures, configuration, duplicate helpers and conflicting assumptions, especially if foundation review was folded in. For eligible documentation-only work use a fresh authorized `none`; for other low-risk tooling use scoped `ticket`, for enforcement `sensitive`. Set the final integration policy's `require_sensitive` boolean explicitly. For mixed product and enforcement changes or protected paths set it true: export sensitive then integration over the full range on identical final pins. Refresh both after a change. Never substitute an audit or foundation for final coverage.
+
+Run the checkpoint loop, then verify the final integration candidate under reservation. After fixes re-run affected end-to-end and joint acceptance and check every evidence pin mechanically. Require the final gate, including the passing full-check archive, before PR readiness or main-merge approval.
+
+### Legacy only
+
+Keep the pinned v1 workflow and [legacy review gate](../repo-toolkit/scripts/README.md#review-gate). Root prepares medium ticket reviews, high cross-ticket review after the fixed wave and the existing final `code-review` on integration, uncapped. Export all rounds with `-Ticket` and `-DeferredFile` to `deferred-findings.md` and the legacy review directory. Apply the v1 categories, grouped test-coverage follow-ups, promotion rules and previously authorized cross/final cleanup batches. Preserve the v1 round naming and content-based clean-sync rules, including `Review.Exclude` and `Review.ReviewCleanMerges`. Do not interpret these artifacts as v2 coverage.
+
+## Implementation and repairs
+
+- Before reviewing a shared checkpoint, designate its pinned source checkout. Keep that exact checkout for replay and bounded fixes. For integration repairs, serialize writes: one implementer works on an isolated repair branch in the reviewed checkout, then hands off to the sole merger. Verify the resulting integration tip under the required checkpoint, not just the repair commit. Stop if the source path, history or ownership cannot be preserved.
+- Root sends one implementer the prior reports and exact outstanding IDs, including promoted and still-open earlier IDs. Repair shared causes once, recheck every affected ID and preserve acceptance scope. Return committed pins, patch, focused evidence and negative controls or why inapplicable. Stop for the user on scope expansion.
+- Root prepares one independent bounded `code-review-repair` against the prior reviewed head, using `-PriorRunDir`, `-PriorReport`, `-FindingIds`, `-Evidence` and the separate integration checkout for ticket sync detection. Follow the [repair protocol](../code-review/references/repair-review.md). Only `RESOLVED` closes a checked ID. Export new findings under the same gate. Pause after two unsuccessful rounds for reassessment. Require a numbered user decision to proceed; record `reassess` with `after_round` on the pinned history before another attempt. Preserve all open IDs and earlier attempts.
+- Escalate for `outside-files`, `new-seam` (root supplies the public API rationale) or `base-changed`. Record the printed note and show the cost checkpoint. Use `-Full -Escalation` as documented. V2 prepares only the bounded worker: export it first, then separately prepare fresh full-range profile coverage on that repaired head. A new public seam needs `sensitive`, plus any applicable foundation or integration axes. Stop on unprovable continuity.
+- Legacy only: include unresolved decide IDs and handoff `## Dispositions` in bounded evidence for independent judgment; export both full and bounded runs prepared together on escalation. Preserve v1 IDs and prior obligations.
+
+## Verification window and evidence
+
+- Root reserves one exact checkout and candidate in the ledger with owner, revision, purpose and expiry. No overlapping full checks or edits. For a ticket, the only allowed change is the initial post-review `Sync-Integration` to the current tip. Resolve sync conflicts by hand, stage and `Sync-Integration -Continue`. Record new pins before proceeding. For final integration verify the actual tip, not a self-sync.
+- If coverage changes, stop before the full check, secure the checkout, release or renew the reservation, refresh impact and focused proof and return to root. **V2 requires exact base and HEAD even after a clean sync**; no excluded-path shortcut. Preserve old obligations. For a moved exempt candidate, stop and reassess eligibility. Preserve the old exemption and authorization outside the active rounds, record supersession and obtain a fresh pinned decision before preparing the replacement single-round checkpoint. Never reset a history containing findings. Legacy follows its content gate; changed ticket-owned source, tests or conflict resolutions require refreshed proof and coverage.
+- Confirm clean state, exact base/HEAD/tree, review and evidence paths. Run `Invoke-FullCheck` once on the final candidate; reuse only an already qualified passing record on that exact state. Another run requires failure or invalidation. Archive `last-full-check.json`, logs and required acceptance proof via `Save-VerificationEvidence` for the full revision. Record manifest path, digest and actual verdict separately. Probes do not satisfy acceptance. Report `READY TO MERGE` only with passing proof and immutable evidence. A stale reservation or unpinned log never qualifies.
+
+## End-to-end evidence
+
+Run final natives after review and synchronization, with at most one earlier smoke of a new scenario on one host. Build only the intended commit. Use the shared driver template and measure only specified targets. One pin at a time: the code track hands the candidate to host tracks. After a code change every track reruns on the new candidate. Record scenario verdicts and evidence paths per host.
+
+## Mutations
+
+- Use `Invoke-Mutations -AffectedSince <ref>` for changed hunks, removed lines and changed records; narrow with `-Only`. Skip stale records. Check mutation records into the configured spec directory with the last code commit using the toolkit front matter (file, original, replacement, match count and filter). Reuse a RED only with an applicability note showing the mutated line and assertions are unchanged.
+- Restore files byte for byte in `finally`, use per-test timeouts and verify clean state. After a kill or timeout restore first with `Invoke-Mutations -RestoreOnly`, then `Stop-TestHosts` and check the tree. Preserve scripts, filters and restore journals.
+- Validate active and control records against the staged merge. A mismatch stops with exit 3. Correct or explicitly stale the record under the applicable review rules before continuing. Tracked verdict lines belong in the merge commit; fast-forward paths do not write them.
 
 ## Handoff and messages
 
-- Keep your handoff as the implement-spec skill's SKILL.md step 4 says; root checks it at each gate.
-- A message can arrive twice: act on a numbered decision once.
-- A step launched as a single-step workflow (for example an `agent://wf-coder` implementer or review-fix pass) that
-  needs a user decision does not wait for it. It writes the question in its handoff (the options, its recommendation,
-  the facts it verified, its next step), commits only gated work, reaches a safe point (PAUSE-RESUME.md "Pause"), and
-  ends with `send_message` severity `success` and a report that starts `DECISION NEEDED` and names the handoff path.
-- Root then sets the ticket's ledger state to `decision needed`, asks the user, and starts a fresh step with PROMPTS.md
-  "Resume after decision". Root never sends a decision into a completed step's session.
-- This form applies only to single-step workflow launches. A step inside a multi-step recipe keeps the `warning`
-  behaviour for a decision needed, because a `success` there would advance the next step as if the work were done.
-- Blockers and failures are reported as before.
+- Maintain the dated handoff in SKILL.md step 4. Act on each decision ID once. A single-step launch needing a decision records options, recommendation, verified facts and next step, commits only gated work, reaches a safe point and ends with `send_message` severity `success` starting `DECISION NEEDED` and naming the handoff. Root asks the user and starts a fresh **Resume after decision** step. Inside a multi-step recipe use `warning` instead, so the recipe does not advance. Report failures as failures.
 
 ## Research notes
 
-- Write one committed Markdown note per question when a discovery is reusable beyond the current transient spike. Every claim
-  is marked `verified (<how>)` or `unverified`; a verified claim names the exact source or command and the revision/tree
-  pin that produced it. Include the question, the claim, the evidence pointer, and the handoff pointer a later implementer
-  should read. Commit reusable notes with `Commit-Change`; do not commit raw scratch output.
-- Transient spike output, temporary probes, run ledgers, workflow logs, and handoffs stay outside the product commit or
-  untracked. They remain pointers in the ledger or handoff, not copied into prompts or committed as research.
-- Treat an unverified claim as a question: run a spike or ask root before building on it.
+Commit one Markdown note per reusable question. Mark each claim `verified (<how>)` with exact source or command and revision/tree pin, or `unverified` pending a spike or decision. Include question, evidence and next handoff pointers. Keep scratch output, ledgers, logs and handoffs outside product commits.
 
 ## Merges and waiting
 
-- Merge with `Merge-Ticket`, which carries out the next three rules. A conflict stops it with the merge in progress:
-  resolve, stage, then run `Merge-Ticket -Continue`.
-- Merge with `git merge --no-ff --no-commit` and resolve each conflict by hand; commit only after the check passes,
-  and `git merge --abort` on failure, so a failed check never leaves a commit on the integration branch. `-X theirs`
-  and `-X ours` silently drop your own edits.
-- When the merged tree equals the source branch's HEAD tree and the source's final post-review full-check record covers
-  that exact HEAD, `Merge-Ticket` reuses the record and runs no redundant full check. Otherwise it runs the normal check
-  once. The record's reusable dirty-path rule ignores only configured `Commit.DenyNames` matches; ordinary untracked
-  paths and denied names or segments not configured remain invalidating.
-- A merger reruns only the checked-in mutations whose files the merge changed relative to the source HEAD; on a
-  tree-equal merge that is none. Each must still go red, except a record declared `control`, which must survive.
-- A merger always passes `-ReviewDir <run dir>\reviews\<NN>`, plus `-FollowUpTicket <ref>` when the ticket has
-  test-coverage findings. Set `Review.RequireGate = $true` in the repo-toolkit config, so Merge-Ticket refuses to run
-  without `-ReviewDir`. The review gate is a hard stop: `Ipe.ReviewGateOpen` (exit 1) merges nothing, and the merger
-  reports the open IDs to root instead of fixing them. `Ipe.ReviewGateInvalid` (exit 1) is the same hard stop when the
-  rounds do not cover the change being merged: the merger reports its message, and root sends the ticket back for the
-  review round the message names. A merger never prepares, exports or edits a review round.
-- After the final ticket review or repair round, and only inside the reserved verification window, an implementer brings the
-  current integration tip into its branch with `Sync-Integration`, which reruns the seed `Install` when the merge changes a
-  `package.json` or `package-lock.json`, then runs `Invoke-FullCheck` exactly once on that candidate. A conflict exits 3
-  with the merge in progress: resolve, stage, then run `Sync-Integration -Continue`. If the merge or its resolution
-  changes ticket-owned source or tests ("Checks" defines when), stop for the appropriate review or repair and focused
-  verification before the full check.
-- Run long jobs (checks, builds, end-to-end runs) in the foreground from a script, with per-command timeouts. Use
-  background jobs or a Monitor only where the run's rules file says the harness supports them.
+- Only the merger writes integration. Verify both pins, trusted config, required tracker reference, clean state and passing evidence. Account for removed assertions against approved findings or ticket scope and flag stray files or unapproved bindings; this is a handoff check, not a second review. Always use `Merge-Ticket -ReviewDir <run dir>\reviews\<id>` with any required `-FollowUpTicket`, including continuation. Stop and report either gate error unchanged. Never edit policies, exports or rounds as merger.
+- Preserve the toolkit's no-commit trial and abort-on-failure safeguards. Never choose a blanket conflict side. For legacy hand resolution, stage and `Merge-Ticket -Continue`. V2 must match the authorized staged tree: return changed resolutions to the source for review and verification, not an integration-side bypass.
+- `Merge-Ticket` reuses a passing source record only for the identical HEAD and tree-equal merge; reusable dirty paths ignore only configured `Commit.DenyNames`. Otherwise retain normal verification and affected mutations relative to source HEAD. Required mutations must go red, controls survive. Resolve via the tracker only after success and leave the integration tree clean.

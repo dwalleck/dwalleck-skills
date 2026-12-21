@@ -1,0 +1,15 @@
+{
+  "name": "spec-review-single",
+  "description": "One independent specification axis or a prepared single-axis retry.",
+  "inputs": { "skill_dir": "string", "run_dir": "string", "axis": "string" },
+  "injectOriginalUserRequest": false,
+  "steps": [
+    {
+      "type": "step",
+      "id": "review",
+      "agent": "spec-review-worker",
+      "prompt": "Read {{skill_dir}}/references/worker.md and {{run_dir}}/assignment.json. Follow only the {{axis}} axis in {{skill_dir}}/references/axes.md. Write only {{run_dir}}/result-{{axis}}.json. End with the axis and status.",
+      "artifacts": { "result": "{{run_dir}}/result-{{axis}}.json" }
+    }
+  ]
+}

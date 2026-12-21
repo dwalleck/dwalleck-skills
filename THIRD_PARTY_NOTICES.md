@@ -45,6 +45,10 @@ unmodified copies:
 - `implement-spec` adds the local Windows/Kiro workflow and PowerShell toolkit integration.
 - `tdd` adds the local public-seam and run-specific testing constraints.
 
+`spec-review` adapts the Spec and Standards perspectives and smell baseline from
+[mattpocock/skills engineering/code-review](https://github.com/mattpocock/skills/blob/665a2d04a818b88e57e5f535f958794134857c25/skills/engineering/code-review/SKILL.md)
+under the same MIT license below. It adds scoped assignments, pinned candidates and independent Kiro result artifacts.
+
 ---
 
 MIT License

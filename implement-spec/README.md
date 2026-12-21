@@ -1,34 +1,59 @@
 # implement-spec
 
-`implement-spec` coordinates implementation of a specification and its tickets on one integration branch. This local version is adapted from [Matt Pocock's implement-spec skill](https://github.com/mattpocock/skills/blob/main/skills/engineering/implement-spec/SKILL.md) under the MIT notice in [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md). It adds the Windows/Kiro workflow and the existing PowerShell `repo-toolkit` checks.
+Coordinate a ticket graph on one integration branch using isolated worktrees, shared resource leases and independent review. Adapted from [Matt Pocock's implement-spec](https://github.com/mattpocock/skills/blob/main/skills/engineering/implement-spec/SKILL.md); see the [MIT notices](../THIRD_PARTY_NOTICES.md) for this skill and the review perspectives.
+
+**New runs default to v2.** Existing runs keep their pinned route. The template selects the workflow; the trusted toolkit config enforces it. Standalone toolkit commands without `Review.PolicyRoot` retain legacy behavior.
+
+## Install and start
+
+1. Install the complete `implement-spec`, `repo-toolkit`, `spec-review`, `code-review` and `tdd` directories as siblings under `.kiro/skills/`. Keep `scripts`, PowerShell helpers, assets and references together at a compatible revision. Use PowerShell 7.2+, Git and Kiro with background workflow support. See [toolkit prerequisites](../repo-toolkit/scripts/README.md#requirements) for project tooling. Install the [compaction hooks](SKILL.md#compaction-root) and follow the user-only [sign-in procedure](SKILL.md#sign-in-expiry).
+2. Supply the tracker, spec, authorized tickets, integration branch, model, decisions and budget to `/implement-spec`. Create a private directory per run outside the product checkout. Copy [the rules template](RULES-BASE.md) there; pin its version, route and inputs. The run copy, not a newer installation, controls an existing run.
+3. For v2, use a trusted **base config** per run, not a machine `.local.psd1` overlay for review keys. Retain the project's build settings. Point every worker and root at that same config with `-ConfigPath` or `IPE_CONFIG`. Supply separate paths to concurrent runs. Example section:
+
+```powershell
+Review = @{
+    RequireGate = $true
+    PolicyRoot = 'C:\runs\payments-3'
+    SensitivePaths = @('src/auth/*', 'eng/merge.ps1')
+    ExemptPaths = @('generated/manifest.json')
+}
+```
+
+`Prepare-Review` installs required provider assets in the active Kiro home and prints a launch description. Only root submits it. Preserve the default worker state directory and the pinned input files. If the provider, trusted config or evidence is unavailable, stop; never silently switch routes. See [preparation](../repo-toolkit/scripts/README.md#opt-in-specification-review-preparation) and [gate examples](../repo-toolkit/scripts/README.md#v2-review-gate-opt-in).
 
 ## Workflow
 
-1. Confirm the tracker, authorized scope, integration base, and required tools. Pin the integration revision and the source tree used for each check.
-2. Read the specification and tickets, record dependencies, select the fixed foundation wave, and recompute the frontier after every merge or resume.
-3. Implement eligible tickets in separate worktrees. Before editing, record a change-impact note covering callers, interfaces, tests, and compatibility risks.
-4. Run focused checks, then request the independent medium `code-review-8` review against exact base and head commits. Repairs use the bounded [repair-review protocol](../code-review/references/repair-review.md). `READY FOR REVIEW` is this focused-check gate; it does not run `Sync-Integration` or `Invoke-FullCheck`.
-5. After the final review or repair round, reserve the verification window, synchronize the current integration tip, and run `Invoke-FullCheck` exactly once on the final candidate. Archive immutable evidence with `Save-VerificationEvidence`, validate checked-in mutation records when the run requires them, report `READY TO MERGE`, and merge only the pinned tree. If synchronization or conflict resolution changes ticket-owned source or tests after the last review, complete the appropriate review or repair and focused checks before this final full check.
-6. Reconcile joint acceptance, tracker state, the frontier, verification windows, and ownership after a pause or resume.
-
-The local workflow uses `.kiro\skills\repo-toolkit\scripts\ipe.ps1`, `.kiro\repo-toolkit.psd1` (with the `.local.psd1` overlay), classic VSTest support, WorktreeSeed/install triggers, Checkpoint, Sync-Integration, and `Invoke-KiroSignIn.ps1`. See [SKILL.md](SKILL.md), [RULES-BASE.md](RULES-BASE.md), [PROMPTS.md](PROMPTS.md), [PAUSE-RESUME.md](PAUSE-RESUME.md), and the [glossary](GLOSSARY.md). Root prepares every review with the toolkit's `Prepare-Review`, and the compaction hooks in [hooks](hooks) print a state card (`Get-StateCard`) into root's session after compaction.
+The [skill](SKILL.md#steps) defines sequence; [run rules](RULES-BASE.md#reviews) select required coverage. Use the [role briefs](PROMPTS.md), [glossary](GLOSSARY.md) and [recovery checklist](PAUSE-RESUME.md#checkpoint). This diagram shows v2. Check the [run budget](WORKFLOW-COST-REDUCTION.md) before each paid launch. An unresolved decision, stale proof or failed gate stops that transition. Other eligible work can continue independently.
 
 ```mermaid
 flowchart TD
-    A[Pin tracker, scope, integration base and tools] --> B[Select foundation wave and frontier]
-    B --> C[Implement ticket in pinned worktree]
-    C --> D[Focused checks and change-impact handoff]
-    D --> E[Independent code-review-8]
-    E --> F{Blockers?}
-    F -->|yes| G[Repair shared cause in a bounded batch]
-    G --> E
-    F -->|no| H[Reserve final verification window]
-    H --> I[Sync integration tip, full check once, immutable evidence]
-    I --> J{Final record and evidence valid?}
-    J -->|no| G
-    J -->|yes| K[Merge pinned candidate]
-    K --> L[Reconcile acceptance and recompute frontier]
-    L --> B
+    A[Pin tracker, scope, policy, budget and base] --> B[Claim eligible ticket in isolated worktree]
+    B --> C[Impact note, implementation and focused proof]
+    C --> D{Reconcile committed risk}
+    D -->|Approved none| E[Validate exemption receipt]
+    D -->|Ticket or sensitive| F[Run assigned axes and export]
+    F --> G{Open obligations?}
+    G -->|Yes| H[Decide or batch fixes and bounded checks]
+    H -->|Escalated| F
+    H -->|Replay| G
+    G -->|No| I[Reserve window and sync]
+    E --> I
+    I -->|Changed pins| C
+    I -->|Covered| J[Full check, archive evidence and gate]
+    J -->|Pass| K[Merge and resolve]
+    K --> L{Foundation decision due?}
+    L -->|Yes| M[Record skip or pass downstream gate]
+    M --> N{Scoped work complete?}
+    L -->|No| N
+    N -->|No| B
+    N -->|Yes| O[Final coverage, acceptance and release gate]
+    O -->|Pass| P[PR readiness or request main approval]
 ```
 
-The [Mermaid source](implement-spec.mmd) is kept beside this overview. The workflow does not add Pi-only runners, POSIX wrappers, macOS/Parallels validation, or a root configuration migration.
+[Mermaid source](implement-spec.mmd). An approved wording-only change to `docs/setup.md` can use `none` with `DocumentationOnly`; an edit to `eng/merge.ps1` in the same diff requires sensitive coverage. An exact approved metadata path may use `GeneratedMetadata`. A reason alone never bypasses deterministic proof. See [profiles and escalation](RULES-BASE.md#v2-ticket-selection) for exceptions, including public seams. Product completion needs both integration axes. Explicit standalone `/code-review` audits retain their existing defaults.
+
+## Existing runs, migration and rollback
+
+A run with v1 evidence stays on its pinned legacy rules and config without `PolicyRoot`. Keep its prior installed snapshot available; never replace provider assets under a running worker. For an old run without a route marker, confirm the original rules and v1 history rather than applying a new template. Resume through [PAUSE-RESUME.md](PAUSE-RESUME.md#resume).
+
+Migration is opt-in at a clean ticket boundary. Finish or explicitly close in-flight work, reconcile open findings, tracker claims, holds and costs, and preserve all receipts, manifests, policies and workflow IDs. Record a numbered user decision, bump the rules version, specify the new model, budget, scope and effective ticket, and validate the new config before dispatch. Never mix v1 and v2 rounds or drop existing obligations. If continuity cannot be established, finish on the old route. Rollback follows the same process in reverse for **future** tickets only; it cannot approve a failed candidate. Restore the prior config and provider snapshot in a separate run context, not by deleting evidence.
