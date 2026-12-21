@@ -54,6 +54,8 @@ flowchart TD
 
 ## Existing runs, migration and rollback
 
+For an active run, paste the [Kiro migration prompt](MIGRATION-PROMPT.md) into the current root session. It asks for a read-only plan and stops for approval before changing anything.
+
 A run with v1 evidence stays on its pinned legacy rules and config without `PolicyRoot`. Keep its prior installed snapshot available; never replace provider assets under a running worker. For an old run without a route marker, confirm the original rules and v1 history rather than applying a new template. Resume through [PAUSE-RESUME.md](PAUSE-RESUME.md#resume).
 
 Migration is opt-in at a clean ticket boundary. Finish or explicitly close in-flight work, reconcile open findings, tracker claims, holds and costs, and preserve all receipts, manifests, policies and workflow IDs. Record a numbered user decision, bump the rules version, specify the new model, budget, scope and effective ticket, and validate the new config before dispatch. Never mix v1 and v2 rounds or drop existing obligations. If continuity cannot be established, finish on the old route. Rollback follows the same process in reverse for **future** tickets only; it cannot approve a failed candidate. Restore the prior config and provider snapshot in a separate run context, not by deleting evidence.
