@@ -31,6 +31,9 @@ function Test-ReusableDirtyPathsKeepsOrdinaryUntrackedFiles
     Assert-Equal 'tmp/untracked.txt' $remaining[0]
 }
 
+# The install fixtures use only shell redirection and exit codes.
+$script:InstallShell = if ($IsWindows) { 'cmd.exe /d /c' } else { '/bin/sh -c' }
+
 function New-WorkflowConfig
 {
     param([Parameter(Mandatory)][string]$Directory, [string]$Letter = 'Z', [hashtable]$ConfigOverrides = @{})
@@ -44,6 +47,9 @@ function New-WorkflowConfig
         $overrides[$key] = $ConfigOverrides[$key]
     }
 
+    if (!$IsWindows -and $overrides.ContainsKey('WorktreeSeed') -and $overrides.WorktreeSeed) {
+        $overrides.WorktreeSeed = $overrides.WorktreeSeed.Replace("'cmd.exe', '/d', '/c'", "'/bin/sh', '-c'")
+    }
     return New-TestConfig -Directory $Directory -Overrides $overrides
 }
 
@@ -2093,7 +2099,7 @@ function Test-MergeTicketRunsInstallWhenTheMergeChangesPackageFiles
         $result = Invoke-TestMerge -Fixture $fixture
         Assert-Equal 0 $result.ExitCode
         Assert-True (Test-Path -LiteralPath (Join-Path $fixture.Repo 'web\installed.txt')) 'the install command did not run in the integration tree'
-        Assert-True (@($result.Report | Where-Object { $_ -like "install: ran 'cmd.exe /d /c echo ok> installed.txt' in web (*s)" }).Count -eq 1) 'the install report line is missing or malformed'
+        Assert-True (@($result.Report | Where-Object { $_ -like "install: ran '$script:InstallShell echo ok> installed.txt' in web (*s)" }).Count -eq 1) 'the install report line is missing or malformed'
         Assert-Equal @($fixture.PreTip, $fixture.SourceHead) @((Get-TestRevision $fixture.Repo 'HEAD^1'), (Get-TestRevision $fixture.Repo 'HEAD^2'))
         Assert-Equal @() (Get-TestStatus $fixture.Repo)
     }
@@ -2143,7 +2149,7 @@ function Test-MergeTicketHonoursCustomInstallTriggers
         Assert-Equal 0 $result.ExitCode
         Assert-True (Test-Path -LiteralPath (Join-Path $fixture.Repo 'web\installed.txt')) 'the deps.txt install did not run in the integration tree'
         Assert-True (-not (Test-Path -LiteralPath (Join-Path $fixture.Repo 'web\locked.txt'))) 'the lock.txt install ran although the merge changed no lock.txt'
-        Assert-True (@($result.Report | Where-Object { $_ -like "install: ran 'cmd.exe /d /c echo ok> installed.txt' in web (*s)" }).Count -eq 1) 'the deps.txt install report line is missing or malformed'
+        Assert-True (@($result.Report | Where-Object { $_ -like "install: ran '$script:InstallShell echo ok> installed.txt' in web (*s)" }).Count -eq 1) 'the deps.txt install report line is missing or malformed'
         Assert-Contains $result.Report 'install: skipped (the merge changed no lock.txt under web)'
         Assert-Equal $fixture.SourceHead (Get-TestRevision $fixture.Repo 'HEAD^2')
     }
@@ -2346,7 +2352,7 @@ function Test-SyncIntegrationMergesTheTipAndRunsInstallOnPackageChange
         Assert-Equal @($fixture.TicketHead, $fixture.Tip) @((Get-TestRevision $fixture.Ticket 'HEAD^1'), (Get-TestRevision $fixture.Ticket 'HEAD^2'))
         Assert-True (Test-Path -LiteralPath (Join-Path $fixture.Ticket 'web\installed.txt')) 'the install command did not run in the ticket tree'
         Assert-True (-not (Test-Path -LiteralPath (Join-Path $fixture.Repo 'web\installed.txt'))) 'the install command ran in the integration tree'
-        Assert-True (@($result.Report | Where-Object { $_ -like "install: ran 'cmd.exe /d /c echo ok> installed.txt' in web (*s)" }).Count -eq 1) 'the install report line is missing or malformed'
+        Assert-True (@($result.Report | Where-Object { $_ -like "install: ran '$script:InstallShell echo ok> installed.txt' in web (*s)" }).Count -eq 1) 'the install report line is missing or malformed'
         Assert-Equal @() (Get-TestStatus $fixture.Ticket)
         Assert-Equal $fixture.Tip (Get-TestRevision $fixture.Repo) ' (the integration branch moved)'
     }
@@ -2566,7 +2572,7 @@ function Test-SyncIntegrationRerunsOnlyTheInstallWhoseTriggersChanged
         Assert-True (-not (Test-Path -LiteralPath (Join-Path $fixture.Ticket 'web\installed.txt'))) 'the web install ran although the merge changed no web package file'
         Assert-True (Test-Path -LiteralPath (Join-Path $fixture.Ticket 'e2e\installed.txt')) 'the e2e install did not run in the ticket tree'
         Assert-Contains $result.Report 'install: skipped (the merge changed no package.json or package-lock.json under web)'
-        Assert-True (@($result.Report | Where-Object { $_ -like "install: ran 'cmd.exe /d /c echo ok> installed.txt' in e2e (*s)" }).Count -eq 1) 'the e2e install report line is missing or malformed'
+        Assert-True (@($result.Report | Where-Object { $_ -like "install: ran '$script:InstallShell echo ok> installed.txt' in e2e (*s)" }).Count -eq 1) 'the e2e install report line is missing or malformed'
         Assert-Equal @() (Get-TestStatus $fixture.Ticket)
     }
     finally
@@ -3319,10 +3325,14 @@ function Test-NewTicketWorktreeCreatesBranchWorktreeDriveAndLedgerRow
         Assert-Equal $base $result.Base
         Assert-True (Test-Path -LiteralPath (Join-Path $worktree 'base.txt')) 'the worktree was not checked out'
         Assert-Contains @(Invoke-TestGit -Repo $repo -Arguments @('worktree', 'list', '--porcelain')) 'branch refs/heads/demo/03-third'
-        Assert-Equal $letter $result.Drive
-        Assert-True (Test-Path -LiteralPath "${letter}:\base.txt") 'the drive does not show the worktree'
+        $mapping = 'no drive'
+        if ($IsWindows) {
+            Assert-Equal $letter $result.Drive
+            Assert-True (Test-Path -LiteralPath "${letter}:\base.txt") 'the drive does not show the worktree'
+            $mapping = "drive ${letter}:"
+        } else { Assert-True (!$result.Drive) }
         $row = @([System.IO.File]::ReadAllLines($ledger) | Where-Object { $_.StartsWith('| 03 |') })
-        Assert-Equal @("| 03 | active | 03 / demo/03-third | $short |  | drive ${letter}: |") $row
+        Assert-Equal @("| 03 | active | 03 / demo/03-third | $short |  | $mapping |") $row
         Assert-Equal 0 @($result.Report | Where-Object { $_.StartsWith('seed') }).Count ' (no WorktreeSeed, no seed lines)'
         Assert-Throws { New-TicketWorktree -RepoRoot $repo -Id '04' -Branch 'demo/03-third' -Base 'main' -ConfigPath $config } -ErrorId 'Ipe.BranchExists' | Out-Null
         Assert-Throws { New-TicketWorktree -RepoRoot $repo -Id '03' -Branch 'demo/03-other' -Base 'main' -ConfigPath $config } -ErrorId 'Ipe.PathExists' | Out-Null
@@ -3403,7 +3413,7 @@ function Test-NewTicketWorktreeRunsInstallAfterSeeding
         $seedIndex = [array]::FindIndex([string[]]$result.Report, [Predicate[string]] { param($line) $line -like 'seed: *' })
         $installIndex = [array]::FindIndex([string[]]$result.Report, [Predicate[string]] { param($line) $line -like 'install: ran *' })
         Assert-True ($installIndex -gt $seedIndex) 'the install report line does not follow the seed report lines'
-        Assert-True (@($result.Report | Where-Object { $_ -like "install: ran 'cmd.exe /d /c echo ok> installed.txt' in web (*s)" }).Count -eq 1) 'the install report line is missing or malformed'
+        Assert-True (@($result.Report | Where-Object { $_ -like "install: ran '$script:InstallShell echo ok> installed.txt' in web (*s)" }).Count -eq 1) 'the install report line is missing or malformed'
     }
     finally
     {
@@ -3466,8 +3476,8 @@ function Test-NewTicketWorktreeRunsEveryInstallInOrder
         Assert-Equal 0 $result.ExitCode
         Assert-True (Test-Path -LiteralPath (Join-Path $worktree 'web\first.txt')) 'the first install did not create its marker file'
         Assert-True (Test-Path -LiteralPath (Join-Path $worktree 'e2e\second.txt')) 'the second install did not create its marker file'
-        $firstIndex = [array]::FindIndex([string[]]$result.Report, [Predicate[string]] { param($line) $line -like "install: ran 'cmd.exe /d /c echo ok> first.txt' in web (*s)" })
-        $secondIndex = [array]::FindIndex([string[]]$result.Report, [Predicate[string]] { param($line) $line -like "install: ran 'cmd.exe /d /c echo ok> second.txt' in e2e (*s)" })
+        $firstIndex = [array]::FindIndex([string[]]$result.Report, [Predicate[string]] { param($line) $line -like "install: ran '$script:InstallShell echo ok> first.txt' in web (*s)" })
+        $secondIndex = [array]::FindIndex([string[]]$result.Report, [Predicate[string]] { param($line) $line -like "install: ran '$script:InstallShell echo ok> second.txt' in e2e (*s)" })
         Assert-True ($firstIndex -ge 0) 'the first install report line is missing or malformed'
         Assert-True ($secondIndex -gt $firstIndex) 'the second install report line does not follow the first'
     }
@@ -4427,4 +4437,132 @@ function Test-VerificationEvidenceRejectsMissingAndConflictingInputsBeforeSaving
         Assert-Equal @('other') @(Get-ChildItem -LiteralPath $root -Directory -Name)
     }
     finally { Remove-TempDir $root }
+}
+
+function Test-CommitChangeRootAnchoredDenyNameRefusesOnlyThatPath
+{
+    # '/HANDOFF.md' denies the file at the repo root and nothing else; a bare name still denies it in any directory.
+    Import-IpeForTest
+    $repo = New-TempRepo
+    $configDir = New-TempDir
+    try
+    {
+        $config = New-TestConfig -Directory $configDir -Overrides @{
+            Commit = "@{ Types = @('feat', 'fix', 'chore'); DenyNames = @('/HANDOFF.md', 'CODE-REVIEW.md'); DenySegments = @('.vs') }"
+        }
+        Write-TestBytes -Path (Join-Path $repo 'src\a.cs') -Text "class A`r`n{`r`n}`r`n"
+        New-TempCommit -Repo $repo -Message 'base'
+        Write-TestBytes -Path (Join-Path $repo 'HANDOFF.md') -Text "# working notes`r`n"
+        Write-TestBytes -Path (Join-Path $repo 'docs\context\handoff.md') -Text "# project handoff`r`n"
+        Write-TestBytes -Path (Join-Path $repo 'docs\CODE-REVIEW.md') -Text "# review`r`n"
+        Assert-Throws { Commit-Change -Worktree $repo -Id '01' -Paths @('HANDOFF.md') -Message 'feat(01): add notes' -ConfigPath $config } -ErrorId 'Ipe.CommitRefused' -MessageLike '*HANDOFF.md is never committed*' | Out-Null
+        Assert-Throws { Commit-Change -Worktree $repo -Id '01' -Paths @('handoff.md') -Message 'feat(01): add notes' -ConfigPath $config } -ErrorId 'Ipe.CommitRefused' -MessageLike '*is never committed*' | Out-Null
+        Assert-Throws { Commit-Change -Worktree $repo -Id '01' -Paths @('docs/CODE-REVIEW.md') -Message 'feat(01): add review' -ConfigPath $config } -ErrorId 'Ipe.CommitRefused' -MessageLike '*docs/CODE-REVIEW.md is named CODE-REVIEW.md*' | Out-Null
+        $result = Use-TestEnvironment -Variables (Get-TestGitIdentity) -ScriptBlock {
+            Commit-Change -Worktree $repo -Id '01' -Paths @('docs/context/handoff.md') -Message 'feat(01): add the project handoff' -ConfigPath $config
+        }
+        Assert-Equal 0 $result.ExitCode
+        Assert-Equal @('docs/context/handoff.md') (Get-TestCommitFiles $repo)
+    }
+    finally
+    {
+        Remove-TempDir $repo
+        Remove-TempDir $configDir
+    }
+}
+
+function Test-CommitChangeTakesADirectoryAsItsChangedFiles
+{
+    Import-IpeForTest
+    $repo = New-TempRepo
+    $configDir = New-TempDir
+    try
+    {
+        $config = New-WorkflowConfig -Directory $configDir
+        Write-TestBytes -Path (Join-Path $repo 'src\a.cs') -Text "class A`r`n{`r`n}`r`n"
+        Write-TestBytes -Path (Join-Path $repo 'src\old.cs') -Text "class Old`r`n{`r`n}`r`n"
+        Write-TestBytes -Path (Join-Path $repo 'src\keep.cs') -Text "class Keep`r`n{`r`n}`r`n"
+        Write-TestBytes -Path (Join-Path $repo 'lib\same.cs') -Text "class Same`r`n{`r`n}`r`n"
+        Write-TestBytes -Path (Join-Path $repo 'other.cs') -Text "class Other`r`n{`r`n}`r`n"
+        New-TempCommit -Repo $repo -Message 'base'
+        $head = Get-TestRevision $repo
+        Write-TestBytes -Path (Join-Path $repo 'src\a.cs') -Text "class A`r`n{`r`n    int X;`r`n}`r`n"
+        Write-TestBytes -Path (Join-Path $repo 'src\sub\new.cs') -Text "class New`r`n{`r`n}`r`n"
+        Remove-Item -LiteralPath (Join-Path $repo 'src\old.cs')
+        Write-TestBytes -Path (Join-Path $repo 'other.cs') -Text "class Other`r`n{`r`n    int Y;`r`n}`r`n"
+
+        Assert-Throws { Commit-Change -Worktree $repo -Id '01' -Paths @('lib') -Message 'feat(01): nothing' -ConfigPath $config } -ErrorId 'Ipe.CommitRefused' -MessageLike '*lib is a directory with no changes*' | Out-Null
+        Write-TestBytes -Path (Join-Path $repo 'src\HANDOFF.md') -Text "# handoff`r`n"
+        Assert-Throws { Commit-Change -Worktree $repo -Id '01' -Paths @('src') -Message 'feat(01): change src' -ConfigPath $config } -ErrorId 'Ipe.CommitRefused' -MessageLike '*src/HANDOFF.md is named HANDOFF.md*' | Out-Null
+        Assert-Equal 0 @((Invoke-Git -Worktree $repo -Arguments @('diff', '--cached', '--name-only')).Lines).Count ' (a refusal staged something)'
+        Remove-Item -LiteralPath (Join-Path $repo 'src\HANDOFF.md')
+
+        $result = Use-TestEnvironment -Variables (Get-TestGitIdentity) -ScriptBlock {
+            Commit-Change -Worktree $repo -Id '01' -Paths @('src') -Message 'feat(01): change src' -ConfigPath $config
+        }
+        Assert-Equal 0 $result.ExitCode
+        Assert-Equal $head (Get-TestRevision $repo 'HEAD~1')
+        Assert-Equal @('src/a.cs', 'src/old.cs', 'src/sub/new.cs') @((Get-TestCommitFiles $repo) | Sort-Object)
+        Assert-Equal @('src/a.cs', 'src/old.cs', 'src/sub/new.cs') @($result.Paths | Sort-Object)
+        Assert-Equal @(' M other.cs') (Get-TestStatus $repo)
+    }
+    finally
+    {
+        Remove-TempDir $repo
+        Remove-TempDir $configDir
+    }
+}
+
+function Test-CommitChangeAcceptsADeletionStagedWithGitRm
+{
+    Import-IpeForTest
+    $repo = New-TempRepo
+    $configDir = New-TempDir
+    try
+    {
+        $config = New-WorkflowConfig -Directory $configDir
+        Write-TestBytes -Path (Join-Path $repo 'src\a.cs') -Text "class A`r`n{`r`n}`r`n"
+        Write-TestBytes -Path (Join-Path $repo 'src\gone.cs') -Text "class Gone`r`n{`r`n}`r`n"
+        New-TempCommit -Repo $repo -Message 'base'
+        Invoke-TestGit -Repo $repo -Arguments @('rm', '-q', 'src/gone.cs') | Out-Null
+        Write-TestBytes -Path (Join-Path $repo 'src\a.cs') -Text "class A`r`n{`r`n    int X;`r`n}`r`n"
+        Assert-Throws { Commit-Change -Worktree $repo -Id '01' -Paths @('src/a.cs', 'src/never.cs') -Message 'feat(01): change a' -ConfigPath $config } -ErrorId 'Ipe.CommitRefused' -MessageLike '*src/never.cs is missing*' | Out-Null
+        $result = Use-TestEnvironment -Variables (Get-TestGitIdentity) -ScriptBlock {
+            Commit-Change -Worktree $repo -Id '01' -Paths @('src/a.cs', 'src/gone.cs') -Message 'feat(01): change a and remove gone' -ConfigPath $config
+        }
+        Assert-Equal 0 $result.ExitCode
+        Assert-Equal @('src/a.cs', 'src/gone.cs') @((Get-TestCommitFiles $repo) | Sort-Object)
+        Assert-Equal 0 (Get-TestStatus $repo).Count
+    }
+    finally
+    {
+        Remove-TempDir $repo
+        Remove-TempDir $configDir
+    }
+}
+
+function Test-MergeRecordCheckCountsAMissingFileAsAFailedRecord
+{
+    Import-IpeForTest
+    $fixture = $null
+    try
+    {
+        $fixture = New-MergeFixture
+        Write-WorkflowRecord -Repo $fixture.Repo -Id 'm-gone' -File 'src/Gone.cs' -Find 'x'
+        $check = Invoke-IpePrivate -ScriptBlock {
+            param($Directory, $Tree, $ConfigPath)
+            Test-IpeMergeRecords -Directory $Directory -Tree $Tree -Config (Import-IpeConfig -ConfigPath $ConfigPath)
+        } -ArgumentList @((Join-Path $fixture.Repo '.scratch\demo\mutations'), $fixture.Repo, $fixture.Config)
+        Assert-Equal $false $check.Passed
+        Assert-Equal @('FAIL m-gone: src/Gone.cs not found', 'validated 3 edit(s) in 3 record(s): 1 failed, 0 stale') $check.Report
+        $none = Invoke-IpePrivate -ScriptBlock {
+            param($Directory, $Tree, $ConfigPath)
+            Test-IpeMergeRecords -Directory $Directory -Tree $Tree -Config (Import-IpeConfig -ConfigPath $ConfigPath)
+        } -ArgumentList @((Join-Path $fixture.Repo '.scratch\other\mutations'), $fixture.Repo, $fixture.Config)
+        Assert-Equal $true $none.Passed
+    }
+    finally
+    {
+        Remove-MergeFixture $fixture
+    }
 }

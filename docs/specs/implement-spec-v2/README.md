@@ -2,7 +2,7 @@
 
 Reduce recurring Kiro spend without losing concurrent spec execution, recovery, or deterministic merge checks. Make cost visible during real work, not through a separate paid baseline. The first deliverable is usable with the current workflow.
 
-**Rollout:** All six tickets implemented. New runs use the [v2 rules template](../../../implement-spec/RULES-BASE.md#reviews). See [verification evidence](06-rollout.md#rollout-evidence) and [migration and rollback](../../../implement-spec/README.md#existing-runs-migration-and-rollback). Existing runs and standalone audit defaults are unchanged.
+**Rollout:** Tickets 01–06 implemented. Tickets 07–13 are planned, not deployed. New runs use the [v2 rules template](../../../implement-spec/RULES-BASE.md#reviews). See [verification evidence](06-rollout.md#rollout-evidence) and [migration and rollback](../../../implement-spec/README.md#existing-runs-migration-and-rollback). Existing runs and standalone audit defaults are unchanged.
 
 ## Local ticket index
 
@@ -17,7 +17,29 @@ Reduce recurring Kiro spend without losing concurrent spec execution, recovery, 
 
 Start 01 first. 02 is independent if capacity permits. Coordinate edits to `repo-toolkit/scripts/ipe.psm1` and its tests; dependency independence does not grant concurrent ownership of a file. These are proposed review assignments, not permission to bypass current gates. Record any approved bootstrap policy before dispatch; never use an unfinished exemption mechanism to approve itself.
 
-## Shared requirements
+## Pi and Kiro compatibility — planned
+
+One review policy, two execution harnesses. Keep Kiro usable on its own. Let Pi run a whole spec with local or cloud models without a Kiro installation. Harness selection controls **how** work runs; it never selects weaker coverage.
+
+| Ticket | Blocked by | Suggested independent review |
+| --- | --- | --- |
+| [07 — Reconcile branches and freeze compatibility fixtures](07-compatibility-baseline.md) | 06 | Sensitive: integration and gate behavior |
+| [08 — Route work by harness](08-harness-routing.md) | 07 | Sensitive: dispatch and recovery |
+| [09 — Run focused specification reviews in Pi](09-pi-spec-review.md) | 08 | Sensitive: worker isolation and evidence |
+| [10 — Adapt Pi repair and audit reviews](10-pi-repair-audit.md) | 09 | Sensitive: repair and audit replay |
+| [11 — Select models and reasoning by role](11-role-models.md) | 08 | Ticket; sensitive for permission or dispatch changes |
+| [12 — Account for local and cloud execution](12-provider-accounting.md) | 11 | Ticket; sensitive for budget enforcement |
+| [13 — Validate both harnesses and document rollout](13-cross-harness-rollout.md) | 10, 12 | Final integration plus sensitive coverage of enforcement |
+
+After 08, the review and model tracks can proceed independently with agreed receipt fields and exclusive ownership of overlapping files. Validate their combination in 13. The suggestions above do not override the current run policy.
+
+### Hard requirements for 07–13
+
+- **Backward compatibility is a release gate for every ticket.** Run the relevant [07 compatibility cases](07-compatibility-baseline.md#verification) before closing each ticket. No new dependency, repinning, policy rewrite or paid rerun for Kiro users. Preserve standalone commands, existing defaults, repository overrides, active workflows, v1 and v2 evidence, and legacy recovery under the original rules. Missing data in an old record is not permission to downgrade a new run.
+- Preserve the safeguards below. Keep one coordinator, one pinned harness and one Pi engine per run. No Kiro-to-Pi orchestration, automatic fallback, automatic model escalation, or changes to claim, verification or merge authority. No in-flight migration. Missing required capabilities block the affected route, not the other harness.
+- Use offline fixtures first. Live local validation requires a verified local endpoint and authorized delegation. Live Kiro or other paid calls require separate, explicit approval of scope and budget. These tickets grant neither permission. Record tests, failures, skipped coverage and actual usage in each ticket; never store credentials or private transcripts in the repo.
+
+## Shared requirements for 01–06
 
 - Keep parallel worktrees, run-scoped ledgers, shared resource leases, tracker ownership, focused tests, candidate pins, mutation checks, verification windows, full checks, immutable evidence and recovery. No changes to merger ownership, model selection or validation frequency in this effort.
 - Separate required review policy from evidence of completion. A narrower review can never satisfy a stronger requirement just because it found nothing. A valid exemption waives independent review only.

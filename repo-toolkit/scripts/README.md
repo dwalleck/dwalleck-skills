@@ -15,8 +15,9 @@ in the repo's config file. The module names no repo and no machine.
 - git 2.38 or later (Merge-Ticket -FastForwardOnly uses rebase --no-update-refs).
 - The .NET SDK the repo builds with. `Remove-LeakedTestDatabases` runs `cleanup-test-databases.cs` as a file-based
   app (`dotnet run --file`), so it needs .NET 10 or later.
-- Windows for `Use-Drive` (subst) and `Stop-TestHosts`. On other systems Use-Drive returns the tree unchanged, and
-  Stop-TestHosts throws NotSupported.
+- Windows, macOS or Linux. Drive mapping (`Use-Drive`, `UseSubst`, `DrivePool`, `Stop-TestHosts -Drive`) is a
+  Windows workaround for long paths: on other systems Use-Drive returns the tree unchanged, commands run in the tree
+  itself, and Stop-TestHosts takes `-Path` only (it reads the process list from `ps`).
 
 ## Running
 
@@ -41,7 +42,7 @@ pwsh -NoProfile -File .kiro\skills\repo-toolkit\scripts\ipe.ps1 help <Command>
 | 0 | pass |
 | 1 | fail, or an error (the message is on stderr) |
 | 2 | drive conflict (`Ipe.DriveConflict`): the requested letter maps another tree or is a real drive |
-| 3 | merge conflict (`Ipe.MergeConflict`, merge left in progress for the merger to resolve) or rebase conflict (`Ipe.RebaseConflict`, rebase aborted, branches unchanged) |
+| 3 | merge conflict (`Ipe.MergeConflict`, merge left in progress for the merger to resolve), mutation records that no longer match the merged tree (Merge-Ticket, merge left in progress for the merger to re-point them), or rebase conflict (`Ipe.RebaseConflict`, rebase aborted, branches unchanged) |
 
 ## Config
 
@@ -49,11 +50,15 @@ Commands look for the config in this order:
 
 1. `-ConfigPath <abs>`.
 2. `$env:IPE_CONFIG`.
-3. `<main repo root>\.kiro\repo-toolkit.psd1`, then the older name `<main repo root>\.kiro\implement-spec.psd1`. The
+3. `<main repo root>/.repo-toolkit.psd1`, then the fallbacks `<main repo root>/.kiro/repo-toolkit.psd1` and the
+   older name `<main repo root>/.kiro/implement-spec.psd1`. The
    main repo root is the parent of `git rev-parse --git-common-dir` for `-Worktree`, so a worktree finds the main
-   checkout's config even when the config is not committed. If both names exist, the command fails with
+   checkout's config even when the config is not committed. If more than one of them exists, the command fails with
    `Ipe.ConfigAmbiguous` ("both ... exist; delete one"), also for the commands that run without a config
    (Test-LineEndings, ReviewBundle). `-ConfigPath` and `IPE_CONFIG` skip this lookup.
+
+Paths in the config may separate with `\` or `/`; both work on every OS. The path of the config itself, like any
+path typed in a shell command, needs `/` off Windows.
 
 The config is validated when it is loaded. A missing key, a wrong type or an unknown key throws an error that names
 the key. Relative paths resolve against the targeted tree. `Sql.ConnectionFile` goes through environment-variable
@@ -64,9 +69,9 @@ printed or logged.
 
 Machine values (a deep clone that needs subst, another SQL port, slower timeouts) go in a **local overlay** beside the
 base file instead of in the committed config. The overlay is the base file's sibling `<stem>.local.psd1`
-(`repo-toolkit.local.psd1` beside `repo-toolkit.psd1`, `implement-spec.local.psd1` beside `implement-spec.psd1`,
+(`.repo-toolkit.local.psd1` beside `.repo-toolkit.psd1`, `repo-toolkit.local.psd1` beside `repo-toolkit.psd1`, `implement-spec.local.psd1` beside `implement-spec.psd1`,
 `foo.local.psd1` beside a `-ConfigPath foo.psd1`), for all three lookup routes. It is optional; without one the base
-applies as it is. Add `.kiro/*.local.psd1` to the repo's `.gitignore`: the overlay belongs to one machine.
+applies as it is. Add `.repo-toolkit.local.psd1` (or `.kiro/*.local.psd1`) to the repo's `.gitignore`: the overlay belongs to one machine.
 
 | Overlay key | Type | Merge |
 |---|---|---|
@@ -136,6 +141,9 @@ Example: a repo's committed config has `UseSubst = $false` for a clone at `C:\sr
 }
 ```
 
+- `Commit.DenyNames`: `'HANDOFF.md'` refuses a file of that name in any directory, without regard to case.
+  `'/HANDOFF.md'` refuses only that path from the repo root. Use the second form when the repo tracks a document of
+  the same name elsewhere (`docs/context/handoff.md`).
 - `Kind` is `xunit` (run with `dotnet test`) or `tunit` (run with `dotnet run --project ... -- --no-ansi --no-progress
   --timeout <TunitInner>`). When `Toolchain.TestMode` is `vstest`, each project also requires `Assembly` and `AdapterPath`; the
   toolkit runs the configured assembly with `vstest.console.exe` and does not invoke `dotnet test`.
@@ -216,7 +224,7 @@ Example: a repo's committed config has `UseSubst = $false` for a clone at `C:\sr
 
 ## Commands
 
-Every command also takes `-ConfigPath`.
+`Invoke-LocalWorkflow`, `Save-WorkflowEvidence`, `Save-VerificationEvidence` and `Compare-TrxIdentity` take explicit inputs instead of `-ConfigPath`. `Show-Files` accepts it and ignores it: it needs no config.
 
 ### Core and checks
 
@@ -224,11 +232,12 @@ Every command also takes `-ConfigPath`.
 |---|---|
 | `Invoke-Git -Worktree -Arguments [-TimeoutSeconds] [-AllowExitCodes] [-Bytes] [-Environment]` | Runs git with long paths on. Throws with git's stderr when the exit code is not allowed. |
 | `Search-Worktree -Worktree -Pattern [-Path] [-Fixed] [-IgnoreCase]` | Runs `git grep -n -I --untracked -E` and supports `\|` alternation. Searches worktrees and paths outside the workspace. No match returns an empty result with exit 0. |
+| `Show-Files -Paths 'a,b,c' [-Head <n>]` | Prints each file under a one-line header, `--- <path> (<n> lines)`, or `--- <path> (<n> lines, first <h> shown)` when `-Head` cuts it. Use it instead of `cat` calls with shell separators between them. A missing file prints `--- <path> (missing)` (a directory `(a directory, not shown)`) and the other files are still printed; the exit code is 0 either way. A relative path resolves against the current directory. |
 | `Edit-File -Path -Find -Replace -ExpectCount [-Occurrence]` | Replaces ordinal text and keeps the file's BOM and newline style. If the match count differs from `-ExpectCount`, it throws `Ipe.MatchCount` and leaves the file untouched. |
 | `Get-RunSummary -Path [-Kind auto\|tunit\|xunit\|msbuild]` | Parses a test or build log: totals, failed names, zero tests, warnings and errors. |
 | `Use-Drive -Worktree [-Drive] [-Unmap]` | Maps the tree to a free `DrivePool` letter, or reuses an existing mapping. A conflict exits 2. `-Unmap` removes only this tree's mapping. With `UseSubst = $false`, it returns the tree unchanged. |
 | `Use-Sql (-ScriptBlock \| -Check) [-Worktree]` | Runs `Sql.StartCommand`, probes `Sql.Server` over TCP, and sets `Sql.EnvVar` from `ConnectionFile` for the block only. A missing file fails closed. The value is never printed. |
-| `Stop-TestHosts (-Drive \| -Path) [-ListOnly]` | Lists or kills processes whose command line or executable is under the drive or path, with their child processes. |
+| `Stop-TestHosts (-Drive \| -Path) [-ListOnly]` | Lists or kills processes whose command line or executable is under the drive or path, with their child processes. `-Drive` is Windows only; elsewhere pass `-Path <tree>`. |
 | `Test-LineEndings -Worktree -Base [-Path] [-Fix]` | Checks changed and untracked text files against `-Base`. A BOM change fails, and so do mixed CRLF/LF endings. A whole-file rewrite is a warning. `-Fix` normalises mixed files and keeps each file's BOM. |
 | `Invoke-Format -Worktree -Base [-Paths] [-Drive]` | Runs `dotnet format whitespace` and then `style` with `--verify-no-changes` on changed `*.cs` files, or `-Paths`, filtered through `FormatExclusions`. An empty file set passes. `Toolchain.FormatMode = disabled` skips the formatter. The formatter child alone gets `DOTNET_CLI_UI_LANGUAGE=en-US`; stderr containing `Required references did not load` fails the pass even when dotnet exits zero. |
 | `Compare-Warnings -Worktree -BuildLog [-RepoRoot]` | Runs `Warnings.Script` on a build log. A missing script throws `Ipe.WarningsScriptMissing`. |
@@ -276,6 +285,28 @@ candidate arrays, rebuilds a missing `context.md` and `context_path` from the sa
 
 | `ReviewBundle -Worktree -Base -Out [-Tag]` | Writes a reviewer's evidence into `-Out` and never changes the tree: `log.txt` (`git log --format=fuller` of base..HEAD), `diffstat.txt` and a byte-exact `diff.patch` (merge-base..HEAD), `files.md` (each changed file's BOM and line endings before and after, flagged `BOM added`, `BOM removed` or `mixed`), `denied-paths.txt` (changed paths Commit-Change would refuse; `.vs` is always denied), `status.txt` (uncommitted paths, listed, not diffed), `full-check\` (copies of `<LogDir>\*-summary.txt` and `last-full-check.json`) and `index.md` (first line `# Review bundle <Tag>`). Only read-only git runs, with `GIT_OPTIONAL_LOCKS=0`. Exit 0 when the bundle is written (flags and denied paths are findings, not failures), 1 on an error. Runs without a config (LogDir `.ipe-logs`, deny segment `.vs`). Line endings are those of the committed blobs; under `core.autocrlf=true` they are normally LF, so BOM changes are the main finding there. |
 | `Save-VerificationEvidence -Root -Stage -Revision -Paths` | Requires an existing private non-Git run directory, a lowercase stage label, a full 40-hex revision, and unique existing input basenames. Copies bytes into a fresh stage/short-SHA/attempt directory, hashes each copy, and writes `manifest.json` last with the stage, revision, and SHA-256 values. The attempt is immutable and is a snapshot, not a verdict; archive the command result separately. |
+
+### Merge-Ticket and mutation records
+
+After `merge --no-commit` succeeds (and again on every `-Continue`), Merge-Ticket checks each active or control record
+of the feature against the merged tree: every `find` must match `expectedMatches` times, and the edited file must
+exist. When one does not, nothing else runs. The report names each record and why (`FAIL <id>: <file> matches 0,
+expected 1`, `FAIL <id>: <file> not found`, or the read error of a record that cannot be parsed), the exit code is 3
+and the merge stays in progress. To go on:
+
+1. In `-Integration`, re-point each named record: correct its `find` (and `replace`) to the merged code, or set
+   `status: stale` with a `staleReason` when the mutated logic is gone.
+2. Stage the record files with `git add`. `-Continue` refuses unstaged changes.
+3. Run `Merge-Ticket ... -Continue`. It validates again, then runs the full check and the mutations. A record edited in
+   the merge itself (its file differs from both parents) runs again, whichever source file it mutates.
+
+Or give up with `git merge --abort`.
+
+For the records it reruns, Merge-Ticket appends the usual verdict line, with `merge of <source sha> into <tip sha>` in
+place of the commit (the merge has none yet), stages the records and commits them in the merge commit. There is no
+second commit. If the mutations fail, the records are put back before `merge --abort`. Records outside the tree or
+untracked get no verdict line (the report says so). `-FastForwardOnly` makes no merge commit and writes no verdict
+lines; run `Invoke-Mutations -CommitVerdicts` on the source branch for those.
 
 `ReviewBundle -Out` rules, all checked before anything is deleted or written:
 
@@ -655,11 +686,11 @@ base-changed`) after a sync restores coverage too, with both of its runs exporte
 ## Self-tests
 
 ```
-pwsh -NoProfile -File .kiro\skills\repo-toolkit\scripts\tests\Run-SelfTests.ps1 [-Name <wildcard>]
+pwsh -NoProfile -File <repo-toolkit>/scripts/tests/Run-SelfTests.ps1 [-Name <wildcard>]
 ```
 
 The runner prints `PASS`/`FAIL` for each test and a total, and exits 1 on any failure. Tests that change git state run
-only in throwaway repos under `%TEMP%`. Fixtures are synthetic. The log fixtures are `fixtures\*.txt`, because repos
+only in throwaway repos under the temp directory. Off Windows the drive-mapping tests check that nothing is mapped. Fixtures are synthetic. The log fixtures are `fixtures\*.txt`, because repos
 often gitignore `*.log`.
 
 `-Name 'Test-Rollout*' -Sequential` runs the offline cross-provider scenarios. Keep the sibling skills in place. Use Windows for the full suite, including `subst`, and run `pwsh -NoProfile -File spec-review/tests/Test-Provider.ps1` from the skills root for the provider contracts. These fixtures never submit a Kiro workflow.

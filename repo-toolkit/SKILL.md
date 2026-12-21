@@ -2,8 +2,10 @@
 name: repo-toolkit
 description: >-
   Build, test, full check, focused test run, mutation run, worktree search,
-  line endings/BOM, warnings baseline, commit, merge, review bundle: in a repo
-  with a .kiro/repo-toolkit.psd1 (or .kiro/implement-spec.psd1) config, run
+  line endings/BOM, warnings baseline, commit, merge, review bundle, local
+  GitHub workflow verification on macOS and Parallels Windows: in a repo
+  with a .repo-toolkit.psd1 config (or .kiro/repo-toolkit.psd1, or
+  .kiro/implement-spec.psd1), run
   every one of these through scripts/ipe.ps1 instead of hand-written dotnet,
   git or PowerShell scripts. Also: subst drive mapping for deep paths, SQL
   container start and connection setup for tests, leaked test databases,

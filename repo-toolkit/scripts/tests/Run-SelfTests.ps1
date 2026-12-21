@@ -155,7 +155,8 @@ foreach ($file in $filesWithTests)
     $errFile = Join-Path $tempDir "$label.err"
     $arguments = @('-NoProfile', '-File', $selfPath, '-Name', $Name, '-_WorkerFile', $file,
         '-_WorkerIndex', $workerIndex, '-_WorkerCount', $filesWithTests.Count)
-    $proc = Start-Process -FilePath $pwsh -ArgumentList $arguments -PassThru -WindowStyle Hidden `
+    $processOptions = Get-TestStartProcessOptions
+    $proc = Start-Process -FilePath $pwsh -ArgumentList $arguments -PassThru @processOptions `
         -RedirectStandardOutput $outFile -RedirectStandardError $errFile
     $workers.Add([pscustomobject]@{ Label = $label; File = $file; Process = $proc; OutFile = $outFile; ErrFile = $errFile; Watch = [System.Diagnostics.Stopwatch]::StartNew() })
     $workerIndex++

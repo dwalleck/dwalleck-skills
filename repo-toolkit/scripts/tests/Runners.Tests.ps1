@@ -642,7 +642,7 @@ function Test-MutationsFailingTestsAreRedAndRestored
         $only = $result.Results[0]
         Assert-Equal @('m1', 'red', 'red', $true, 1, 3) @($only.Id, $only.Verdict, $only.Expected, $only.AsExpected, $only.Failed, $only.Total)
         Assert-Equal $before (Get-CalcBytes $fixture)
-        Assert-Equal "$($fixture.Letter):\" $state.Tests[0].Root
+        Assert-Equal $(if ($IsWindows) { "$($fixture.Letter):\" } else { $fixture.Repo }) $state.Tests[0].Root
         Assert-Equal '/*/*/CalcTests/*' $state.Tests[0].Filter
         Assert-Equal '30s' $state.Tests[0].InnerTimeout
         Assert-Equal 90 $state.Tests[0].TimeoutSeconds
@@ -651,7 +651,7 @@ function Test-MutationsFailingTestsAreRedAndRestored
         Assert-Contains $result.Report 'final rebuild: pass (Unit)'
         Assert-Contains $result.Report 'tree: clean (src, tests)'
         Assert-True (-not (Test-Path -LiteralPath (Join-Path $fixture.Repo '.ipe-logs\mutation-journal.json'))) 'the journal was left behind'
-        Assert-True (-not ((& subst) -join "`n").Contains("$($fixture.Letter):\")) 'the drive is still mapped'
+        Assert-True (-not ((Get-TestSubstLines) -join "`n").Contains("$($fixture.Letter):\")) 'the drive is still mapped'
     }
     finally
     {
@@ -1048,7 +1048,7 @@ function Test-FullCheckPassesAndWritesSummaryAndRecord
         Assert-Equal @($true, $true, $true) @($state.Tests | ForEach-Object { $_.NoBuild })
         Assert-Equal @($true, $true, $true) @($state.Tests | ForEach-Object { $_.SqlSet })
         Assert-Equal $head (Invoke-TestGit -Repo $fixture.Repo -Arguments @('rev-parse', 'HEAD')).Trim()
-        Assert-True (-not ((& subst) -join "`n").Contains("$($fixture.Letter):\")) 'the drive is still mapped'
+        Assert-True (-not ((Get-TestSubstLines) -join "`n").Contains("$($fixture.Letter):\")) 'the drive is still mapped'
     }
     finally
     {
@@ -1840,5 +1840,78 @@ function Test-MutationsCommitVerdictsRefusesBadCombinationsBeforeRunning
     finally
     {
         Remove-RunnerTree $fixture
+    }
+}
+
+function Test-PublishProjectRefusesAnOutputInsideAnyWorktree
+{
+    Import-IpeForTest
+    Install-RunnerSeams
+    & (Get-Module ipe) {
+        function script:Invoke-IpePublish
+        {
+            param([string]$Root, [string]$ProjectPath, [string]$Output, [string]$Configuration, [string]$LogPath, [int]$TimeoutSeconds)
+
+            $state = $global:IpeRunnerTest
+            $state.Publishes.Add([pscustomobject]@{ Root = $Root; ProjectPath = $ProjectPath; Output = $Output; Configuration = $Configuration; TimeoutSeconds = $TimeoutSeconds })
+            [System.IO.File]::WriteAllText($LogPath, "fake publish`n")
+            return [pscustomobject]@{
+                ExitCode = $state.PublishExit; TimedOut = $false; ElapsedSeconds = 0.3; LogPath = $LogPath
+                Summary = [pscustomobject]@{ Errors = $state.PublishExit; Warnings = 0 }
+            }
+        }
+    }
+    $fixture = $null
+    $outside = $null
+    try
+    {
+        $fixture = New-RunnerTree
+        $outside = New-TempDir
+        $state = New-RunnerState
+        $state.Publishes = [System.Collections.Generic.List[object]]::new()
+        $state.PublishExit = 0
+        Write-TestBytes -Path (Join-Path $fixture.Repo 'src\App\App.csproj') -Text "<Project />`n"
+        $linked = Join-Path $outside 'wt'
+        Invoke-TestGit -Repo $fixture.Repo -Arguments @('worktree', 'add', '-q', '-b', 'other', $linked, 'main') | Out-Null
+        $publish = {
+            param([string]$Output, [string]$Project = 'src/App/App.csproj', [string]$Configuration)
+            $arguments = @{ Worktree = $fixture.Repo; Project = $Project; Output = $Output; ConfigPath = $fixture.Config }
+            if ($Configuration)
+            {
+                $arguments.Configuration = $Configuration
+            }
+
+            Use-TestEnvironment -Variables @{ IPE_CONFIG = $null } -ScriptBlock { Publish-Project @arguments }
+        }
+        foreach ($inside in @($fixture.Repo, (Join-Path $fixture.Repo 'out'), (Join-Path $fixture.Repo 'src\App\bin\publish'), $linked, (Join-Path $linked 'out')))
+        {
+            Assert-Throws { & $publish $inside } -ErrorId 'Ipe.BadArguments' -MessageLike '*is inside the git worktree*' | Out-Null
+        }
+
+        Assert-Throws { & $publish (Join-Path $outside 'app') 'src/App/Missing.csproj' } -ErrorId 'Ipe.BadArguments' -MessageLike '*is not a project file in*' | Out-Null
+        Assert-Throws { & $publish 'relative/out' } -ErrorId 'Ipe.RelativePath' | Out-Null
+        Assert-Equal 0 $state.Publishes.Count
+
+        $target = Join-Path $outside 'app'
+        $result = & $publish $target
+        Assert-Equal 0 $result.ExitCode
+        Assert-Equal @(
+            'publish src/App/App.csproj (Release): pass, 0 error(s), 0 warning(s), 0.3 s'
+            "output: $target"
+            "log: $(Join-Path $fixture.Repo '.ipe-logs\publish-App.log')"
+        ) $result.Report
+        Assert-Equal @('Release', $target, 60) @($state.Publishes[0].Configuration, $state.Publishes[0].Output, $state.Publishes[0].TimeoutSeconds)
+        Assert-True ($state.Publishes[0].ProjectPath.Replace('\', '/').EndsWith('/src/App/App.csproj')) 'the project path is not under the root'
+        Assert-True (-not ((Get-TestSubstLines) -join "`n").Contains("$($fixture.Letter):\")) 'the drive is still mapped'
+
+        $state.PublishExit = 1
+        $failed = & $publish $target 'src/App/App.csproj' 'Debug'
+        Assert-Equal 1 $failed.ExitCode
+        Assert-Equal 'publish src/App/App.csproj (Debug): FAIL (exit 1), 1 error(s), 0 warning(s), 0.3 s' $failed.Report[0]
+    }
+    finally
+    {
+        Remove-RunnerTree $fixture
+        Remove-TempDir $outside
     }
 }

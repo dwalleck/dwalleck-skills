@@ -8,6 +8,18 @@ Deliver the authorized ticket graph on one integration branch and resolve work t
 
 For a pause, reconnect, compaction or unfinished run, use [PAUSE-RESUME.md](PAUSE-RESUME.md) before dispatch. Keep the existing run's rules and obligations. For a new run, copy [RULES-BASE.md](RULES-BASE.md) to `rules.md` beside the out-of-repo `ledger.md`. Its **Reviews** section selects the route and governs every checkpoint. Use [PROMPTS.md](PROMPTS.md) for role briefs. Use the installed sibling repo-toolkit's `scripts/ipe.ps1 help <Command>` for command mechanics.
 
+See the [workflow glossary](GLOSSARY.md) for the distinction between the frontier and the foundation wave, lanes and tracks, and review verdicts and dispositions.
+
+For Pi execution and recovery read [PI.md](PI.md) before any claim. The existing Pi level-review route is not v2 coverage. Stop before claiming if a required v2 adapter is unavailable. Kiro does not need Pi or its dependencies.
+
+## Foundation selection
+
+At the start of the run, consider only authorized implementation tickets not yet merged into the starting integration revision. Use only blocking dependencies between those tickets. Related links, parentage and joint acceptance do not count. External prerequisites still govern dispatch.
+
+For a new run without a project-specific wave, select **every** ticket with no prerequisite in that set and at least **two distinct downstream tickets** in the set. Count direct and indirect dependents once each, even when several paths reach them. Record the selected IDs and counts (or `none`) in the ledger. This is a review checkpoint, not a dispatch order or an additional dependency. Reuse it on resume rather than selecting a new wave as tickets merge.
+
+For example, if A and B both block C, and C blocks D and E, A and B each have three downstream tickets. C has two but still depends on A and B. The foundation wave is A and B. A run authorized for C alone has no foundation wave.
+
 ## Steps
 
 1. **Pin the run.** Record the run ID, authoritative tracker lookup, scope, integration branch and full base, rules version, review route, model, numbered decisions, tracker follow-up policy, budget or explicit absence of a limit, and trusted config. Identify the fixed prerequisite wave, its downstream consumers, applicable standards and sources once. Refresh affected pointers if they change. Compute the frontier using **Tracker and scope** in the rules. Register with `Register-Run -LedgerPath <ledger> -Session <root session id>` and check sign-in before dispatch.
@@ -45,6 +57,16 @@ Show the summary at merge, escalation, second unsuccessful repair, foundation co
 - Install the hooks once per machine: copy `implement-spec\hooks\implement-spec-postcompact.json` and `implement-spec-precompact.json` into `~\.kiro\hooks`, replacing `<repo-toolkit scripts dir>` in each command with the absolute `scripts` folder of an installed repo-toolkit copy.
 - `PreCompact` runs `Write-CompactionNote` on automatic compaction. `PostCompact` runs `Get-StateCard` for registered sessions only. Read the listed files and reconcile the checkpoint before acting. Register each new root session. Set `compaction.excludeMessages` to about 4 to keep recent messages verbatim.
 - Workflow steps do not auto-compact in kiro-cli 3.11.1. End a single-step launch needing a decision per **Handoff and messages**.
+
+## Final review on the last candidate
+
+Only when explicitly opted in by the run rules, and only when one clean, independently reviewed candidate contains the current integration tip and completes the authorized scope. Every other in-scope ticket must be integrated, foundation review settled and each scope base known. Check the tracker and ledger, not just an empty queue. If the project requires review after integration, or an outstanding decision or missing evidence prevents a complete review, use the ordinary order.
+
+Before reserving the window, prepare step 8's required final coverage over `<scope-base-sha>..<candidate-sha>` under the pinned policy. Never substitute an audit for required v2 axes. Label focused results by revision and list pending checks. Hold affected tickets, including earlier work that now needs correction. Resolve blockers on the candidate with one writer and independent repair review per **Reviews**. Record scope, integration tip, reviewed head/tree, report chain and outstanding evidence in the ledger.
+
+Continue step 5. Verify the final candidate against the reserved integration tip, not the scope base or the last repair. Include all affected features in the mutation comparison. Inspect candidate results against open questions before merging. Recheck pins on resume and before merge. On drift follow **Verification window**; on a new blocker stop, repair, review and repeat invalidated checks.
+
+V2 still requires successful final gate replay and full verification on the exact landed SHA. A merge commit with an identical tree but different SHA needs fresh coverage. At step 8 count this review once only if the scope and requirements still match, independent review covers every change through the verified head, the recorded integration parent and candidate match the landing, and the integrated tree equals the reviewed tree. Inspect actual results against outstanding questions, including required post-merge checks. Resolve new blockers under **Reviews** and repeat invalidated checks. If coverage cannot be established, review the integrated scope in the ordinary order.
 
 ## Watching the run
 

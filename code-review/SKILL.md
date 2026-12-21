@@ -14,8 +14,7 @@ For [implement-spec v2](../implement-spec/RULES-BASE.md#reviews), root routes or
 
 ## Arguments
 
-Parse the text after `/code-review` (above, or the user's request if it was not
-substituted). Tokens can come in any order.
+Parse `/skill:code-review` in Pi, `/code-review` elsewhere, or the caller's instructions if the placeholder was not substituted. Tokens can come in any order.
 
 - **Repair mode**: `repair --base <last-reviewed-sha> --findings <report-path> <repaired-sha>`. Handle this before level parsing. A missing argument or stray `--findings` is an error, not a normal review. Follow [Repair review](references/repair-review.md).
 
@@ -52,6 +51,8 @@ substituted). Tokens can come in any order.
 | high | 3+5 angles → 1-vote verify (recall-biased) | same 8 | up to 6 | recall | no | 10 |
 | max | 5+5 angles → 1-vote verify → sweep | A, B, C, D, E + the same 5 (10) | up to 8 | max | yes, up to 8 more | 15 |
 
+For Pi `implement-spec` runs with [conditional efficiency](references/pi-route.md#conditional-efficiency) pinned, apply that decision before dispatching `max` finders. Only the dedicated efficiency finder can be omitted; all other matrix settings stand.
+
 Default cap applies to diff, path and PR targets; branch targets and
 implement-spec reviews default to `all` (see Arguments).
 
@@ -85,16 +86,17 @@ Angle files:
 ## Run order
 
 The main agent parses the arguments, gathers the diff once, and prints the
-output. At medium and above, finding, verifying, and sweeping run in a
-background Kiro workflow by default; in sub-agents, or in this context, only
-when no workflow can run.
+output. In the medium, high and max pipelines, review workers are separate from the implementer and verification is separate from finding. For implement-spec, stop if the independent route is unavailable or incomplete. An inline self-check cannot satisfy that gate.
 
 1. **Phase 0 — Gather the diff** (below). At low, the pass file's one-call
    read replaces it (for a PR target, that read is the Phase 0 PR command).
 2. **minimal / low**: read the level's pass file from the matrix, run it
    yourself, and go to Output (`route: inline`, `verification: none at this
    level`).
-3. **Choose the route** (medium, high, max). Take the first that applies:
+3. **Choose the route** (medium, high, max). Use the caller's pinned runtime. Delegate only with authorization; otherwise ask if independent review is required, or disclose an inline pass for a standalone review.
+   - **Pi:** follow [the Pi route](references/pi-route.md) for `subagents` (Durable) or `subagent` (pi-subagents). Do not install Kiro assets or run Kiro fallback logic. Return here for Output.
+   - **Other hosts:** take the first applicable route below. For implement-spec, a launch or verification failure blocks the affected review instead of invoking the fallback described for standalone reviews.
+
    1. **Workflow route** — the `run_workflow` tool is available (listed among
       your tools, or loadable through tool search). This is the default. Follow
       "Workflow route" below.
@@ -105,8 +107,8 @@ when no workflow can run.
       `references/inline-bundle.md`, which holds every other reference file
       the route needs.
 
-   `subagent` is only the tools-config and permissions name of the sub-agent
-   capability; the tool you call is `invoke_sub_agent`. In Kiro CLI with
+   In Kiro only, `subagent` is the permissions name and the tool is
+   `invoke_sub_agent`. In Kiro CLI with
    Workflows enabled, the main chat often has only `run_workflow`; that is
    expected, not an error.
 4. **Output**: read `references/output.md` and follow it. On the workflow
@@ -221,8 +223,8 @@ If the diff is empty, say there is nothing to review and stop.
 
 ## Dedup
 
-The rule is in `references/dedup.md`. On the workflow route the verify step
-applies it; on the sub-agent and in-context routes you do.
+The rule is in `references/dedup.md`. On the Kiro workflow route the verify step
+applies it; on Pi, sub-agent and in-context routes you do.
 
 ## Output
 

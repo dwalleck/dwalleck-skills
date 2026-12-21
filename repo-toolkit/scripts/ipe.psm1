@@ -64,8 +64,9 @@ $script:TimeoutsSchema = [ordered]@{
     GitSeconds = 'int'; SubstSeconds = 'int'; SqlStartSeconds = 'int'; SqlProbeSeconds = 'int'; CleanupSeconds = 'int'
     FocusedSeconds = 'int'; MutationHangSeconds = 'int'; InstallSeconds = 'int?'; ReviewFilterSeconds = 'int?'
 }
-# Default config file names under <main repo root>\.kiro, newest first; the second is the pre-repo-toolkit name.
-$script:ConfigFileNames = @('repo-toolkit.psd1', 'implement-spec.psd1')
+# Default config files under <main repo root>, in lookup order: the neutral location, then the .kiro fallbacks
+# (the last is the pre-repo-toolkit name).
+$script:ConfigFileNames = @('.repo-toolkit.psd1', '.kiro/repo-toolkit.psd1', '.kiro/implement-spec.psd1')
 # A base config's local overlay is its sibling <stem>.local.psd1. It may set only these machine keys: a $null value
 # is a top-level key typed by $script:ConfigSchema, a schema is a section whose listed keys may be set.
 $script:OverlaySuffix = '.local.psd1'
@@ -118,11 +119,61 @@ function Assert-IpeAbsolutePath
     }
 }
 
+function Resolve-IpeLinks
+{
+    # Off Windows a tree is often reached through a symlink (/var is /private/var on macOS) while git reports the
+    # resolved path. Resolves every link in the path, so both spellings compare equal. Parts that do not exist stay
+    # as given.
+    param([Parameter(Mandatory)][string]$Path)
+
+    $pending = $Path
+    for ($hop = 0; $hop -lt 40; $hop++)
+    {
+        $root = [System.IO.Path]::GetPathRoot($pending)
+        $parts = $pending.Substring($root.Length).Split([char[]]@('/'), [System.StringSplitOptions]::RemoveEmptyEntries)
+        $current = $root
+        $target = $null
+        for ($i = 0; $i -lt $parts.Count; $i++)
+        {
+            $current = [System.IO.Path]::Combine($current, $parts[$i])
+            try
+            {
+                $link = [System.IO.DirectoryInfo]::new($current).ResolveLinkTarget($true)
+            }
+            catch [System.IO.IOException], [System.UnauthorizedAccessException]
+            {
+                return $pending
+            }
+
+            if ($null -ne $link)
+            {
+                $rest = if ($i + 1 -lt $parts.Count) { $parts[($i + 1)..($parts.Count - 1)] -join '/' } else { '' }
+                $target = if ($rest) { [System.IO.Path]::Combine($link.FullName, $rest) } else { $link.FullName }
+                break
+            }
+        }
+
+        if ($null -eq $target)
+        {
+            return $pending
+        }
+
+        $pending = [System.IO.Path]::GetFullPath($target)
+    }
+
+    return $pending
+}
+
 function Get-IpeNormalPath
 {
     param([Parameter(Mandatory)][string]$Path)
 
     $full = [System.IO.Path]::GetFullPath($Path)
+    if (-not $IsWindows)
+    {
+        $full = Resolve-IpeLinks -Path $full
+    }
+
     $root = [System.IO.Path]::GetPathRoot($full)
     if ($full.Length -gt $root.Length)
     {
@@ -735,7 +786,7 @@ function Import-IpeConfig
             {
                 # Seed paths stay under the tree root: no rooted paths and no '.' or '..' segments.
                 $segments = $entry.Split([char[]]@('\', '/'))
-                if ([System.IO.Path]::IsPathRooted($entry) -or $segments -contains '.' -or $segments -contains '..')
+                if ($entry -match '^(?:[a-z]:|[\\/])' -or $segments -contains '.' -or $segments -contains '..')
                 {
                     throw (New-IpeErrorRecord -ErrorId 'Ipe.ConfigInvalid' -Message "config ${label}: key 'WorktreeSeed.${seedKey}[$index]' must be a repo-relative path without '.' or '..' segments, found '$entry'" -Category InvalidData)
                 }
@@ -757,7 +808,7 @@ function Import-IpeConfig
                 $installDir = $install.WorkingDirectory
                 # The install step runs inside the new tree, so its working directory stays repo-relative.
                 $installSegments = $installDir.Split([char[]]@('\', '/'))
-                if ([System.IO.Path]::IsPathRooted($installDir) -or $installSegments -contains '.' -or $installSegments -contains '..')
+                if ($installDir -match '^(?:[a-z]:|[\\/])' -or $installSegments -contains '.' -or $installSegments -contains '..')
                 {
                     throw (New-IpeErrorRecord -ErrorId 'Ipe.ConfigInvalid' -Message "config ${label}: key '${installPrefix}WorkingDirectory' must be a repo-relative path without '.' or '..' segments, found '$installDir'" -Category InvalidData)
                 }
@@ -786,6 +837,12 @@ function Import-IpeConfig
 
     $configDirectory = [System.IO.Path]::GetDirectoryName((Get-IpeNormalPath $ConfigPath))
     $connectionFile = [System.Environment]::ExpandEnvironmentVariables($data.Sql.ConnectionFile)
+    if (-not $IsWindows)
+    {
+        # A config written on Windows separates with backslashes, like every other path in it.
+        $connectionFile = $connectionFile.Replace('\', '/')
+    }
+
     if (-not [System.IO.Path]::IsPathFullyQualified($connectionFile))
     {
         $connectionFile = [System.IO.Path]::GetFullPath([System.IO.Path]::Combine($configDirectory, $connectionFile))
@@ -852,7 +909,7 @@ function Resolve-IpeConfig
         $root = Get-IpeMainRepoRoot -Worktree $Worktree
         if ($root)
         {
-            $candidates = @($script:ConfigFileNames | ForEach-Object { Join-Path $root '.kiro' $_ })
+            $candidates = @($script:ConfigFileNames | ForEach-Object { Join-IpeTreePath -Root $root -Relative $_ })
             $found = @($candidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf })
             if ($found.Count -gt 1)
             {
@@ -872,7 +929,7 @@ function Resolve-IpeConfig
     }
 
     $looked = if ($candidates.Count -gt 0) { " (looked for $($candidates -join ' and '))" } else { '' }
-    throw (New-IpeErrorRecord -ErrorId 'Ipe.ConfigNotFound' -Message "no config: pass -ConfigPath, set IPE_CONFIG, or create <main repo root>\.kiro\repo-toolkit.psd1 (or the older <main repo root>\.kiro\implement-spec.psd1)$looked" -Category ObjectNotFound)
+    throw (New-IpeErrorRecord -ErrorId 'Ipe.ConfigNotFound' -Message "no config: pass -ConfigPath, set IPE_CONFIG, or create <main repo root>/.repo-toolkit.psd1 (or the fallbacks <main repo root>/.kiro/repo-toolkit.psd1 and <main repo root>/.kiro/implement-spec.psd1)$looked" -Category ObjectNotFound)
 }
 
 function ConvertFrom-IpeBytes
@@ -1687,6 +1744,63 @@ function Search-Worktree
     }
 }
 
+function Show-Files
+{
+    # Prints each file under a one-line header, so nobody writes shell separators between cat calls. Needs no config;
+    # -ConfigPath is accepted like on every command and ignored. A relative path resolves against the current directory.
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string[]]$Paths,
+        [ValidateRange(1, 2147483647)][int]$Head,
+        [string]$ConfigPath
+    )
+
+    $base = (Get-Location -PSProvider FileSystem).ProviderPath
+    $report = [System.Collections.Generic.List[string]]::new()
+    $missing = [System.Collections.Generic.List[string]]::new()
+    foreach ($path in $Paths)
+    {
+        $full = [System.IO.Path]::GetFullPath($path, $base)
+        if (Test-Path -LiteralPath $full -PathType Container)
+        {
+            $missing.Add($path)
+            $report.Add("--- $path (a directory, not shown)")
+            continue
+        }
+
+        if (-not (Test-Path -LiteralPath $full -PathType Leaf))
+        {
+            $missing.Add($path)
+            $report.Add("--- $path (missing)")
+            continue
+        }
+
+        try
+        {
+            $lines = Split-IpeLines ([System.IO.File]::ReadAllText($full))
+        }
+        catch [System.IO.IOException], [System.UnauthorizedAccessException]
+        {
+            $missing.Add($path)
+            $report.Add("--- $path (unreadable: $($_.Exception.Message))")
+            continue
+        }
+
+        if ($Head -gt 0 -and $lines.Count -gt $Head)
+        {
+            $report.Add("--- $path ($($lines.Count) lines, first $Head shown)")
+            $report.AddRange([string[]]@($lines | Select-Object -First $Head))
+        }
+        else
+        {
+            $report.Add("--- $path ($($lines.Count) lines)")
+            $report.AddRange([string[]]$lines)
+        }
+    }
+
+    return [pscustomobject]@{ ExitCode = 0; Shown = $Paths.Count - $missing.Count; Missing = $missing.ToArray(); Report = $report.ToArray() }
+}
+
 function Edit-File
 {
     [CmdletBinding()]
@@ -2057,6 +2171,39 @@ function Use-Sql
     }
 }
 
+function Get-IpeProcessTable
+{
+    # Every process as ProcessId, ParentProcessId, Name, CommandLine, ExecutablePath: Win32_Process on Windows, ps
+    # elsewhere (where the command line starts with the executable, so ExecutablePath stays empty).
+    if ($IsWindows)
+    {
+        return @(Get-CimInstance -ClassName Win32_Process | ForEach-Object {
+                [pscustomobject]@{
+                    ProcessId = [int]$_.ProcessId; ParentProcessId = [int]$_.ParentProcessId; Name = [string]$_.Name
+                    CommandLine = [string]$_.CommandLine; ExecutablePath = [string]$_.ExecutablePath
+                }
+            })
+    }
+
+    $result = Invoke-IpeProcess -FilePath 'ps' -ArgumentList @('-axww', '-o', 'pid=,ppid=,args=') -WorkingDirectory ([System.IO.Path]::GetTempPath()) -TimeoutSeconds 30
+    if ($result.TimedOut -or $result.ExitCode -ne 0)
+    {
+        throw (New-IpeErrorRecord -ErrorId 'Ipe.ProcessListFailed' -Message "ps failed (exit $($result.ExitCode)): $($result.StdErr)")
+    }
+
+    return @(foreach ($line in (Split-IpeLines $result.StdOut))
+        {
+            if ($line -match '^\s*(\d+)\s+(\d+)\s+(.*)$')
+            {
+                $commandLine = $Matches[3]
+                [pscustomobject]@{
+                    ProcessId = [int]$Matches[1]; ParentProcessId = [int]$Matches[2]
+                    Name = [System.IO.Path]::GetFileName(($commandLine -split '\s+', 2)[0]); CommandLine = $commandLine; ExecutablePath = ''
+                }
+            }
+        })
+}
+
 function Stop-TestHosts
 {
     [CmdletBinding(DefaultParameterSetName = 'Drive')]
@@ -2067,22 +2214,26 @@ function Stop-TestHosts
         [string]$ConfigPath
     )
 
-    if (-not $IsWindows)
-    {
-        throw [System.PlatformNotSupportedException]::new('Stop-TestHosts needs Win32_Process and runs on Windows only')
-    }
-
     if ($PSCmdlet.ParameterSetName -eq 'Drive')
     {
+        if (-not $IsWindows)
+        {
+            throw [System.PlatformNotSupportedException]::new('Stop-TestHosts -Drive runs on Windows only; pass -Path <tree>')
+        }
+
         $needle = "$(ConvertTo-IpeDriveLetter $Drive):\"
+        $needles = @($needle)
     }
     else
     {
         Assert-IpeAbsolutePath -Path $Path -Name 'Path'
         $needle = Get-IpeNormalPath $Path
+        # A process may have been started through the unresolved spelling of a symlinked path.
+        $given = [System.IO.Path]::GetFullPath($Path).TrimEnd([char[]]@('\', '/'))
+        $needles = @(@($needle, $given) | Where-Object { $_ } | Select-Object -Unique)
     }
 
-    $all = @(Get-CimInstance -ClassName Win32_Process)
+    $all = @(Get-IpeProcessTable)
     $byId = @{}
     foreach ($process in $all)
     {
@@ -2097,10 +2248,22 @@ function Stop-TestHosts
     }
 
     [void]$protected.Add($PID)
-    $matched = @($all | Where-Object {
-            -not $protected.Contains([int]$_.ProcessId) -and (
-                ($_.CommandLine -and $_.CommandLine.IndexOf($needle, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) -or
-                ($_.ExecutablePath -and $_.ExecutablePath.IndexOf($needle, [System.StringComparison]::OrdinalIgnoreCase) -ge 0))
+    $matched = @(foreach ($process in $all)
+        {
+            if ($protected.Contains([int]$process.ProcessId))
+            {
+                continue
+            }
+
+            foreach ($candidate in $needles)
+            {
+                if (($process.CommandLine -and $process.CommandLine.IndexOf($candidate, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) -or
+                    ($process.ExecutablePath -and $process.ExecutablePath.IndexOf($candidate, [System.StringComparison]::OrdinalIgnoreCase) -ge 0))
+                {
+                    $process
+                    break
+                }
+            }
         })
 
     $report = [System.Collections.Generic.List[string]]::new()
@@ -2583,6 +2746,8 @@ $script:VerdictLinePattern = '^- Verified \d{4}-\d{2}-\d{2} at .+: .+; restored\
 $script:MutationRecordKeys = @('id', 'status', 'staleReason', 'project', 'script', 'filter', 'file', 'find', 'replace', 'expectedMatches', 'occurrence', 'edits')
 $script:MutationEditKeys = @('file', 'find', 'replace', 'expectedMatches', 'occurrence')
 $script:MutationJournalName = 'mutation-journal.json'
+# A verdict line as -AppendVerdicts writes it. A record that only gained such lines has not changed.
+$script:VerdictLinePattern = '^- Verified \d{4}-\d{2}-\d{2} at .+: .+; restored\.\s*$'
 
 function Assert-IpeName
 {
@@ -2848,7 +3013,7 @@ function Format-IpeRunCounts
     return "total $($summary.Total), passed $($summary.Succeeded), failed $($summary.Failed), skipped $($summary.Skipped), exit $($Run.ExitCode)"
 }
 
-function Get-IpeTrxResults
+function Read-IpeTrx
 {
     param([Parameter(Mandatory)][string]$Path)
 
@@ -2865,6 +3030,14 @@ function Get-IpeTrxResults
         $reader.Dispose()
     }
 
+    return $document
+}
+
+function Get-IpeTrxResults
+{
+    param([Parameter(Mandatory)][string]$Path)
+
+    $document = Read-IpeTrx $Path
     $results = [System.Collections.Generic.List[object]]::new()
     foreach ($node in $document.GetElementsByTagName('UnitTestResult'))
     {
@@ -3229,6 +3402,8 @@ function New-IpeRecordError
 
 function ConvertTo-IpeMutationEdit
 {
+    # Stale skips the check that the edited file exists (a stale record's file may be gone; Merge-Ticket also passes it
+    # to report a missing file as a failed record and not as an error).
     param([Parameter(Mandatory)][System.Collections.IDictionary]$Data, [Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$Tree, [bool]$Stale, [string]$Where = '')
 
     foreach ($key in $Data.Keys)
@@ -3240,7 +3415,7 @@ function ConvertTo-IpeMutationEdit
     }
 
     $file = $Data['file']
-    if ($file -isnot [string] -or $file -eq '' -or [System.IO.Path]::IsPathRooted($file) -or @($file -split '[\\/]') -contains '..')
+    if ($file -isnot [string] -or $file -eq '' -or $file -match '^(?:[a-z]:|[\\/])' -or @($file -split '[\\/]') -contains '..')
     {
         throw (New-IpeRecordError -Path $Path -Problem "'file'$Where must be a path relative to the tree root, without '..'")
     }
@@ -3328,7 +3503,7 @@ function ConvertTo-IpeMutationRecord
         # A script record runs a repo script (for example a browser test wrapper) instead of a configured test project.
         $scriptName = $Data['script']
         if ($scriptName -isnot [string] -or $scriptName -eq '' -or -not $scriptName.EndsWith('.ps1', [System.StringComparison]::OrdinalIgnoreCase) -or
-            [System.IO.Path]::IsPathRooted($scriptName) -or @($scriptName -split '[\\/]' | Where-Object { $_ -eq '.' -or $_ -eq '..' }).Count -gt 0)
+            $scriptName -match '^(?:[a-z]:|[\\/])' -or @($scriptName -split '[\\/]' | Where-Object { $_ -eq '.' -or $_ -eq '..' }).Count -gt 0)
         {
             throw (New-IpeRecordError -Path $Path -Problem "'script' must be a .ps1 path relative to the tree root, without '.' or '..' segments")
         }
@@ -3583,6 +3758,7 @@ function Test-IpeMutationRecords
     $all = [System.Collections.Generic.List[string]]::new()
     $failLines = [System.Collections.Generic.List[string]]::new()
     $failedIds = [System.Collections.Generic.List[string]]::new()
+    $failures = @{}
     $checked = 0
     $mismatched = 0
     $validated = 0
@@ -3625,7 +3801,9 @@ function Test-IpeMutationRecords
             if (-not $failedIds.Contains($record.Id))
             {
                 $failedIds.Add($record.Id)
+                $failures[$record.Id] = [System.Collections.Generic.List[string]]::new()
             }
+            $failures[$record.Id].Add($line)
         }
     }
 
@@ -3647,8 +3825,122 @@ function Test-IpeMutationRecords
 
     return [pscustomobject]@{
         ExitCode = if ($mismatched -eq 0) { 0 } else { 1 }; Records = $Records; Checked = $checked; Mismatched = $mismatched
-        FailedIds = $failedIds.ToArray(); FailLines = $failLines.ToArray(); CountLine = $countLine; Report = $report.ToArray()
+        FailedIds = $failedIds.ToArray(); Failures = $failures; FailLines = $failLines.ToArray(); CountLine = $countLine; Report = $report.ToArray()
     }
+}
+
+function Get-IpeMutationInventory
+{
+    param($Tree, $Config)
+
+    $template = $Config.MutationSpecDir.Replace('\','/').TrimEnd('/')
+    if (!$template.Contains('{feature}')) { throw 'Mutation comparison requires a {feature} directory template' }
+    $pattern = '^' + [regex]::Escape($template).Replace([regex]::Escape('{feature}'), '([^/]+)') + '/[^/]+\.md$'
+    $paths = Split-IpeNul (Invoke-Git $Tree @('ls-files','-z','--cached')).StdOut
+    $features = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($path in $paths)
+    {
+        if ($path -match $pattern) { [void]$features.Add($Matches[1]) }
+    }
+
+    $inventory = [ordered]@{}
+    foreach ($slug in $features)
+    {
+        Assert-IpeName $slug Feature
+        $dir = Join-IpeTreePath $Tree $template.Replace('{feature}', $slug)
+        # A missing target is a per-edit failure, not a reason to stop reading the feature.
+        $records = Read-IpeMutationRecords -Directory $dir -Tree $Tree -Config $Config -AllowMissingFiles
+        $check = Test-IpeMutationRecords -Records $records -Parsed $records.Count -Directory $dir
+        foreach ($record in $records)
+        {
+            $key = "${slug}:$($record.Id)"
+            $inventory.Add($key, [pscustomobject]@{
+                Feature = $slug; Record = $record; Failure = $check.Failures[$record.Id] -join '; '
+            })
+        }
+    }
+    return $inventory
+}
+
+function Compare-MutationBaseline
+{
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$Worktree,
+        [Parameter(Mandatory)][string]$Integration,
+        [Parameter(Mandatory)][ValidatePattern('^[0-9a-f]{40}\z')][string]$Base,
+        [Parameter(Mandatory)][string[]]$Feature,
+        [string[]]$Required = @(),
+        [string]$ConfigPath
+    )
+
+    foreach ($slug in $Feature) { Assert-IpeName $slug Feature }
+    Assert-IpeAbsolutePath $Worktree Worktree
+    Assert-IpeAbsolutePath $Integration Integration
+    $config = Resolve-IpeConfig -Worktree $Worktree -ConfigPath $ConfigPath
+    $head = Get-IpeHead $Worktree
+    $checkPins = {
+        if ((Get-IpeHead $Integration) -cne $Base -or (Get-IpeHead $Worktree) -cne $head) { throw 'Mutation comparison pin mismatch' }
+        foreach ($tree in $Integration, $Worktree)
+        {
+            $journal = Join-Path (Join-IpeTreePath $tree $config.LogDir) $script:MutationJournalName
+            if (Test-Path -LiteralPath $journal) { throw 'Restore the interrupted mutation before comparison' }
+            if ((Get-IpeDirtyPaths -Worktree $tree -Config $config -NoOptionalLocks).Count) { throw 'Mutation comparison requires clean checkouts' }
+        }
+    }
+    & $checkPins
+    $null = Invoke-Git $Worktree @('merge-base','--is-ancestor',$Base,$head)
+    $before = Get-IpeMutationInventory $Integration $config
+    $after = Get-IpeMutationInventory $Worktree $config
+    foreach ($key in $Required)
+    {
+        if (!$after.Contains($key) -or $after[$key].Record.Status -eq 'stale') { throw "Missing or stale required mutation: $key" }
+    }
+    $report = [System.Collections.Generic.List[string]]::new()
+    $report.Add("mutation applicability: $Base ($($before.Count) records) -> $head ($($after.Count) records)")
+    $historical = [System.Collections.Generic.List[string]]::new()
+    $blocking = [System.Collections.Generic.List[string]]::new()
+    foreach ($key in $before.Keys)
+    {
+        if (!$after.Contains($key))
+        {
+            $blocking.Add($key)
+            $report.Add("BLOCK $key removed; retain the record with its retirement reason")
+        }
+        elseif ($after[$key].Record.Status -eq 'stale')
+        {
+            if ($before[$key].Record.Status -ne 'stale') { $report.Add("retired $key (review staleReason)") }
+        }
+        elseif ($before[$key].Failure -and !$after[$key].Failure) { $report.Add("restored $key") }
+    }
+    # Reuse the execution selector's hunk rules. Editing an unrelated function in the same file is not enough.
+    $targets = @($after.Values | Where-Object Failure | ForEach-Object { $_.Record.Edits.File } | Sort-Object -Unique)
+    if ($targets.Count) { $changes = Get-IpeDiffHunks -Worktree $Worktree -From $Base -Pathspec $targets }
+    $blobs = @{}
+    foreach ($key in $after.Keys)
+    {
+        $item = $after[$key]
+        if (!$item.Failure) { continue }
+        $record = $item.Record
+        if ($item.Feature -notin $Feature -and $key -notin $Required -and $before.Contains($key) -and
+            $before[$key].Failure -ceq $item.Failure -and
+            [IO.Path]::GetFileName($before[$key].Record.RecordPath) -ceq [IO.Path]::GetFileName($record.RecordPath) -and
+            (Get-FileHash -LiteralPath $before[$key].Record.RecordPath).Hash -ceq (Get-FileHash -LiteralPath $record.RecordPath).Hash -and
+            !(Get-IpeAffectedReason -Record $record -Tree $Worktree -Files $changes -Blobs $blobs))
+        {
+            $historical.Add($key)
+            $report.Add("HISTORICAL $key $($item.Failure)")
+        }
+        else
+        {
+            $blocking.Add($key)
+            $report.Add("BLOCK $key $($item.Failure)")
+        }
+    }
+    & $checkPins
+    $report.Add("$($blocking.Count) blocking; $($historical.Count) historical failures (not passes); no mutations executed")
+    return [pscustomobject]@{ ExitCode = [int]($blocking.Count -gt 0); Historical = $historical.ToArray()
+        Blocking = $blocking.ToArray(); Report = $report.ToArray() }
 }
 
 function Get-IpeDiffHunks
@@ -4306,12 +4598,12 @@ function Get-IpeFullCheckSummary
     $build = $State.Build
     if ($null -eq $build)
     {
-        $lines.Add('build: not run')
+        $lines.Add('build (non-incremental): not run')
     }
     else
     {
         $buildVerdict = if ($build.TimedOut) { 'FAIL (timed out)' } elseif ($build.ExitCode -ne 0) { "FAIL (exit $($build.ExitCode))" } else { 'pass' }
-        $lines.Add("build: $buildVerdict, $($build.Summary.Errors) error(s), $($build.Summary.Warnings) warning(s), $($build.ElapsedSeconds) s; log $($build.LogPath)")
+        $lines.Add("build (non-incremental): $buildVerdict, $($build.Summary.Errors) error(s), $($build.Summary.Warnings) warning(s), $($build.ElapsedSeconds) s; log $($build.LogPath)")
     }
 
     $lines.Add($(if ($State.WarningsVerdict) { $State.WarningsVerdict } else { 'warnings: not run' }))
@@ -5032,7 +5324,8 @@ function Invoke-Mutations
         }
     }
 
-    $records = Read-IpeMutationRecords -Directory $specDirectory -Tree $tree -Config $config
+    # Unselected historical targets may no longer exist. Still parse every record and validate selected targets.
+    $records = Read-IpeMutationRecords -Directory $specDirectory -Tree $tree -Config $config -AllowMissingFiles:($Only.Count -gt 0 -or !!$AffectedSince)
     $selected = Select-IpeMutationRecords -Records $records -Only $Only
     if ($AffectedSince)
     {
@@ -5172,6 +5465,128 @@ function Invoke-Mutations
         VerdictCommit = $verdictCommit
         Report = $report.ToArray()
     }
+}
+
+function Invoke-IpePublish
+{
+    param(
+        [Parameter(Mandatory)][string]$Root,
+        [Parameter(Mandatory)][string]$ProjectPath,
+        [Parameter(Mandatory)][string]$Output,
+        [Parameter(Mandatory)][string]$Configuration,
+        [Parameter(Mandatory)][string]$LogPath,
+        [Parameter(Mandatory)][int]$TimeoutSeconds
+    )
+
+    # -nodeReuse:false so a killed publish leaves no MSBuild node processes behind.
+    $arguments = [string[]]@('publish', $ProjectPath, '--configuration', $Configuration, '--output', $Output, '-nodeReuse:false')
+    $process = Invoke-IpeProcess -FilePath 'dotnet' -ArgumentList $arguments -WorkingDirectory $Root -TimeoutSeconds $TimeoutSeconds -LogPath $LogPath
+    return [pscustomobject]@{
+        ExitCode = $process.ExitCode
+        TimedOut = $process.TimedOut
+        ElapsedSeconds = $process.ElapsedSeconds
+        LogPath = $LogPath
+        Summary = Get-RunSummary -Path $LogPath -Kind msbuild
+    }
+}
+
+function Get-IpeWorktreeRoots
+{
+    # Every worktree of the repository that Worktree belongs to (the main checkout and the linked ones).
+    param([Parameter(Mandatory)][string]$Worktree)
+
+    $roots = [System.Collections.Generic.List[string]]::new()
+    foreach ($line in (Invoke-Git -Worktree $Worktree -Arguments @('worktree', 'list', '--porcelain')).Lines)
+    {
+        if ($line.StartsWith('worktree ', [System.StringComparison]::Ordinal))
+        {
+            $roots.Add((Get-IpeNormalPath $line.Substring(9)))
+        }
+    }
+
+    return , $roots.ToArray()
+}
+
+function Publish-Project
+{
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$Worktree,
+        [Parameter(Mandatory)][string]$Project,
+        [Parameter(Mandatory)][string]$Output,
+        [string]$Configuration = 'Release',
+        [int]$TimeoutSeconds,
+        [string]$Tag,
+        [string]$Drive,
+        [string]$ConfigPath
+    )
+
+    Assert-IpeAbsolutePath -Path $Worktree -Name 'Worktree'
+    Assert-IpeAbsolutePath -Path $Output -Name 'Output'
+    Assert-IpeName -Value $Configuration -Name 'Configuration'
+    $tree = Get-IpeNormalPath $Worktree
+    $config = Resolve-IpeConfig -Worktree $tree -ConfigPath $ConfigPath
+    $projectPath = Get-IpeNormalPath (Join-IpeTreePath -Root $tree -Relative $Project)
+    $projectRelative = ConvertTo-IpeRepoPath -Roots @($tree) -Path $projectPath
+    if ($null -eq $projectRelative -or -not (Test-Path -LiteralPath $projectPath -PathType Leaf))
+    {
+        throw (New-IpeErrorRecord -ErrorId 'Ipe.BadArguments' -Message "-Project '$Project' is not a project file in $tree" -Category InvalidArgument)
+    }
+
+    # Published files inside a worktree would show up as untracked files there, or be committed by accident.
+    $outputPath = Get-IpeNormalPath $Output
+    if (Test-Path -LiteralPath $outputPath -PathType Leaf)
+    {
+        throw (New-IpeErrorRecord -ErrorId 'Ipe.BadArguments' -Message "-Output $outputPath is a file" -Category InvalidArgument)
+    }
+
+    foreach ($root in (Get-IpeWorktreeRoots -Worktree $tree))
+    {
+        if ((Test-IpeSamePath $root $outputPath) -or $null -ne (ConvertTo-IpeRepoPath -Roots @($root) -Path $outputPath))
+        {
+            throw (New-IpeErrorRecord -ErrorId 'Ipe.BadArguments' -Message "-Output $outputPath is inside the git worktree $root; publish to a directory outside every worktree of the repository" -Category InvalidArgument)
+        }
+    }
+
+    if (-not $Tag)
+    {
+        $Tag = "publish-$([System.IO.Path]::GetFileNameWithoutExtension($projectPath))"
+    }
+
+    Assert-IpeName -Value $Tag -Name 'Tag'
+    if (-not $TimeoutSeconds)
+    {
+        $TimeoutSeconds = $config.Timeouts.BuildSeconds
+    }
+
+    $logPath = Join-Path (Get-IpeLogDirectory -Tree $tree -Config $config) "$Tag.log"
+    $driveArguments = @{ Worktree = $tree; ConfigPath = $config.ConfigPath }
+    if ($Drive)
+    {
+        $driveArguments.Drive = $Drive
+    }
+
+    $mapping = Use-Drive @driveArguments
+    try
+    {
+        $publish = Invoke-IpePublish -Root $mapping.Root -ProjectPath (Join-IpeTreePath -Root $mapping.Root -Relative $projectRelative) -Output $outputPath -Configuration $Configuration -LogPath $logPath -TimeoutSeconds $TimeoutSeconds
+    }
+    finally
+    {
+        if ($mapping.Created)
+        {
+            [void](Use-Drive -Worktree $tree -Drive $mapping.Drive -Unmap -ConfigPath $config.ConfigPath)
+        }
+    }
+
+    $passed = -not $publish.TimedOut -and $publish.ExitCode -eq 0
+    $verdict = if ($publish.TimedOut) { "FAIL (timed out after $TimeoutSeconds s)" } elseif ($publish.ExitCode -ne 0) { "FAIL (exit $($publish.ExitCode))" } else { 'pass' }
+    $report = [string[]]@(
+        "publish $projectRelative ($Configuration): $verdict, $($publish.Summary.Errors) error(s), $($publish.Summary.Warnings) warning(s), $($publish.ElapsedSeconds) s"
+        "output: $outputPath"
+        "log: $logPath"
+    )
+    return [pscustomobject]@{ ExitCode = if ($passed) { 0 } else { 1 }; Output = $outputPath; LogPath = $logPath; Report = $report }
 }
 
 # Workflow: commits, merges, tickets, worktrees, the run ledger and review findings ----------------------------------
@@ -5662,14 +6077,32 @@ function Get-IpeReusableDirtyPaths
     # Only configured Commit.DenyNames are ignored for reuse; denied segments and ordinary untracked files remain dirty.
     param([Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Paths, [Parameter(Mandatory)][hashtable]$Config)
 
-    $patterns = @($Config.Commit.DenyNames)
-    return [string[]]@($Paths | Where-Object {
-        $path = [string]$_
-        $name = ($path -replace '\\', '/').Split('/')[-1]
-        -not (@($patterns | Where-Object {
-            [System.Management.Automation.WildcardPattern]::new([string]$_, [System.Management.Automation.WildcardOptions]::IgnoreCase).IsMatch($name)
-        }).Count -gt 0)
-    })
+    return [string[]]@($Paths | Where-Object { -not (Test-IpeDeniedFileName -RelativePath $_ -Config $Config) })
+}
+
+function Get-IpeChangedPathsUnder
+{
+    # Repo-relative '/' paths of every file under a directory that differs from HEAD or is untracked and not ignored.
+    param([Parameter(Mandatory)][string]$Worktree, [Parameter(Mandatory)][string]$Relative)
+
+    $paths = [System.Collections.Generic.List[string]]::new()
+    $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $listings = @(
+        @('diff', '--name-only', '--no-renames', '-z', 'HEAD', '--', $Relative),
+        @('ls-files', '--others', '--exclude-standard', '-z', '--', $Relative)
+    )
+    foreach ($arguments in $listings)
+    {
+        foreach ($path in (Split-IpeNul (Invoke-Git -Worktree $Worktree -Arguments ([string[]]$arguments)).StdOut))
+        {
+            if ($path -and $seen.Add($path))
+            {
+                $paths.Add($path)
+            }
+        }
+    }
+
+    return , $paths.ToArray()
 }
 
 function Get-IpeDeniedPathReasons
@@ -5687,14 +6120,10 @@ function Get-IpeDeniedPathReasons
         }
     }
 
-    # DenyNames entries are case-insensitive wildcard patterns; an entry without wildcard characters matches only itself.
-    foreach ($denyName in @($Config.Commit.DenyNames))
+    if (Test-IpeDeniedFileName -RelativePath $RelativePath -Config $Config)
     {
-        if ([System.Management.Automation.WildcardPattern]::new($denyName, [System.Management.Automation.WildcardOptions]::IgnoreCase).IsMatch($segments[-1]))
-        {
-            $reasons.Add("$RelativePath is named $($segments[-1]), which is never committed")
-            break
-        }
+        if ($Config.Commit.DenyNames -contains "/$RelativePath") { $reasons.Add("$RelativePath is never committed") }
+        else { $reasons.Add("$RelativePath is named $($segments[-1]), which is never committed") }
     }
 
     $logPrefix = $Config.LogDir.Replace('\', '/').Trim('/') + '/'
@@ -5745,6 +6174,9 @@ function Commit-Change
     $roots = [string[]]@($top, (Get-IpeNormalPath $Worktree))
     $wanted = [System.Collections.Generic.List[string]]::new()
     $wantedSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    # Deletions already staged with git rm: in -Paths and in the commit, but git add has nothing to match them with.
+    $stagedDeletions = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $candidates = [System.Collections.Generic.List[string]]::new()
     foreach ($path in $Paths)
     {
         $relative = ConvertTo-IpeRepoPath -Roots $roots -Path $path
@@ -5754,6 +6186,25 @@ function Commit-Change
             continue
         }
 
+        if (Test-Path -LiteralPath (Join-IpeTreePath -Root $top -Relative $relative) -PathType Container)
+        {
+            # A directory stands for every changed, deleted or untracked file under it; each one is checked like a listed path.
+            $changed = [string[]]@((Get-IpeChangedPathsUnder -Worktree $top -Relative $relative) | Where-Object { $_ })
+            if ($changed.Count -eq 0)
+            {
+                $problems.Add("$relative is a directory with no changes")
+            }
+
+            $candidates.AddRange($changed)
+        }
+        else
+        {
+            $candidates.Add($relative)
+        }
+    }
+
+    foreach ($relative in $candidates)
+    {
         if (-not $wantedSet.Add($relative))
         {
             continue
@@ -5763,16 +6214,20 @@ function Commit-Change
         $problems.AddRange([string[]](Get-IpeDeniedPathReasons -RelativePath $relative -Config $config))
 
         $full = Join-IpeTreePath -Root $top -Relative $relative
-        if (Test-Path -LiteralPath $full -PathType Container)
-        {
-            $problems.Add("$relative is a directory; list the files to commit")
-        }
-        elseif (-not (Test-Path -LiteralPath $full -PathType Leaf))
+        if (-not (Test-Path -LiteralPath $full -PathType Leaf))
         {
             $tracked = Invoke-Git -Worktree $top -Arguments @('ls-files', '--error-unmatch', '--', $relative) -AllowExitCodes @(0, 1)
             if ($tracked.ExitCode -ne 0)
             {
-                $problems.Add("$relative is missing: not in the worktree and not tracked")
+                $inHead = Invoke-Git -Worktree $top -Arguments @('cat-file', '-e', "HEAD:$relative") -AllowExitCodes @(0, 1, 128)
+                if ($inHead.ExitCode -eq 0)
+                {
+                    [void]$stagedDeletions.Add($relative)
+                }
+                else
+                {
+                    $problems.Add("$relative is missing: not in the worktree and not tracked")
+                }
             }
         }
     }
@@ -5788,7 +6243,12 @@ function Commit-Change
         throw (New-IpeErrorRecord -ErrorId 'Ipe.CommitRefused' -Message "Commit-Change refused, nothing staged: already staged but not in -Paths: $($preStaged -join ', ') (unstage them or list them in -Paths)" -Category InvalidOperation)
     }
 
-    [void](Invoke-Git -Worktree $top -Arguments ([string[]](@('add', '-A', '--') + $wanted.ToArray())))
+    $toAdd = [string[]]@($wanted | Where-Object { -not $stagedDeletions.Contains($_) })
+    if ($toAdd.Count -gt 0)
+    {
+        [void](Invoke-Git -Worktree $top -Arguments ([string[]](@('add', '-A', '--') + $toAdd)))
+    }
+
     $staged = Get-IpeStagedPaths -Worktree $top
     $stagedSet = [System.Collections.Generic.HashSet[string]]::new([string[]]$staged, [System.StringComparer]::OrdinalIgnoreCase)
     $extra = @($staged | Where-Object { -not $wantedSet.Contains($_) })
@@ -6152,7 +6612,7 @@ function Invoke-IpeFastForwardVerification
     if ($covered)
     {
         $lineEndings = Test-LineEndings -Worktree $Source -Base $PreTip -ConfigPath $Config.ConfigPath
-        $report.AddRange([string[]]$lineEndings.Report)
+        $report.AddRange([string[]](Get-IpeLineEndingDigest -Report $lineEndings.Report))
         return [pscustomobject]@{
             Passed = ($lineEndings.ExitCode -eq 0)
             Line = "verified by the implementer at $newShort (record $recordPath); line endings checked against $preShort"
@@ -7128,6 +7588,11 @@ function Test-IpeDeniedFileName
     $leaf = $RelativePath.Replace('\', '/').Split('/')[-1]
     foreach ($pattern in @($Config.Commit.DenyNames))
     {
+        if ($pattern.StartsWith('/'))
+        {
+            if ($RelativePath.Replace('\', '/') -ieq $pattern.Substring(1)) { return $true }
+            continue
+        }
         if ([System.Management.Automation.WildcardPattern]::new($pattern, [System.Management.Automation.WildcardOptions]::IgnoreCase).IsMatch($leaf))
         {
             return $true
@@ -11367,56 +11832,6 @@ function Assert-IpeBundleOut
     return [pscustomobject]@{ Path = $full; Previous = $previous }
 }
 
-function Save-VerificationEvidence
-{
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory)][string]$Root,
-        [Parameter(Mandatory)][ValidatePattern('^[a-z][a-z0-9-]{0,39}\z')][string]$Stage,
-        [Parameter(Mandatory)][ValidatePattern('^[0-9a-f]{40}\z')][string]$Revision,
-        [Parameter(Mandatory)][string[]]$Paths
-    )
-
-    Assert-IpeAbsolutePath -Path $Root -Name 'Root'
-    $rootPath = Get-IpeNormalPath $Root
-    if (-not [System.IO.Directory]::Exists($rootPath) -or [System.IO.File]::Exists((Join-Path $rootPath 'manifest.json')))
-    {
-        throw (New-IpeErrorRecord -ErrorId 'Ipe.BadArguments' -Message 'Use an existing private run directory, not a sealed attempt' -Category InvalidArgument)
-    }
-
-    $gitCheck = Invoke-Git -Worktree $rootPath -Arguments @('rev-parse', '--git-dir') -AllowExitCodes @(0, 128)
-    if ($gitCheck.ExitCode -eq 0)
-    {
-        throw (New-IpeErrorRecord -ErrorId 'Ipe.BadArguments' -Message 'Keep evidence outside Git checkouts' -Category InvalidArgument)
-    }
-
-    $names = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-    [void]$names.Add('manifest.json')
-    foreach ($path in $Paths)
-    {
-        Assert-IpeAbsolutePath -Path $path -Name 'Paths'
-        if (-not [System.IO.File]::Exists($path) -or -not $names.Add([System.IO.Path]::GetFileName($path)))
-        {
-            throw (New-IpeErrorRecord -ErrorId 'Ipe.BadArguments' -Message "Expected an existing file with a unique, non-reserved name: $path" -Category InvalidArgument)
-        }
-    }
-
-    $directory = Join-Path $rootPath "$Stage-$($Revision.Substring(0, 8))-$([guid]::NewGuid().ToString('N'))"
-    $null = New-Item -ItemType Directory -Path $directory
-    $files = foreach ($path in $Paths)
-    {
-        $name = [System.IO.Path]::GetFileName($path)
-        $copy = Join-Path $directory $name
-        [System.IO.File]::Copy($path, $copy, $false)
-        [ordered]@{ name = $name; sha256 = (Get-FileHash -LiteralPath $copy -Algorithm SHA256).Hash }
-    }
-
-    $manifest = Join-Path $directory 'manifest.json'
-    [ordered]@{ stage = $Stage; revision = $Revision; files = @($files) } | ConvertTo-Json -Depth 4 |
-        Out-File -LiteralPath $manifest -NoClobber -Encoding utf8NoBOM
-    return [pscustomobject]@{ ExitCode = 0; Directory = $directory; Manifest = $manifest; Report = @($manifest) }
-}
-
 function ReviewBundle
 {
     # Writes the evidence a reviewer reads into -Out without changing the tree: log, diff stat, byte-exact diff, per-file
@@ -11701,10 +12116,154 @@ function ReviewBundle
     }
 }
 
+function Get-IpeTrxFingerprint
+{
+    param([string]$Path)
+    $run = (Read-IpeTrx $Path).DocumentElement
+    $summary = $run.ResultSummary
+    $counts = $summary.Counters
+    if ($run.LocalName -cne 'TestRun' -or $summary.outcome -cnotin 'Completed','Passed' -or
+        [int]$counts.total -le 0 -or $counts.total -ne $counts.passed -or $counts.total -ne $counts.executed)
+    {
+        throw "Incomplete or unsuccessful TRX: $Path"
+    }
+    $definitions = [System.Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+    foreach ($test in $run.TestDefinitions.ChildNodes)
+    {
+        if ($test.LocalName -cne 'UnitTest' -or !$test.id -or !$test.TestMethod.GetAttribute('className') -or
+            !$test.TestMethod.GetAttribute('name') -or !$definitions.TryAdd($test.id, $test.TestMethod))
+        {
+            throw "Missing or duplicate TRX definition: $Path"
+        }
+    }
+    $rows = [System.Collections.Generic.List[string]]::new()
+    foreach ($result in $run.Results.ChildNodes)
+    {
+        $method = $null
+        if ($result.LocalName -cne 'UnitTestResult' -or $result.outcome -cne 'Passed' -or !$result.testName -or
+            !$definitions.Remove($result.testId, [ref]$method)) { throw "Unmatched, duplicate or unsuccessful TRX result: $Path" }
+        $rows.Add((ConvertTo-Json -Compress -InputObject @($result.testId, $method.GetAttribute('className'), $method.GetAttribute('name'), $result.testName)))
+    }
+    if ($definitions.Count -or $rows.Count -ne [int]$counts.total) { throw "Incomplete TRX identity coverage: $Path" }
+    $rows.Sort([StringComparer]::Ordinal)
+    $bytes = [Text.Encoding]::UTF8.GetBytes($rows -join "`n")
+    return [pscustomobject]@{ Count = $rows.Count; Sha256 = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)) }
+}
+
+function Compare-TrxIdentity
+{
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][ValidateCount(2, [int]::MaxValue)][string[]]$Paths)
+
+    $seen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $first = $null
+    foreach ($path in $Paths)
+    {
+        Assert-IpeAbsolutePath $path Paths
+        if (!$seen.Add((Get-IpeNormalPath $path))) { throw 'Expected distinct TRX paths' }
+        $identity = Get-IpeTrxFingerprint $path
+        if (!$first) { $first = $identity }
+        elseif ($first.Sha256 -cne $identity.Sha256) { throw "TRX identities differ: $($Paths[0]) and $path" }
+    }
+    return [pscustomobject]@{ ExitCode = 0; Count = $first.Count; Sha256 = $first.Sha256
+        Report = @("$($first.Count) test identities match in $($Paths.Count) passed reports; SHA256 $($first.Sha256)") }
+}
+
+function Save-VerificationEvidence
+{
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$Root,
+        [Parameter(Mandatory)][ValidatePattern('^[a-z][a-z0-9-]{0,39}\z')][string]$Stage,
+        [Parameter(Mandatory)][ValidatePattern('^[0-9a-f]{40}\z')][string]$Revision,
+        [Parameter(Mandatory)][string[]]$Paths
+    )
+
+    Assert-IpeAbsolutePath -Path $Root -Name 'Root'
+    $rootPath = Get-IpeNormalPath $Root
+    if (-not [System.IO.Directory]::Exists($rootPath) -or [System.IO.File]::Exists((Join-Path $rootPath 'manifest.json')))
+    {
+        throw (New-IpeErrorRecord -ErrorId 'Ipe.BadArguments' -Message 'Use an existing private run directory, not a sealed attempt' -Category InvalidArgument)
+    }
+    if ((Invoke-Git -Worktree $rootPath -Arguments @('rev-parse', '--git-dir') -AllowExitCodes @(0, 128)).ExitCode -eq 0)
+    {
+        throw (New-IpeErrorRecord -ErrorId 'Ipe.BadArguments' -Message 'Keep evidence outside Git checkouts' -Category InvalidArgument)
+    }
+
+    $names = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    [void]$names.Add('manifest.json')
+    foreach ($path in $Paths)
+    {
+        Assert-IpeAbsolutePath -Path $path -Name 'Paths'
+        if (-not [System.IO.File]::Exists($path) -or -not $names.Add([System.IO.Path]::GetFileName($path)))
+        {
+            throw (New-IpeErrorRecord -ErrorId 'Ipe.BadArguments' -Message "Expected an existing file with a unique, non-reserved name: $path" -Category InvalidArgument)
+        }
+    }
+
+    # Working logs can be reused. Freeze their bytes in a different directory even on a retry of the same pin.
+    $directory = Join-Path $rootPath "$Stage-$($Revision.Substring(0, 8))-$([guid]::NewGuid().ToString('N'))"
+    $null = New-Item -ItemType Directory -Path $directory
+    $files = foreach ($path in $Paths)
+    {
+        $name = [System.IO.Path]::GetFileName($path)
+        $copy = Join-Path $directory $name
+        [System.IO.File]::Copy($path, $copy, $false)
+        [ordered]@{ name = $name; sha256 = (Get-FileHash -LiteralPath $copy -Algorithm SHA256).Hash }
+    }
+
+    # Publish the manifest last. A partial attempt is not a receipt and is never reused.
+    $manifest = Join-Path $directory 'manifest.json'
+    [ordered]@{ stage = $Stage; revision = $Revision; files = @($files) } | ConvertTo-Json -Depth 4 |
+        Out-File -LiteralPath $manifest -NoClobber -Encoding utf8NoBOM
+    return [pscustomobject]@{ ExitCode = 0; Directory = $directory; Manifest = $manifest; Report = @($manifest) }
+}
+
+function Save-WorkflowEvidence
+{
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$Payload,
+        [Parameter(Mandatory)][string]$Root,
+        [Parameter(Mandatory)][ValidatePattern('^[0-9a-f]{40}\z')][string]$Revision,
+        [Parameter(Mandatory)][ValidatePattern('^[0-9a-f]{16}\z')][string]$PlanId,
+        [string]$PhaseRoot,
+        [string[]]$Phases = @(),
+        [string[]]$Files = @()
+    )
+    . (Join-Path $script:ModuleRoot 'LocalWorkflow.ps1')
+    Save-IpeWorkflowEvidence @PSBoundParameters
+}
+
+# Keep the optional Parallels runner out of the normal command load path.
+function Invoke-LocalWorkflow
+{
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$Worktree,
+        [Parameter(Mandatory)][ValidatePattern('^[0-9a-f]{40}$')][string]$Revision,
+        [Parameter(Mandatory)][string]$Workflow,
+        [Parameter(Mandatory)][ValidatePattern('^[A-Za-z_][A-Za-z0-9_-]*$')][string]$Job,
+        [Parameter(Mandatory)][string[]]$RequiredSteps,
+        [string[]]$Checks = @(),
+        [Parameter(Mandatory)][string]$Vm,
+        [Parameter(Mandatory)][string]$Share,
+        [Parameter(Mandatory)][string]$Out
+    )
+
+    . (Join-Path $script:ModuleRoot 'LocalWorkflow.ps1')
+    Start-IpeLocalWorkflow @PSBoundParameters
+}
+
 Export-ModuleMember -Function @(
     'Save-VerificationEvidence'
+    'Save-WorkflowEvidence'
+    'Compare-TrxIdentity'
+    'Compare-MutationBaseline'
+    'Invoke-LocalWorkflow'
     'Invoke-Git'
     'Search-Worktree'
+    'Show-Files'
     'Edit-File'
     'Get-RunSummary'
     'Add-RunMetric'
@@ -11722,6 +12281,7 @@ Export-ModuleMember -Function @(
     'Repeat-Tests'
     'Invoke-FullCheck'
     'Invoke-Mutations'
+    'Publish-Project'
     'Commit-Change'
     'Merge-Ticket'
     'Sync-Integration'
