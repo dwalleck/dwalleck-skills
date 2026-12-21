@@ -10,6 +10,8 @@ Avoid automatic cleanup rounds. Read the run's `advisory-findings.md` once at cl
 
 ## Measure a real run
 
+On a routed run include the actual provider, model, effort, role, runtime and billing unit with each attempt. Track Pi local time and tokens separately from API charges and Kiro credits. See [provider fields and denominators](../repo-toolkit/scripts/README.md#run-cost-accounting). Never let a zero-credit local attempt hide a missing cloud charge.
+
 Follow [Run cost accounting](../repo-toolkit/scripts/README.md#run-cost-accounting) and [root checkpoints](SKILL.md#cost-checkpoints-root). Use an out-of-repository `cost.json` per run, for example `{"BudgetCredits":5,"BudgetPercent":80}`. Root records launch and outcome with `Add-RunMetric`; a higher revision replaces the entire snapshot for that attempt. Reuse the attempt ID on resume and use a new one for a paid retry. Record an inclusive workflow charge only once. Keep unknown charges unknown until an attributable runtime or operator value exists. Never convert tokens or worker counts into credits.
 
 Example from synthetic inputs: one failed review charged 4 and a retry with unknown cost. `Get-RunSummary -RunDir <run>` reports:

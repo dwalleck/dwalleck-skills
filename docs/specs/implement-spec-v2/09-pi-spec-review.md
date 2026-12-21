@@ -4,6 +4,10 @@
 
 As a Pi coordinator, I need the same focused independent coverage as Kiro without paying for or executing a comprehensive finder graph.
 
+## Implementation checkpoint
+
+`spec-review/scripts/pi-durable.js` and `PiReview.ps1` now prepare fresh read-only axis jobs, retain partial results and require matching coordinator receipts at replay. `Test-PiReviewProfiles` and `Test-PiReviewRecovery` pass without either Kiro asset directory on macOS. The mock Durable test checks acknowledgment-only output and missing coverage. The reciprocal Kiro-only snapshot passed 28 help, preparation and routing checks without Pi scripts. Live execution remains in 13.
+
 ## Deliverable
 
 Add a Pi launch and result adapter to `spec-review`. Reuse `scripts/Contract.ps1`, `references/axes.md`, `references/worker.md` and the existing Pi read-only execution conventions. Keep one set of axis definitions and one export/gate path. Update the skill, preparation help and recovery instructions.

@@ -1,5 +1,9 @@
 flowchart TD
-    A[Pin tracker, scope, policy, budget and base] --> B[Claim eligible ticket in isolated worktree]
+    A[Pin tracker, scope, policy, budget and base] --> R{Pinned harness}
+    R -->|Kiro| S[Check workflow support and model]
+    R -->|Pi| T[Check Durable, provider and model]
+    S --> B[Claim eligible ticket in isolated worktree]
+    T --> B
     B --> C[Impact note, implementation and focused proof]
     C --> D{Reconcile committed risk}
     D -->|Approved none| E[Validate exemption receipt]

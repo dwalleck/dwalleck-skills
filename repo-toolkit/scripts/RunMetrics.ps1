@@ -1,4 +1,6 @@
 # Dot-sourced by ipe.psm1. The coordinator records one billable attempt per ID.
+. (Join-Path $PSScriptRoot 'ProviderUsage.ps1')
+
 function Invoke-IpeMetricLock
 {
     param([string]$Directory, [scriptblock]$Action)
@@ -36,6 +38,7 @@ function Read-IpeMetrics
                 # JSON numbers can become doubles. Compare exact decimal charges at budget boundaries.
                 $item.Credits = [decimal]::Parse([string]$item.Credits, [Globalization.CultureInfo]::InvariantCulture)
             }
+            Initialize-IpeUsage $item
             $latest[$item.AttemptId] = $item
         }
     }
@@ -60,7 +63,15 @@ function Add-RunMetric
         [ValidateRange(0,2147483647)][int]$Confirmed,
         [ValidatePattern('^\d+(\.\d+)?$')][string]$Credits,
         [ValidateSet('Manual','Runtime')][string]$Source = 'Manual',
-        [string]$Started, [string]$Ended, [string]$GatePath
+        [string]$Started, [string]$Ended, [string]$GatePath,
+        [ValidateSet('kiro','pi')][string]$Harness, [string]$Engine, [string]$Role,
+        [ValidatePattern('^[A-Za-z0-9._-]+$')][string]$Provider,
+        [ValidatePattern('^[A-Za-z0-9._-]+$')][string]$Endpoint, [string]$Effort, [string]$UsageId,
+        [ValidateSet('kiro','api','local')][string]$Billing,
+        [ValidatePattern('^\d+(\.\d+)?$')][string]$ApiCost, [ValidatePattern('^[A-Z]{3}$')][string]$Currency,
+        [ValidateRange(0,[long]::MaxValue)][long]$InputTokens, [ValidateRange(0,[long]::MaxValue)][long]$OutputTokens,
+        [ValidateRange(0,[long]::MaxValue)][long]$CachedTokens, [ValidateRange(0,[long]::MaxValue)][long]$ReasoningTokens,
+        [ValidateRange(0,[long]::MaxValue)][long]$DurationMs
     )
     $dir = (Get-Item -LiteralPath $RunDir -ErrorAction Stop).FullName
     $entry = [ordered]@{ Version = 1; Run = $dir; AttemptId = $AttemptId; Revision = $Revision
@@ -90,6 +101,7 @@ function Add-RunMetric
         $entry[$field] = if ($PSBoundParameters.ContainsKey($field)) { ([DateTimeOffset]$PSBoundParameters[$field]).ToUniversalTime().ToString('o') }
     }
     if ($entry.Started -and $entry.Ended -and $entry.Ended -lt $entry.Started) { throw 'End precedes start' }
+    Set-IpeProviderUsage $entry $PSBoundParameters
     Invoke-IpeMetricLock $dir {
         param($path)
         $all = Read-IpeMetrics $path
@@ -106,6 +118,7 @@ function Add-RunMetric
         {
             throw 'IncludedIn must identify an existing top-level inclusive charge'
         }
+        Assert-IpeUsageIdentity $all $entry $prior
         [IO.File]::AppendAllText($path, (ConvertTo-Json $entry -Compress) + "`n")
     }
 }
@@ -125,19 +138,24 @@ function Get-IpeCostSummary
     if ($dirs.Count -gt 1)
     {
         $runs = @($dirs | ForEach-Object { Get-IpeCostSummary -RunDir $_ })
-        $known = @($runs | Where-Object { $null -ne $_.Credits })
-        $total = if ($known.Count) { Get-IpeCreditTotal $known }
-        $coverage = if (!$known.Count) { 'unknown' } elseif ($runs.Coverage -ne 'measured') { 'partial' } else { 'measured' }
+        $applicable = @($runs | Where-Object Coverage -ne 'not applicable')
+        $known = @($applicable | Where-Object { $null -ne $_.Credits })
+        $total = if ($known.Count) { Get-IpeCreditTotal $known } elseif (!$applicable.Count) { [decimal]0 }
+        $coverage = if (!$applicable.Count) { 'not applicable' } elseif (!$known.Count) { 'unknown' } elseif ($applicable.Coverage -ne 'measured') { 'partial' } else { 'measured' }
         $report = @($runs | ForEach-Object { "$($_.Run): $($_.Report -join '; ')" })
-        $report += "Recorded credits across $($runs.Count) runs: $(if ($known.Count) { $total } else { 'unknown' }) ($coverage)"
-        return [pscustomobject]@{ Runs = $runs; Credits = $total; Coverage = $coverage; Report = $report; Pause = $runs.Pause -contains $true }
+        $report += "Recorded credits across $($runs.Count) runs: $(if ($null -ne $total) { $total } else { 'unknown' }) ($coverage)"
+        $api = @(Measure-IpeApiCosts @($runs | ForEach-Object { $_.Rows }))
+        foreach ($cost in $api) { $report += "Recorded $($cost.Currency) across runs: $($cost.Amount) ($($cost.Coverage))" }
+        return [pscustomobject]@{ Runs = $runs; ApiCosts=$api; Credits = $total; Coverage = $coverage; Report = $report; Pause = $runs.Pause -contains $true }
     }
     $dir = $dirs[0]
     $items = Invoke-IpeMetricLock $dir { param($path) Read-IpeMetrics $path }
     $rows = @($items.Values | Where-Object { !$_.IncludedIn } | Sort-Object AttemptId)
-    $known = @($rows | Where-Object { $null -ne $_.Credits })
-    $coverage = if (!$known.Count) { 'unknown' } elseif ($known.Count -lt $rows.Count) { 'partial' } else { 'measured' }
-    $credits = if ($known.Count) { Get-IpeCreditTotal $known }
+    $api = @(Measure-IpeApiCosts $rows)
+    $applicable = @($rows | Where-Object Billing -eq kiro)
+    $known = @($applicable | Where-Object { $null -ne $_.Credits })
+    $coverage = if ($rows.Count -and !$applicable.Count) { 'not applicable' } elseif (!$known.Count) { 'unknown' } elseif ($known.Count -lt $applicable.Count) { 'partial' } else { 'measured' }
+    $credits = if ($known.Count) { Get-IpeCreditTotal $known } elseif ($coverage -eq 'not applicable') { [decimal]0 }
     $policy = @{ ReviewPercent = 40; CombinedPercent = 60; BudgetPercent = 80; BudgetCredits = $null }
     $config = Join-Path $dir 'cost.json'
     if (Test-Path -LiteralPath $config)
@@ -149,6 +167,7 @@ function Get-IpeCostSummary
             $policy[$key] = [decimal]::Parse([string]$settings[$key], [Globalization.CultureInfo]::InvariantCulture)
         }
     }
+    $resolved = @()
     $progress = 'unknown'
     $ledger = Join-Path $dir 'ledger.md'
     if (Test-Path -LiteralPath $ledger)
@@ -158,11 +177,12 @@ function Get-IpeCostSummary
         for ($i = $table.FirstRow; $i -lt $table.End; $i++)
         {
             $cells = Split-IpeTableCells $table.Segments[$i].Content
-            if ($cells[1] -eq 'resolved') { $done++ }
+            if ($cells[1] -eq 'resolved') { $done++; $resolved += $cells[0] }
         }
         $progress = "$done/$($table.End - $table.FirstRow)"
     }
-    $report = @("Credits: $(if ($known.Count) { $credits } else { 'unknown' }) ($coverage, $($known.Count)/$($rows.Count) attempts); resolved: $progress")
+    $report = @("Credits: $(if ($null -ne $credits) { $credits } else { 'unknown' }) ($coverage, $($known.Count)/$($applicable.Count) attempts); resolved: $progress")
+    foreach ($cost in $api) { $report += "API $($cost.Currency): $(if ($cost.Known) { $cost.Amount } else { 'unknown' }) ($($cost.Coverage), $($cost.Known)/$($cost.Attempts))" }
     $warnings = @()
     $pause = $false
     if ($policy.BudgetCredits -and $known.Count)
@@ -202,7 +222,8 @@ function Get-IpeCostSummary
         }
     }
     if ($null -ne $top) { $report += "Highest recorded ticket: $ticket ($top)" }
-    [pscustomobject]@{ Run = $dir; Credits = $credits; Coverage = $coverage; ReviewPercent = $ratio; CombinedPercent = $combined
+    $report += @(Format-IpeProviderUsage $rows $resolved)
+    [pscustomobject]@{ Run = $dir; ApiCosts=$api; Credits = $credits; Coverage = $coverage; ReviewPercent = $ratio; CombinedPercent = $combined
         Pause = $pause; Rows = $rows; Warnings = $warnings; Report = $report + $warnings }
 }
 
@@ -216,8 +237,8 @@ function Export-RunReport
     foreach ($group in ($summary.Rows | Group-Object Operation,Profile | Sort-Object Name))
     {
         $rows = $group.Group
-        $known = @($rows | Where-Object { $null -ne $_.Credits })
-        $total = if ($known.Count) { Get-IpeCreditTotal $known } else { 'unknown' }
+        $known = @($rows | Where-Object { $_.Billing -eq 'kiro' -and $null -ne $_.Credits })
+        $total = if ($known.Count) { Get-IpeCreditTotal $known } elseif ($rows.Billing -notcontains 'kiro') { 'n/a' } else { 'unknown' }
         $confirmed = if ($rows.Confirmed -contains $null) { 'unknown' } else { ($rows | Measure-Object Confirmed -Sum).Sum }
         $rate = if ($known.Count -eq $rows.Count -and $confirmed -ne 'unknown' -and $confirmed -gt 0) { [math]::Round($total / $confirmed, 2) } else { 'n/a' }
         $lines += "| $($group.Name) | $($rows.Count) | $total ($($known.Count)/$($rows.Count)) | $confirmed | $rate |"

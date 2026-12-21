@@ -1,5 +1,7 @@
 # Pausing and resuming a run
 
+For explicitly routed runs, first reconcile the [pinned execution journal](HARNESSES.md#dispatch-and-reconcile). Preserve the config digest, harness, engine, runtime home, role targets, request paths, receipt IDs, attempt revisions and observed usage. On Pi replace Kiro-only instructions (`run_workflow`, `inspect_workflow`, hooks, registration, sign-in and session IDs) with [Pi hold and resume](PI.md#hold-and-resume). Never put Pi receipts in the Kiro workflow column.
+
 ## Checkpoint
 
 Root keeps these pointers current in `ledger.md` via `Update-Ledger` throughout the run, including before and after dispatch. Keep immutable evidence and decision files separate from the editable ledger and handoffs.

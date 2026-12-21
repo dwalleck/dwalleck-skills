@@ -16,6 +16,10 @@ $a = Read-Fixture integration
 $r = Read-Fixture results
 Assert-SpecResult $a spec $r.clean
 Assert-SpecResult $a spec $r.defect
+# A live Kiro reviewer echoed assignment-only axes alongside a valid finding.
+$extra = (Read-Fixture results).defect
+$extra | Add-Member -NotePropertyMembers @{required_axes=$a.required_axes; assigned_axes=$a.assigned_axes}
+Expect-Failure { Assert-SpecResult $a spec $extra } 'Unexpected result metadata'
 Assert-SpecResult $a standards $r.smell
 Expect-Failure { Assert-SpecResult $a standards $r.incomplete } 'Incomplete'
 Expect-Failure { Assert-SpecResult $a spec $r.mismatched } 'head_sha'

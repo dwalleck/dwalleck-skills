@@ -49,6 +49,20 @@ try {
         'PASS legacy merge (Windows subst)'
     }
     'PASS Kiro upgrade: legacy resume, dual resume, partial usage, exemption and repair replay'
+
+    # Roll the reader back, not the run. Leave the old producer's evidence in place.
+    Remove-Module ipe
+    $script:IpeModulePath = Join-Path $Baseline 'repo-toolkit/scripts/ipe.psm1'
+    $script:IpeEntryPath = Join-Path $Baseline 'repo-toolkit/scripts/ipe.ps1'
+    Import-IpeForTest
+    $back = Prepare-Review -ResumeRunDir $old.RunDir -SkillDir (Join-Path $Baseline 'code-review') -KiroHome $legacy.KiroHome
+    Assert-Equal @('a-line-scan') @($back.Kept)
+    Assert-Equal 1 (Get-RunSummary -RunDir $dual.Dir).Rows.Count
+    foreach ($fixture in $exempt,$repair) {
+        $check = $fixture.Check
+        Assert-Equal 0 (Test-ReviewGate @check).ExitCode
+    }
+    'PASS Kiro rollback: legacy resume, partial usage, exemption and repair replay'
 } finally {
     foreach ($fixture in $fixtures) { Remove-SpecFixture $fixture }
     if ($legacy) { Remove-ReviewFixture $legacy }

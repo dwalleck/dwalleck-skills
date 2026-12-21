@@ -49,6 +49,8 @@ function Test-ReviewGate
             (Invoke-Git -Worktree $Worktree -Arguments @('merge-base',$Base,$Head)).Lines[0] -cne $Base) { throw 'Synchronize and review the committed candidate before release' }
         $files = @(Get-ChildItem -LiteralPath $ReviewDir -Filter '*.gate.json' -File)
         if ($files.Count -ne $p.rounds.Count) { throw 'Missing or unexpected round' }
+        $route = Get-IpeExecutionRoute $cfg
+        if ($route -and $route.run_id -cne $p.run_id) { throw 'Wrong execution run' }
         $settings = Get-IpeSpecSettings $cfg
         $open = @{}; $known = @{}; $seen = @{}; $coverage = @(); $failed = 0; $followUp = $false
         $mixed = $Checkpoint -eq 'final' -and $p.minimum_profile -eq 'integration'
@@ -69,6 +71,7 @@ function Test-ReviewGate
             if ($record.version -ne 2 -or $record.round -ne $n -or $seen.ContainsKey($record.run_dir)) { throw 'Foreign, duplicate or legacy round' }
             $seen[$record.run_dir] = $true
             $g = Get-IpeV2Round $record.run_dir $n $Id
+            if (($route -and $g['route_sha256'] -cne $route.digest) -or (!$route -and $g.Contains('route_sha256'))) { throw 'Round used another execution route' }
             $g.report_sha256 = Get-IpeDigest (Join-Path $ReviewDir "$n.md")
             if (($g | ConvertTo-Json -Depth 12 -Compress) -cne ($record | ConvertTo-Json -Depth 12 -Compress) -or !(Test-IpeSamePath $g.source $Worktree)) { throw "Stale round $n" }
             if ($g.kind -eq 'spec')

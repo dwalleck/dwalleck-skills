@@ -25,6 +25,8 @@ is unavailable, stop and report that the repair gate is unproven.
 
 ## Launch
 
+For routed Pi v2 use [the prepared Durable launch](../../implement-spec/HARNESSES.md#dispatch-and-reconcile) instead of the Kiro launch below. One fresh read-only reviewer returns the v2 binding, checks and new findings through `report`; root persists the artifact. For standalone Pi use [Pi repair only](pi-route.md#repair-only). Do not switch engines or reuse the writer as reviewer.
+
 On the workflow route, launch the `code-review-repair` recipe with the inputs `skill_dir`, `run_dir`, `repo_dir` and
 `assignment_path`, plus the absolute `context_path` receipt. `assignment.md` lists the prior report, the pinned repair diff,
 rules, requirements, evidence, the exact IDs, base and head, and the patch hash. The context is deliberately short and does

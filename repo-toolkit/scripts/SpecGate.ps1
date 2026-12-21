@@ -135,6 +135,13 @@ function Get-IpeV2Round($Dir,$Number,$TicketId)
         $g.base = $a.candidate.base_sha; $g.head = $a.candidate.head_sha; $g.source = $a.repo_dir
         $g.reviewed_files = $r.changed_paths
         $files = @($spec,(Join-Path $Dir 'assignment.json')) + $data.Files
+        if ($r.PSObject.Properties['route_sha256']) {
+            $route = Get-IpeExecutionRoute (Resolve-IpeConfig -Worktree $a.repo_dir -ConfigPath $r.config_path)
+            if (!$route -or $route.digest -cne $r.route_sha256 -or $route.digest -cne $a.route_sha256 -or $r.policy.run_id -cne $route.run_id) { throw 'Foreign execution policy' }
+            $g.route_sha256 = $route.digest
+            foreach ($axis in $a.assigned_axes) { $files += @(Get-IpeReviewProof $Dir $axis $route) }
+            foreach ($prior in $r.kept) { $files += @(Get-IpeReviewProof (Split-Path -Parent $prior.path) $prior.axis $route) }
+        }
         foreach ($axis in $a.required_axes) { $sets[$axis] = $data.Results[$axis].findings }
     }
     else
@@ -184,6 +191,17 @@ function Get-IpeV2Round($Dir,$Number,$TicketId)
             $g.reviewed_files = Get-IpeV2Paths $g.source $g.base $g.head
         }
         else { throw 'Unexpected provider' }
+        if ($p.PSObject.Properties['route_sha256']) {
+            $route = Get-IpeExecutionRoute (Resolve-IpeConfig -Worktree $g.source -ConfigPath $p.config_path)
+            if (!$route -or $route.digest -cne $p.route_sha256 -or $route.harness -cne $p.execution_harness) { throw 'Changed execution policy' }
+            $g.route_sha256 = $route.digest
+            if ($p.execution_ticket -cne $TicketId) { throw 'Foreign review ticket' }
+            $files += @(Get-IpeReviewProof $Dir $g.profile $route)
+            if ($route.harness -ceq 'pi' -and $g.profile -eq 'audit') {
+                $launch = Read-IpeV2Json (Join-Path $Dir 'launch.json')
+                Assert-IpePiAudit $v $p $launch.request
+            }
+        }
         if ((Get-IpeDigest $patch) -ne $p.patch_sha256) { throw 'Changed patch' }
     }
     $g.inputs = @(Get-IpeSpecInputs $files)

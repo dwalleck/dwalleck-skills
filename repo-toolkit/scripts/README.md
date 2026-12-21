@@ -322,9 +322,13 @@ The staged paths remain staged when `Commit-Change` refuses for line endings. Ru
 `pwsh -NoProfile -File ipe.ps1 Test-LineEndings -Worktree '<tree>' -Base '<base>' -Path <path[,path]> -Fix`, then rerun
 `Commit-Change` with the same paths.
 
+## Execution routing
+
+Keep the complete scripts folder together. Existing callers continue to use Kiro. For explicitly pinned runs see [execution routes](../../implement-spec/HARNESSES.md) for `Review.ExecutionSha256`, `Test-ExecutionRoute`, `New-ExecutionRequest` and `Add-ExecutionEvent`. Pi v2 uses `subagents` (Durable), not the standalone fallback. `Prepare-Review` prints a workflow path and request rather than installing Kiro assets. Do not send a Pi launch to `run_workflow`. Use the same exports and gates on both routes.
+
 ## Run cost accounting
 
-These commands need only an existing out-of-repo run directory. Keep `RunMetrics.ps1` beside `ipe.psm1`. `Get-RunSummary -Path` still parses build/test logs. For credits use:
+These commands need only an existing out-of-repo run directory. Keep `ProviderUsage.ps1` and `RunMetrics.ps1` beside `ipe.psm1`. `Get-RunSummary -Path` still parses build/test logs. For credits use:
 
 ```powershell
 ./ipe.ps1 Add-RunMetric -RunDir C:\runs\pay -AttemptId w17 -WorkflowId w17 -Operation Review -Ticket 07 -Outcome Running
@@ -333,6 +337,14 @@ These commands need only an existing out-of-repo run directory. Keep `RunMetrics
 ./ipe.ps1 Get-RunSummary -RunDir C:\runs\pay,C:\runs\auth
 ./ipe.ps1 Export-RunReport -RunDir C:\runs\pay
 ```
+
+For optional provider metadata supply `-Harness`, `-Billing`, `-Provider` and `-Role` together. Use `kiro` billing for Kiro, `local` for verified local-only inference, or `api` with an uppercase three-letter `-Currency` and actual `-ApiCost` when available. Include `-Engine`, `-Endpoint` (alias only), `-UsageId`, `-Model`, `-Effort` and `-DurationMs` if known. Cached and reasoning tokens are reported separately, not added to input and output. An omitted measure is unknown. Use `-Started` and `-Ended` to derive duration when no runtime duration exists.
+
+```powershell
+./ipe.ps1 Add-RunMetric -RunDir /runs/demo -AttemptId w1 -Operation Implementation -Ticket 07 -Outcome Passed -Harness pi -Engine subagents -Billing local -Provider splash -Role implementer -InputTokens 1200 -OutputTokens 340
+```
+
+Local rows incur zero Kiro credits, not zero resource use. API currencies and credits never combine. `BudgetCredits` covers Kiro only; enforce separate approved API limits at dispatch, never by converting tokens. Provider reports group costs by ticket, role, provider and operation. The per-ticket denominator is distinct ledger IDs marked `resolved` with recorded attempts, not all planned work. Use that measure only when resolution follows a verified merge. Unresolved and run-wide costs are outside the denominator. Reconcile omissions before comparing runs.
 
 The coordinator records each launch and completion, including paid failures/cancellations. Use `Implementation`, `Review` (all initial profiles), `Repair` (fix work), `RepairReview`, `Verification` or `Coordination`. Use stable attempt IDs per run; resume with the same ID, paid retry with a new one. A higher `-Revision` is a **full replacement snapshot**; repeat all metadata when correcting late charges. Same/older revisions are ignored. `metrics.jsonl` is append-only under a per-run exclusive lock. `-GatePath` imports exported finding counts, not report text. Use ISO timestamps with offsets for `-Started` and `-Ended`. Record only short identifiers, never transcripts, prompts or credentials.
 

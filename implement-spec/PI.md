@@ -2,6 +2,8 @@
 
 ## Before a claim
 
+For routed v2, use [preflight and launch instructions](HARNESSES.md) with Durable only. Include the sibling `spec-review` skill. Submit the prepared Pi workflow for each required profile, not the standalone level matrix. References below to selecting singular `subagent`, changing a writer through follow-up or running legacy level reviews apply only to compatible existing routes. A changed repair-writer target requires a fresh authorized writer, not a continuation on the wrong model.
+
 Start with `/skill:implement-spec` and the approved scope. Confirm authorization to delegate implementation and independent reviews. Resolve `tdd`, `repo-toolkit`, `code-review` and the project's required skills to absolute paths. Give workers those paths; do not assume skill inheritance. Preflight the tracker, verification tools, worker and both independent review routes (full and single-reviewer repair). If a required route is missing, stop before claiming.
 
 Choose **one** engine for the run. Prefer `pi-durable-subagents` when its `subagents` tool (plural) is actually available. `subagent` (singular) is a different engine; `subagents_enable` only exposes that one. If Durable was requested but isn't visible, ask the user to reload Pi or open a fresh session before dispatch. Never change engines to get around a failed launch.
@@ -21,7 +23,7 @@ Pin the engine, runtime state location, integration start SHA, authorized scope,
 When pi-lens is installed for the worker, request navigation on the initial writer call so it is available for repair follow-ups. `tools` replaces the worker's list: preserve its authorized tools (stock worker shown), never broaden a restricted role. Without Lens, omit `tools` and use the worker defaults. Keep the [reviewer allow-list](../code-review/references/pi-route.md#pin-the-evidence) separate.
 
 ```js
-subagents({action:"run", request:"<run>.<ticket>.impl.1", key:"impl", agent:"worker",
+subagents({action:"run", request:"<request_id>", key:"impl", agent:"worker", model:"<pinned provider/id[:effort]>",
   cwd:"<absolute ticket tree>", isolation:"none", writer:true, once:true,
   tools:["read","grep","find","ls","bash","edit","write","ask","report",
     "pi_lens_activate_tools","lsp_navigation","symbol_search","read_symbol","read_enclosing","module_report"],

@@ -4,6 +4,10 @@
 
 As an operator, I need to compare the total work required to merge a ticket, including retries and repairs, without conflating local inference, Kiro credits and API charges.
 
+## Implementation checkpoint
+
+`ProviderUsage.ps1` extends the existing v1 stream without rewriting old rows. `Test-ProviderUsageMixed`, `Test-ProviderUsageLocalOnly` and four legacy metrics tests passed on macOS. The mixed test records 5 Kiro credits plus USD 0.25, retains the budget hold and excludes included charges. Separate API spending limits remain an operator control. See [billing fields](../../../repo-toolkit/scripts/README.md#run-cost-accounting).
+
 ## Deliverable
 
 Extend `repo-toolkit/scripts/RunMetrics.ps1`, CLI help, reports, checkpoint instructions and tests. Keep the existing append-only `metrics.jsonl` readable in place. Record work at dispatch and reconciliation, not by scraping private conversations.

@@ -4,6 +4,10 @@
 
 As root, I need to verify bounded repairs independently and request an explicit deep audit without changing the ordinary ticket route.
 
+## Implementation checkpoint
+
+The routed v2 workflow is `code-review/scripts/pi-routed.js`; the original standalone stage API remains in `pi-durable.js`. `Test-PiReviewRepair` and `Test-PiReviewAudit` exercise a real pinned candidate and synthetic worker outputs, including a missing max sweep. Node tests cover missing checks, vote dispatch, exact duplicate collapse and incomplete stages. Legacy Kiro recipes and inline bundle pass offline validation. Live stage recovery still needs observation.
+
 ## Deliverable
 
 Adapt `code-review/references/pi-route.md`, `references/repair-review.md`, `scripts/pi-durable.js` and their tests to the shared router. Connect the existing Pi repair and comprehensive paths to `SpecGate.ps1` and `SpecPolicyGate.ps1` through validated artifacts, not a second implementation of the gate.

@@ -6,6 +6,8 @@ Coordinate a ticket graph on one integration branch using isolated worktrees, sh
 
 ## Install and start
 
+For **Pi**, follow [first-time Pi setup](HARNESSES.md#first-time-pi-setup) and [pin the execution route](HARNESSES.md#pin-and-preflight) instead of installing Kiro hooks. Pi v2 remains opt-in; see [acceptance results](../tests/compatibility/RESULTS.md). For optional Kiro role pins or missing workflow tools, see [Kiro preflight](HARNESSES.md#kiro). No Pi dependency is added to existing Kiro runs.
+
 1. Install the complete `implement-spec`, `repo-toolkit`, `spec-review`, `code-review` and `tdd` directories as siblings under `.kiro/skills/`. Keep `scripts`, PowerShell helpers, assets and references together at a compatible revision. Use PowerShell 7.2+, Git and Kiro with background workflow support. See [toolkit prerequisites](../repo-toolkit/scripts/README.md#requirements) for project tooling. Install the [compaction hooks](SKILL.md#compaction-root) and follow the user-only [sign-in procedure](SKILL.md#sign-in-expiry).
 2. Supply the tracker, spec, authorized tickets, integration branch, model, decisions and budget to `/implement-spec`. Create a private directory per run outside the product checkout. Copy [the rules template](RULES-BASE.md) there; pin its version, route and inputs. The run copy, not a newer installation, controls an existing run.
 3. For v2, use a trusted **base config** per run, not a machine `.local.psd1` overlay for review keys. Retain the project's build settings. Point every worker and root at that same config with `-ConfigPath` or `IPE_CONFIG`. Supply separate paths to concurrent runs. Example section:
@@ -27,7 +29,11 @@ The [skill](SKILL.md#steps) defines sequence; [run rules](RULES-BASE.md#reviews)
 
 ```mermaid
 flowchart TD
-    A[Pin tracker, scope, policy, budget and base] --> B[Claim eligible ticket in isolated worktree]
+    A[Pin tracker, scope, policy, budget and base] --> R{Pinned harness}
+    R -->|Kiro| S[Check workflow support and model]
+    R -->|Pi| T[Check Durable, provider and model]
+    S --> B[Claim eligible ticket in isolated worktree]
+    T --> B
     B --> C[Impact note, implementation and focused proof]
     C --> D{Reconcile committed risk}
     D -->|Approved none| E[Validate exemption receipt]

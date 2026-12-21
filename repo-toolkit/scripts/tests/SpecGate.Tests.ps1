@@ -1,4 +1,4 @@
-function New-V2Fixture($Kind='ticket')
+function New-V2Fixture($Kind='ticket',[switch]$SkipPreparation)
 {
     $f = New-SpecFixture
     $o = $f.Options
@@ -23,7 +23,7 @@ function New-V2Fixture($Kind='ticket')
     if ($Kind -eq 'foundation') { $o.Downstream = @($f.Report) }
     if ($Kind -eq 'integration') { $o.Tooling = $f.Report }
     $null = Invoke-TestGit $f.Source @('worktree','add','-qb','integration',$f.Target,$o.Base)
-    $f.Run = (Prepare-Review @o).RunDir
+    if (!$SkipPreparation) { $f.Run = (Prepare-Review @o).RunDir }
     $f.Merge = @{ Source=$f.Source; Integration=$f.Target; Feature='demo'; Id='07'; ConfigPath=$o.ConfigPath }
     $f.Check = @{ Worktree=$f.Source; Id='07'; ConfigPath=$o.ConfigPath; Base=$o.Base; Head=$o.Head; Checkpoint='ticket'; ReviewDir=$f.Reviews }
     return $f

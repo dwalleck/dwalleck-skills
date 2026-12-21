@@ -2,7 +2,7 @@
 
 Reduce recurring Kiro spend without losing concurrent spec execution, recovery, or deterministic merge checks. Make cost visible during real work, not through a separate paid baseline. The first deliverable is usable with the current workflow.
 
-**Rollout:** Tickets 01–06 implemented. Tickets 07–13 are planned, not deployed. New runs use the [v2 rules template](../../../implement-spec/RULES-BASE.md#reviews). See [verification evidence](06-rollout.md#rollout-evidence) and [migration and rollback](../../../implement-spec/README.md#existing-runs-migration-and-rollback). Existing runs and standalone audit defaults are unchanged.
+**Rollout:** Tickets 01–06 implemented. Tickets 07–12 have an isolated implementation under test. [13](13-cross-harness-rollout.md) is in validation; Pi parity and deployment are not approved. New runs use the [v2 rules template](../../../implement-spec/RULES-BASE.md#reviews). See [verification evidence](06-rollout.md#rollout-evidence) and [migration and rollback](../../../implement-spec/README.md#existing-runs-migration-and-rollback). Existing runs and standalone audit defaults are unchanged.
 
 ## Local ticket index
 

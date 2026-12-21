@@ -87,7 +87,7 @@ function Get-IpeSpecInputs
 
 function New-IpeSpecAttempt
 {
-    param($Receipt, $Assignment, $SkillDir, $KiroHome)
+    param($Receipt, $Assignment, $SkillDir, $KiroHome, $Route)
     $dir = Join-Path $Receipt.state_root "spec-$($Receipt.label)-$($Assignment.attempt_id)"
     $null = New-Item -ItemType Directory -Path $dir -ErrorAction Stop
     $assignmentPath = Join-Path $dir 'assignment.json'
@@ -95,7 +95,13 @@ function New-IpeSpecAttempt
     $Receipt.assignment_sha256 = (Get-FileHash -LiteralPath $assignmentPath).Hash
     $report = @("$($Receipt.policy.ticket_id): $($Receipt.profile) ($($Receipt.policy.reason); minimum $($Receipt.policy.minimum_profile))", "run_dir=$dir")
     $launch = $null
-    if ($Receipt.profile -ne 'none')
+    if ($Receipt.profile -ne 'none' -and $Route -and $Route.harness -ceq 'pi') {
+        $launch = New-IpePiSpecLaunch $Route $Receipt $dir $SkillDir
+        $json = $launch | ConvertTo-Json -Depth 12
+        Write-IpeReviewFile (Join-Path $dir 'launch.json') $json
+        $report += 'Pi Durable: journal each job before submitting the pinned workflow:', $json
+    }
+    elseif ($Receipt.profile -ne 'none')
     {
         $null = Install-IpeReviewAssets -SkillDir $SkillDir -KiroHome $KiroHome -SpecReview
         $launch = & (Join-Path $SkillDir 'scripts/Get-Launch.ps1') -RunDir $dir -KiroHome $KiroHome | ConvertFrom-Json -AsHashtable
@@ -103,6 +109,10 @@ function New-IpeSpecAttempt
         if ($Receipt.model) { $launch.modelId = $Receipt.model }
         $json = ConvertTo-Json $launch -Depth 6
         Write-IpeReviewFile (Join-Path $dir 'launch.json') $json
+        if ($Route) {
+            New-IpeKiroReviewRequests $dir $Receipt $Assignment
+            $report += "Journal each request in $(Join-Path $dir 'kiro-requests.json') before one submission."
+        }
         $report += 'run_workflow call (pass unchanged):', $json
     }
     else { $report += 'Exemption requested only; no workflow or merge authorization.' }
@@ -112,9 +122,10 @@ function New-IpeSpecAttempt
 
 function New-IpeSpecReview
 {
-    param($Worktree,$Base,$Head,$Label,$Scope,$Kind,$PolicyPath,$Reason,$Model,$SkillDir,$KiroHome,$StateRoot,$Config,$ConfigPath,$Inputs,$Rules)
+    param($Worktree,$Base,$Head,$Label,$Scope,$Kind,$PolicyPath,$Reason,$Model,$SkillDir,$KiroHome,$StateRoot,$Config,$ConfigPath,$Inputs,$Rules,$Route)
     if (!$PolicyPath) { throw 'A v2 review requires -PolicyPath to the coordinator decision' }
-    if ($StateRoot -ne (Join-Path $HOME '.local/state/kiro-code-review/runs')) { throw 'Use the default -StateRoot for spec-review worker permissions' }
+    $pi = $Route -and $Route.harness -ceq 'pi'
+    if (!$pi -and $StateRoot -ne (Join-Path $HOME '.local/state/kiro-code-review/runs')) { throw 'Use the default -StateRoot for spec-review worker permissions' }
     if ($Kind -ne 'integration' -and ($Inputs.tooling -or $Inputs.standards.Count)) { throw 'Only integration accepts tooling and standards' }
     if ($Kind -ne 'foundation' -and $Inputs.downstream.Count) { throw 'Only foundation accepts downstream tickets' }
     if ($Kind -eq 'foundation' -and !$Inputs.downstream.Count) { throw 'Supply -Downstream for foundation' }
@@ -125,7 +136,10 @@ function New-IpeSpecReview
     if ($Rules) { $files += $Rules }
     if ($Kind -ne 'none')
     {
-        foreach ($asset in 'scripts/Contract.ps1','scripts/Get-Launch.ps1','references/worker.md','references/axes.md','assets/agents/spec-review-worker.json','assets/workflows/spec-review-single.workflow.json','assets/workflows/spec-review-dual.workflow.json')
+        $assets = @('scripts/Contract.ps1','references/worker.md','references/axes.md')
+        if ($pi) { $assets += 'scripts/pi-durable.js' }
+        else { $assets += 'scripts/Get-Launch.ps1','assets/agents/spec-review-worker.json','assets/workflows/spec-review-single.workflow.json','assets/workflows/spec-review-dual.workflow.json' }
+        foreach ($asset in $assets)
         {
             $files += Join-Path $SkillDir $asset
         }
@@ -154,7 +168,12 @@ function New-IpeSpecReview
         profile = $Kind; required_axes = $axes; assignment_id = $id; candidate = $candidate; scope = $Scope; changed_paths = $paths
         excluded = @(); inputs = $pins; model = $Model; label = $Label; state_root = $StateRoot; skill_dir = $SkillDir
         kept = @(); assignment_sha256 = '' }
-    New-IpeSpecAttempt $receipt $assignment $SkillDir $KiroHome
+    if ($Route) {
+        if ($policy.run_id -cne $Route.run_id) { throw 'Foreign review run' }
+        $receipt.route_sha256 = $Route.digest
+        $assignment.route_sha256 = $Route.digest
+    }
+    New-IpeSpecAttempt $receipt $assignment $SkillDir $KiroHome $Route
 }
 
 function Resume-IpeSpecReview
@@ -177,7 +196,14 @@ function Resume-IpeSpecReview
         $receipt.profile -cne $a.profile -or $receipt.assignment_id -cne $a.assignment_id -or
         ($receipt.required_axes -join ',') -cne ($a.required_axes -join ',') -or
         ($receipt.candidate | ConvertTo-Json -Compress) -cne ($a.candidate | ConvertTo-Json -Compress)) { throw 'Receipt does not match assignment or policy' }
-    $settings = Get-IpeSpecSettings (Resolve-IpeConfig -Worktree $a.repo_dir -ConfigPath $receipt.config_path -Optional)
+    $config = Resolve-IpeConfig -Worktree $a.repo_dir -ConfigPath $receipt.config_path -Optional
+    $route = Get-IpeExecutionRoute $config
+    if ($route -or $receipt.PSObject.Properties['route_sha256']) {
+        if (!$route -or $route.digest -cne $receipt.route_sha256 -or $route.digest -cne $a.route_sha256) { throw 'Changed execution route' }
+        Assert-IpePreflight $route
+        foreach ($axis in $a.assigned_axes) { $null = Get-IpeReviewProof $RunDir $axis $route -Reconcile }
+    }
+    $settings = Get-IpeSpecSettings $config
     if (($settings | ConvertTo-Json -Compress) -cne ($receipt.settings | ConvertTo-Json -Compress)) { throw 'Review configuration changed' }
     if ((Invoke-Git -Worktree $a.repo_dir -Arguments @('rev-parse','HEAD')).Lines[0] -cne $a.candidate.head_sha) { throw 'Stale review head' }
     if ((Get-FileHash -LiteralPath $a.patch_path).Hash -ne $a.candidate.patch_sha256) { throw 'Stale patch' }
@@ -203,7 +229,7 @@ function Resume-IpeSpecReview
     if (!$missing.Count) { return [pscustomobject]@{ RunDir = $RunDir; Launch = $null; Kept = $receipt.kept; Report = @('All required axes complete; no launch.') } }
     $a.assigned_axes = $missing
     $a.attempt_id = [guid]::NewGuid().ToString('N')
-    $retry = New-IpeSpecAttempt $receipt $a $SkillDir $KiroHome
+    $retry = New-IpeSpecAttempt $receipt $a $SkillDir $KiroHome $route
     $null = New-Item -ItemType File -Path $next -Value $retry.RunDir -ErrorAction Stop
     return $retry
 }

@@ -17,6 +17,10 @@ One immutable `assignment.json` per attempt. See the [integration example](tests
 - `repo_dir` is an absolute checkout path. `candidate` contains `base_sha`, `head_sha`, `tree_sha` (head's Git tree, not the source directory) and `patch_sha256` over the exact `patch_path` bytes. Supply the scoped `spec` and `impact_note` files and nonempty `tickets` and `evidence` path lists. `decisions` and applicable `standards` are explicit arrays, empty only when none exist. Use snapshots rather than live handoffs.
 - Initially `assigned_axes` equals `required_axes`. A retry uses a fresh attempt directory and ID with just the missing axis assigned. Keep the full required list, assignment ID and candidate. Never rewrite or copy the previous worker's result into the new attempt. A single retry result cannot prove dual coverage by itself.
 
+## Pi Durable
+
+When the run explicitly pins Pi, follow [dispatch and reconciliation](../implement-spec/HARNESSES.md#dispatch-and-reconcile). Submit the exact workflow path from the prepared launch: `scripts/pi-durable.js` for hosted reviewers, or the attempt-specific `pi-local.workflow.js` for local reviewers. Each read-only worker returns a separate structured report; root persists it. A missing or inaccessible axis is incomplete. Do not install recipes or call the Kiro launcher. Keep the assignment, receipt, immutable result files, execution request IDs and the coordinator journal for replay.
+
 ## Launch
 
 For coordinated runs, root uses [Prepare-Review](../repo-toolkit/scripts/README.md#opt-in-specification-review-preparation), including `-ResumeRunDir` for stopped partial attempts. Export the latest completed attempt and authorize through the [v2 gate](../repo-toolkit/scripts/README.md#v2-review-gate-opt-in). The manual instructions below are for standalone assignments only.
@@ -32,7 +36,7 @@ The command prints a `run_workflow` request **without launching it**. It checks 
 
 ## Results
 
-Each worker writes `result-<axis>.json` beside the assignment. See [worker instructions](references/worker.md) for the fields and [result fixtures](tests/fixtures/results.json) for individual objects. Use `defect` and `smell` together for a dual review, or `defect` and `incomplete` for a partial one. `clean` and `mismatched` are alternate spec results. The containing fixture object is not a worker output.
+Each worker writes `result-<axis>.json` beside the assignment. The result has exactly nine top-level keys: `version`, `assignment_id`, `attempt_id`, `profile`, `candidate`, `axis`, `status`, `reason`, `findings`. `required_axes` and `assigned_axes` belong only to the assignment. If the gate rejects extra metadata, preserve the original result. Never edit it to pass validation or count it as completed coverage. See [worker instructions](references/worker.md) for the fields and [result fixtures](tests/fixtures/results.json) for individual objects. Use `defect` and `smell` together for a dual review, or `defect` and `incomplete` for a partial one. `clean` and `mismatched` are alternate spec results. The containing fixture object is not a worker output.
 
 ```powershell
 . ./scripts/Contract.ps1

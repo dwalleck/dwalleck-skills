@@ -4,6 +4,10 @@
 
 As root, I need to choose a supported execution route once, without duplicating the rules that determine what must be reviewed.
 
+## Implementation checkpoint
+
+`ExecutionRoute.ps1` and [the operator contract](../../../implement-spec/HARNESSES.md) implement opt-in `ExecutionSha256`, preflight, request pins and journal events. `Test-ExecutionPreflight` and `Test-ExecutionRecovery` exercise capabilities, engine mismatch, changed config/assignment, pending, unknown, duplicate and terminal events. Original Kiro help and preparation 22/22 on macOS. Singular Pi remains standalone only. Live authorization and recovery checks remain in 13.
+
 ## Deliverable
 
 Separate policy and pinned assignment preparation from execution in `implement-spec`, `repo-toolkit/scripts/SpecRouting.ps1`, `ipe.psm1` and provider launch helpers. Use a shared router with Kiro and Pi adapters. Define the interface used by [09](09-pi-spec-review.md), [10](10-pi-repair-audit.md) and [11](11-role-models.md) with sample requests, responses and failure cases.

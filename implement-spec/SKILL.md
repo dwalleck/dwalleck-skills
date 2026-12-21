@@ -10,7 +10,7 @@ For a pause, reconnect, compaction or unfinished run, use [PAUSE-RESUME.md](PAUS
 
 See the [workflow glossary](GLOSSARY.md) for the distinction between the frontier and the foundation wave, lanes and tracks, and review verdicts and dispositions.
 
-For Pi execution and recovery read [PI.md](PI.md) before any claim. The existing Pi level-review route is not v2 coverage. Stop before claiming if a required v2 adapter is unavailable. Kiro does not need Pi or its dependencies.
+For Pi or a run with `Review.ExecutionSha256`, follow [the harness router](HARNESSES.md) before any claim and at each dispatch. On Pi use [Pi execution and recovery](PI.md) **instead of** Kiro registration, hooks, workflow tools, compaction and sign-in instructions throughout. Only Kiro uses those instructions. No explicit routing means the original Kiro path; never substitute a missing runtime.
 
 ## Foundation selection
 

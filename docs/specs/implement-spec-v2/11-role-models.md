@@ -4,6 +4,10 @@
 
 As an operator, I need to assign implementation and review to different models without changing which harness owns the run or what evidence it requires.
 
+## Implementation checkpoint
+
+[Execution configuration](../../../implement-spec/HARNESSES.md#pin-and-preflight) pins operator-observed targets. `Test-ExecutionModels` and `Test-ExecutionKiroOverride` cover missing provider capability, inherited and explicit roles, invalid effort, pools, endpoint mismatch and Kiro `modelId`. Explicit Kiro effort is refused, not silently ignored. Offline tests cannot prove provider-side effort; validate the actual selected model and settings in 13.
+
 ## Deliverable
 
 Add optional role settings to the trusted run configuration and rules, with one resolver shared by preflight, launch, recovery and accounting. Document real supported settings rather than assuming both harnesses accept the same reasoning levels or model IDs.

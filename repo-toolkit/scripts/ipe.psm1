@@ -54,7 +54,7 @@ $script:ToolchainSchema = [ordered]@{
 $script:CommitSchema = [ordered]@{ Types = 'string[]+'; DenyNames = 'string[]'; DenySegments = 'string[]' }
 $script:ExtraCheckSchema = [ordered]@{ Name = 'string'; Script = 'string'; TimeoutSeconds = 'int?' }
 $script:CheckpointSchema = [ordered]@{ TagPrefix = 'string'; Checks = 'table[]+' }
-$script:ReviewSchema = [ordered]@{ PolicyRoot = 'string?'; SensitivePaths = 'string[]?'; ExemptPaths = 'string[]?'; Exclude = 'string[]?'; Instructions = 'string[]?'; RequireGate = 'bool?'; ReviewCleanMerges = 'bool?' }
+$script:ReviewSchema = [ordered]@{ ExecutionSha256 = 'string?'; PolicyRoot = 'string?'; SensitivePaths = 'string[]?'; ExemptPaths = 'string[]?'; Exclude = 'string[]?'; Instructions = 'string[]?'; RequireGate = 'bool?'; ReviewCleanMerges = 'bool?' }
 $script:WorktreeSeedSchema = [ordered]@{ Copy = 'string[]?'; SkipWorktree = 'string[]?'; Install = 'table[]+?' }
 $script:WorktreeSeedInstallSchema = [ordered]@{ Command = 'string[]+'; WorkingDirectory = 'string'; Triggers = 'string[]+?'; SkipWhenMissing = 'bool?' }
 $script:DefaultExtraCheckSeconds = 300
@@ -751,6 +751,11 @@ function Import-IpeConfig
         {
             Assert-IpeAbsolutePath -Path $data.Review.PolicyRoot -Name 'Review.PolicyRoot'
             $review.PolicyRoot = Get-IpeNormalPath $data.Review.PolicyRoot
+        }
+        if ($data.Review.ContainsKey('ExecutionSha256'))
+        {
+            if (!$review.PolicyRoot -or $data.Review.ExecutionSha256 -notmatch '^[a-f0-9]{64}\z') { throw 'Review.ExecutionSha256 requires a SHA256 and PolicyRoot' }
+            $review.ExecutionSha256 = $data.Review.ExecutionSha256
         }
         foreach ($reviewKey in @('Exclude', 'Instructions', 'SensitivePaths', 'ExemptPaths'))
         {
@@ -1583,6 +1588,8 @@ $script:IpeHelpMetadata = [ordered]@{
     'Export-RunReport' = @{ Synopsis = 'Write cost-report.md beside metrics.jsonl.'; Parameters = 'RunDir is required.'; Example = 'Export-RunReport -RunDir C:\run' }
     'Test-ReviewGate' = @{ Synopsis = 'Validate v2 coverage and release evidence without merging.'; Parameters = 'Use the configured Review.PolicyRoot and the full base/head pins. Checkpoint: ticket, foundation or final.'; Example = 'Test-ReviewGate -Worktree C:\repo -ReviewDir C:\run\reviews\final -Id final -Base <sha> -Head <sha> -Checkpoint final' }
     'Get-RunActivity' = @{ Synopsis = 'Read workflow ledger and transcript activity without writing files.'; Parameters = 'LedgerPath is required; ActivityPath or TranscriptPath is optional; missing data is reported as unknown.'; Example = 'Get-RunActivity -LedgerPath C:\run\ledger.md -TranscriptPath C:\run\transcript.log' }
+    'Test-ExecutionRoute' = @{ Synopsis = 'Preflight an explicitly pinned run before claiming work.'; Parameters = 'Report only capabilities observed in this session.'; Example = 'Test-ExecutionRoute -Worktree . -ConfigPath /run/config.psd1 -RunId demo -Harness pi -Engine subagents -Capabilities writer,independent-review,resume,structured-results,model-pin' }
+    'Add-ExecutionEvent' = @{ Synopsis = 'Journal an execution request before dispatch and reconcile its receipt.'; Parameters = 'Use the same immutable assignment for each event.'; Example = 'Add-ExecutionEvent -Worktree . -ConfigPath /run/config.psd1 -AssignmentPath /run/request.json -State pending' }
     'Prepare-Review' = @{ Synopsis = 'Prepare a pinned full, bounded repair, escalated, or resumable code review.'; Parameters = 'V2: use -Profile ticket|sensitive|foundation|integration|none and -PolicyPath; none requires -Reason. Set Review.PolicyRoot in the trusted run config for enforcement. For legacy audits omit -Profile or use audit. Review paths and pins are absolute; use -ReviewFilterSeconds to own the diff-filter timeout. A repair range that merges a commit not already in -Base needs -Integration <integration worktree>.'; Example = 'Prepare-Review -Worktree C:\repo -Base <sha> -Head <sha> -Label ticket -Scope criteria' }
     'Sync-Integration' = @{ Synopsis = 'Merge an integration tip and restore denied handoff files automatically.'; Parameters = 'Only the configured Commit.DenyNames files are held aside; ordinary dirty source files still refuse the merge.'; Example = 'Sync-Integration -Worktree C:\ticket -Integration C:\integration' }
     'Invoke-Playwright' = @{ Synopsis = 'Run a focused PowerShell Playwright script through the configured process timeout.'; Parameters = 'Script, Worktree, WorkingDirectory and Filter identify the run; TimeoutSeconds overrides FocusedSeconds.'; Example = 'Invoke-Playwright -Worktree C:\repo -Script C:\repo\eng\Run-WebE2E.ps1 -Filter smoke' }
@@ -10665,6 +10672,8 @@ function Get-IpeReviewReceipt
     }
 }
 
+. (Join-Path $PSScriptRoot 'ExecutionRoute.ps1')
+. (Join-Path $PSScriptRoot 'PiReview.ps1')
 . (Join-Path $PSScriptRoot 'SpecRouting.ps1')
 
 function Invoke-IpeReviewResume
@@ -10919,6 +10928,7 @@ function Prepare-Review
         [Parameter(ParameterSetName = 'Full')][string]$EscalationNote,
         [Parameter(ParameterSetName = 'Full')][string]$Integration,
         [Parameter(ParameterSetName = 'Full')][string]$StateRoot,
+        [Parameter(ParameterSetName = 'Full')][string]$ExecutionTicket,
         [Parameter(Mandatory, ParameterSetName = 'Resume')][string]$ResumeRunDir,
         [Alias('ReviewFilterTimeoutSeconds', 'FilterTimeoutSeconds', 'TimeoutSeconds')][ValidateRange(1, 86400)][int]$ReviewFilterSeconds,
         [string]$SkillDir,
@@ -10927,7 +10937,20 @@ function Prepare-Review
     )
 
     $userHome = Get-IpeNormalPath ([System.Environment]::GetFolderPath('UserProfile'))
+    $route = $null
     $specMode = if ($ResumeRunDir) { Test-Path -LiteralPath (Join-Path $ResumeRunDir 'spec-receipt.json') } else { $Profile -and $Profile -ne 'audit' }
+    if (!$ResumeRunDir) {
+        $config = Resolve-IpeConfig -Worktree $Worktree -ConfigPath $ConfigPath -Optional
+        $route = Get-IpeExecutionRoute $config
+        if ($route) { Assert-IpePreflight $route; $ConfigPath = $config.ConfigPath }
+    }
+    $piRoute = $route -and $route.harness -ceq 'pi'
+    if ($route -and !$specMode -and !$PriorRunDir -and $Profile -ne 'audit') { throw 'Select a v2 profile for routed review' }
+    if ($route -and $Profile -eq 'audit' -and !$ExecutionTicket) { throw 'Routed audit needs -ExecutionTicket' }
+    if ($piRoute) {
+        if ($KiroHome -or $StateRoot) { throw 'Pi uses its pinned run state, not KiroHome or StateRoot' }
+        $StateRoot = $route.state
+    }
     if ($ResumeRunDir -and $specMode -and ($ConfigPath -or $PSBoundParameters.ContainsKey('ReviewFilterSeconds'))) { throw 'V2 resume reuses the pinned configuration and has no filter override' }
     if (!$ResumeRunDir)
     {
@@ -10944,21 +10967,23 @@ function Prepare-Review
 
     Assert-IpeAbsolutePath -Path $SkillDir -Name 'SkillDir'
     $SkillDir = Get-IpeNormalPath $SkillDir
-    if (!$specMode -and (!(Test-Path -LiteralPath (Join-Path $SkillDir 'references\angles\a-line-scan.md') -PathType Leaf) -or
+    if (!$piRoute -and !$specMode -and (!(Test-Path -LiteralPath (Join-Path $SkillDir 'references\angles\a-line-scan.md') -PathType Leaf) -or
         !(Test-Path -LiteralPath (Join-Path $SkillDir 'assets\workflows\code-review-8.workflow.json') -PathType Leaf)))
     {
         throw (New-IpeErrorRecord -ErrorId 'Ipe.BadArguments' -Message "-SkillDir $SkillDir is not the code-review skill (needs references\angles\a-line-scan.md and assets\workflows\code-review-8.workflow.json)" -Category InvalidArgument)
     }
 
-    if (-not $KiroHome)
-    {
-        $KiroHome = Get-IpeDefaultKiroHome
+    if (!$piRoute) {
+        if (-not $KiroHome) { $KiroHome = Get-IpeDefaultKiroHome }
+        Assert-IpeAbsolutePath -Path $KiroHome -Name 'KiroHome'
+        $KiroHome = Get-IpeNormalPath $KiroHome
     }
-
-    Assert-IpeAbsolutePath -Path $KiroHome -Name 'KiroHome'
-    $KiroHome = Get-IpeNormalPath $KiroHome
     if ($PSCmdlet.ParameterSetName -eq 'Resume')
     {
+        if (!$specMode -and (Test-Path -LiteralPath (Join-Path $ResumeRunDir 'params.json'))) {
+            $prior = Read-IpeV2Json (Join-Path $ResumeRunDir 'params.json')
+            if ($prior.PSObject.Properties['execution_harness']) { throw "Reconcile the original $($prior.execution_harness) workflow by its request ID; do not submit a new audit or repair" }
+        }
         return Invoke-IpeReviewResume -RunDir $ResumeRunDir -SkillDir $SkillDir -KiroHome $KiroHome
     }
 
@@ -11053,7 +11078,6 @@ function Prepare-Review
         }
     }
 
-    $config = Resolve-IpeConfig -Worktree $Worktree -ConfigPath $ConfigPath -Optional
     $reviewFilterTimeout = if ($PSBoundParameters.ContainsKey('ReviewFilterSeconds')) { $ReviewFilterSeconds } elseif ($config -and $config.Timeouts.ContainsKey('ReviewFilterSeconds') -and $config.Timeouts.ReviewFilterSeconds) { $config.Timeouts.ReviewFilterSeconds } else { $script:ReviewFilterSeconds }
     $excludes = [string[]]@(@(if ($config) { $config.Review.Exclude }) + @($Exclude) | Where-Object { $_ })
     $extraInstructions = [string[]]@(if ($config) { $config.Review.Instructions })
@@ -11075,6 +11099,11 @@ function Prepare-Review
     }
 
     $modelId = $Model
+    if ($route -and $route.models) {
+        $role = if ($isRepair) { 'repair-reviewer' } else { 'reviewer' }
+        $modelId = (Resolve-IpeRole $route $role).target
+        if ($Model -and $Model -cne $modelId) { throw 'Review model conflicts with pinned role' }
+    }
     if (-not $modelId -and $Rules)
     {
         $modelMatch = [regex]::Match([System.IO.File]::ReadAllText($Rules), '(?m)^Model:[ \t]*`?([^`\r\n]+?)`?[ \t]*\r?$')
@@ -11094,7 +11123,7 @@ function Prepare-Review
     {
         $request = @{
             Worktree = $Worktree; Base = $baseSha; Head = $headSha; Label = $Label; Scope = $Scope
-            Kind = $Profile.ToLowerInvariant(); PolicyPath = $PolicyPath; Reason = $Reason; Model = $modelId
+            Kind = $Profile.ToLowerInvariant(); PolicyPath = $PolicyPath; Reason = $Reason; Model = $modelId; Route = $route
             SkillDir = $SkillDir; KiroHome = $KiroHome; StateRoot = $StateRoot; Config = $config; ConfigPath = $ConfigPath
             Inputs = [ordered]@{ spec = $Spec; tickets = @($Ticket) + $AdditionalTickets; decisions = $Decisions
                 impact_note = $ImpactNote; evidence = $Evidence; standards = $Standards; tooling = $Tooling; downstream = $Downstream }
@@ -11278,6 +11307,13 @@ function Prepare-Review
     $scopeText = $Scope.Trim().TrimEnd('.')
     # After an integration merge the full review diffs against the merged tip and the repair patch keeps only the
     # repair's own files, so neither covers other tickets' merged changes.
+    if ($route -and $isRepair) {
+        if (!$v2Repair) { throw 'A routed repair needs a v2 history' }
+        $previous = Read-IpeV2Json $priorGate
+        if ($previous.route_sha256 -cne $route.digest) { throw 'Foreign repair history' }
+        $ExecutionTicket = $previous.ticket
+    }
+    if ($piRoute -and !$repoMatchesHead) { throw 'Pi requires the pinned candidate checkout' }
     $diffBase = if ($mergedTip) { $mergedTip } else { $baseSha }
     $diff12 = $diffBase.Substring(0, 12)
     $repairPaths = if ($mergedTip) { [string[]](@('--') + $repairNames) } else { [string[]]@() }
@@ -11310,7 +11346,7 @@ function Prepare-Review
                 $assignment = [System.Collections.Generic.List[string]]::new()
                 $assignment.Add("# Repair review assignment: $Label")
                 $assignment.Add('')
-                $assignment.Add("Follow $SkillDir\references\repair-review.md (`"Reviewer assignment and result`") for every ID below.")
+                $assignment.Add("Follow $(Join-Path $SkillDir 'references/repair-review.md') (`"Reviewer assignment and result`") for every ID below.")
                 $assignment.Add('')
                 $assignment.Add("- Prior report: $PriorReport")
                 $assignment.Add("- Prior review run: $PriorRunDir")
@@ -11347,7 +11383,7 @@ function Prepare-Review
                     Write-IpeReviewFile (Join-Path $runDir 'repair-v2.json') ($v2Repair | ConvertTo-Json -Depth 8)
                 }
                 else { $assignment.Add("- An ID is RESOLVED when the repair removes its failure, or, for an ID the implementer left unfixed, when the disposition in the evidence (the handoff's Dispositions section) holds against the code; a disposition that does not hold is OPEN.") }
-                if (!$v2Repair) { $assignment.Add("- Give every new finding id (unique, for example R1), file, line, summary, failure_scenario, evidence, category (a slug from $SkillDir\references\output.md) and verdict (CONFIRMED or PLAUSIBLE). Export-ReviewFindings gates new findings by category and verdict, as it gates a full review's.") }
+                if (!$v2Repair) { $assignment.Add("- Give every new finding id (unique, for example R1), file, line, summary, failure_scenario, evidence, category (a slug from $(Join-Path $SkillDir 'references/output.md')) and verdict (CONFIRMED or PLAUSIBLE). Export-ReviewFindings gates new findings by category and verdict, as it gates a full review's.") }
                 if ($extraInstructions.Count -gt 0)
                 {
                     $assignment.Add('')
@@ -11563,18 +11599,25 @@ function Prepare-Review
                 }
             }
 
+            if ($route) {
+                $params.execution_harness = $route.harness
+                $params.route_sha256 = $route.digest
+                $params.config_path = $ConfigPath
+                $params.execution_ticket = $ExecutionTicket
+            }
             Write-IpeReviewFile -Path (Join-Path $runDir 'params.json') -Text (($params | ConvertTo-Json -Depth 6) + "`n")
-            $launch = [ordered]@{
-                workflowPath = Join-Path $KiroHome 'workflows' "$recipeName.workflow.json"
-                runLabel = $runLabel
+            if ($piRoute) {
+                $launch = New-IpePiCodeLaunch $route $params $runDir $SkillDir $modelId
+                $launchText = $launch | ConvertTo-Json -Depth 10
+            } else {
+                $launch = [ordered]@{
+                    workflowPath = Join-Path $KiroHome 'workflows' "$recipeName.workflow.json"
+                    runLabel = $runLabel
+                }
+                if ($modelId) { $launch.modelId = $modelId }
+                $launch.inputs = $inputs
+                $launchText = $launch | ConvertTo-Json -Depth 4
             }
-            if ($modelId)
-            {
-                $launch.modelId = $modelId
-            }
-
-            $launch.inputs = $inputs
-            $launchText = $launch | ConvertTo-Json -Depth 4
             $launchPath = Join-Path $runDir 'launch.json'
             Write-IpeReviewFile -Path $launchPath -Text ($launchText + "`n")
             $run.Recipe = $recipeName
@@ -11599,9 +11642,16 @@ function Prepare-Review
     $main = $runs[0]
     $boundedRun = if ($passes[-1] -eq 'bounded') { $runs[$runs.Count - 1] } else { $null }
     $ledgerNote = ($runs | ForEach-Object { $_.LedgerNote }) -join ' '
-    $copied = Install-IpeReviewAssets -SkillDir $SkillDir -KiroHome $KiroHome
+    $copied = @()
+    if (!$piRoute) { $copied = Install-IpeReviewAssets -SkillDir $SkillDir -KiroHome $KiroHome }
     $report = [System.Collections.Generic.List[string]]::new()
     $report.Add("run_dir=$($main.RunDir)")
+    if ($route -and !$piRoute) {
+        foreach ($prepared in $runs) {
+            New-IpeKiroReviewRequests $prepared.RunDir (Read-IpeV2Json (Join-Path $prepared.RunDir 'params.json')) $null
+            $report.Add("Journal each request in $(Join-Path $prepared.RunDir 'kiro-requests.json') before one submission.")
+        }
+    }
     $report.Add("kept=$($main.Kept) total=$($main.Total)")
     if ($runs.Count -gt 1)
     {
@@ -11622,7 +11672,8 @@ function Prepare-Review
     }
 
     $report.Add("ledger note: $ledgerNote")
-    $report.Add('run_workflow call (pass unchanged):')
+    if ($piRoute) { $report.Add('Pi Durable: journal the request before submitting:') }
+    else { $report.Add('run_workflow call (pass unchanged):') }
     foreach ($line in (Split-IpeLines $main.LaunchText))
     {
         $report.Add($line)
@@ -12258,6 +12309,9 @@ function Invoke-LocalWorkflow
 Export-ModuleMember -Function @(
     'Save-VerificationEvidence'
     'Save-WorkflowEvidence'
+    'Test-ExecutionRoute'
+    'Add-ExecutionEvent'
+    'New-ExecutionRequest'
     'Compare-TrxIdentity'
     'Compare-MutationBaseline'
     'Invoke-LocalWorkflow'

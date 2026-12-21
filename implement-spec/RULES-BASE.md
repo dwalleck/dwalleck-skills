@@ -1,6 +1,6 @@
 # Baseline rules
 
-Rules version: 3.0
+Rules version: 3.1
 Model: <model id>
 Review route: v2
 
@@ -8,7 +8,9 @@ Root copies this file beside the ledger. Fill in the model, concrete commands, t
 
 ## Model
 
-Root sets `modelId` from `Model:` on every `run_workflow` launch, including reviews, investigations and mergers. Use `-Rules` with the pinned rules snapshot for review preparation. Verify the prepared model before dispatch. A resumed root keeps the recorded model, not its own default.
+With `Review.ExecutionSha256` follow [the pinned execution route](HARNESSES.md). Explicit role targets replace the single model for those roles. Check the actual coordinator, endpoint, model and effort before dispatch. No ambient defaults, pools, automatic escalation or fallback. On Pi use Durable only for v2; use the same profile, gate and recovery obligations without Kiro-specific commands.
+
+For single-model Kiro runs root sets `modelId` from `Model:` on every `run_workflow` launch, including reviews, investigations and mergers. Use `-Rules` with the pinned rules snapshot for review preparation. Verify the prepared model before dispatch. A resumed root keeps the recorded model, not its own default.
 
 ## Tracker and scope
 
